@@ -1,0 +1,149 @@
+"""Integration tests for SQLite ledger math, idempotency, and FastAPI endpoints."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.main import create_app
+from backend.models import format_inr, paise_to_rupees_str, rupees_to_paise
+
+
+def test_money_conversion_precision_and_no_floats():
+    assert rupees_to_paise("19.99") == 1999
+    assert rupees_to_paise("100") == 10000
+    assert rupees_to_paise(250) == 25000
+    assert paise_to_rupees_str(1999) == "19.99"
+    assert paise_to_rupees_str(10000) == "100"
+    assert format_inr(125050) == "₹1,250.50"
+    assert format_inr(123456700) == "₹12,34,567"
+
+    with pytest.raises(ValueError):
+        rupees_to_paise(12.34)  # type: ignore[arg-type]
+
+
+def test_api_ledger_flow_and_idempotency(tmp_path: Path):
+    db_file = str(tmp_path / "test_khata.db")
+    app = create_app(db_path=db_file, shop_name="Test Kirana", seed_demo=False)
+    client = TestClient(app)
+
+    # Health starts empty
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["customers_count"] == 0
+
+    # Create customer & enforce duplicate-customer conflict check
+    c_resp = client.post(
+        "/api/customers",
+        json={"name": "Anand Rao", "phone": "+91 90000 11111", "preferred_language": "te-IN"},
+    )
+    assert c_resp.status_code == 201
+    cid = c_resp.json()["id"]
+
+    dup_resp = client.post(
+        "/api/customers",
+        json={"name": "Anand Rao", "phone": "+91 90000 11111", "preferred_language": "en-IN"},
+    )
+    assert dup_resp.status_code == 409
+
+    distinct_phone_resp = client.post(
+        "/api/customers",
+        json={"name": "Anand Rao", "phone": "+91 90000 22222", "preferred_language": "en-IN"},
+    )
+    assert distinct_phone_resp.status_code == 201
+
+    # Voice parse should NOT write to database
+    vp = client.post(
+        "/api/voice/parse",
+        json={"transcript": "Anand Rao khata lo 125.50 rupees add cheyyi", "language": "te-IN"},
+    )
+    assert vp.status_code == 200
+    vp_data = vp.json()
+    assert vp_data["requires_confirmation"] is True
+    assert vp_data["parsed"]["amount_paise"] == 12550
+    assert vp_data["parsed"]["matched_customer_id"] == cid
+    assert client.get(f"/api/customers/{cid}").json()["customer"]["balance_paise"] == 0
+
+    # Commit credit transaction
+    tx_payload = {
+        "client_tx_id": vp_data["suggested_client_tx_id"],
+        "customer_id": cid,
+        "tx_type": "CREDIT",
+        "amount_rupees": "125.50",
+        "note": "Sugar & tea",
+        "source": "voice",
+        "raw_transcript": "Anand Rao khata lo 125.50 rupees add cheyyi",
+    }
+    tx1 = client.post("/api/transactions", json=tx_payload)
+    assert tx1.status_code == 201
+    assert tx1.json()["balance_after_paise"] == 12550
+    assert tx1.json()["duplicate_prevented"] is False
+
+    # Repeat exact same client_tx_id -> idempotent, no duplicate balance mutation
+    tx2 = client.post("/api/transactions", json=tx_payload)
+    assert tx2.status_code == 200
+    assert tx2.json()["duplicate_prevented"] is True
+    assert client.get(f"/api/customers/{cid}").json()["customer"]["balance_paise"] == 12550
+
+    # Commit partial payment
+    pay = client.post(
+        "/api/transactions",
+        json={
+            "client_tx_id": "manual-pay-001",
+            "customer_id": cid,
+            "tx_type": "PAYMENT",
+            "amount_rupees": "25.50",
+            "note": "Cash",
+            "source": "manual",
+        },
+    )
+    assert pay.status_code == 201
+    assert pay.json()["balance_after_paise"] == 10000
+
+    # Dashboard reflects exact integer paise totals and today's count
+    dash = client.get("/api/dashboard").json()
+    assert dash["total_receivable_paise"] == 10000
+    assert dash["total_credit_issued_paise"] == 12550
+    assert dash["total_payments_collected_paise"] == 2550
+    assert dash["today_transactions_count"] == 2
+
+    # Persistent shop name update
+    settings_resp = client.patch("/api/settings", json={"shop_name": "Anand General Store"})
+    assert settings_resp.status_code == 200
+    assert client.get("/api/dashboard").json()["shop_name"] == "Anand General Store"
+
+    # Simulated monthly reminders
+    rem = client.post(
+        "/api/reminders/simulate-send",
+        json={"channel": "whatsapp_preview"},
+    )
+    assert rem.status_code == 200
+    rem_data = rem.json()
+    assert rem_data["is_simulated"] is True
+    assert rem_data["total_recipients"] == 1
+    assert "₹100" in rem_data["previews"][0]["message_text"]
+    assert "Anand General Store" in rem_data["previews"][0]["message_text"]
+
+    # Pausing reminder_consent excludes customer from consented reminder previews
+    patch_cust = client.patch(f"/api/customers/{cid}", json={"reminder_consent": False})
+    assert patch_cust.status_code == 200
+    assert patch_cust.json()["reminder_consent"] is False
+    rem_paused = client.post(
+        "/api/reminders/preview",
+        json={"channel": "sms_preview", "respect_consent": True},
+    ).json()
+    assert rem_paused["total_recipients"] == 0
+    assert rem_paused["skipped_unconsented_count"] == 1
+
+    logs = client.get("/api/reminders/logs").json()
+    assert len(logs) == 1
+    assert logs[0]["is_simulated"] is True
+
+    # Delete customer cascades cleanly and returns deleted summary
+    del_resp = client.delete(f"/api/customers/{cid}")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted_id"] == cid
+    assert del_resp.json()["deleted_name"] == "Anand Rao"
+    assert client.get(f"/api/customers/{cid}").status_code == 404

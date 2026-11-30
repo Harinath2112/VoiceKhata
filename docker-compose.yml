@@ -1,0 +1,19 @@
+services:
+  voicekhata:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: voicekhata
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - VOICEKHATA_DB_PATH=/app/data/voicekhata.db
+      - VOICEKHATA_SHOP_NAME=Sri Lakshmi Kirana Store
+      - VOICEKHATA_SEED_DEMO=true
+    volumes:
+      - voicekhata_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  voicekhata_data:

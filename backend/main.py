@@ -1,0 +1,217 @@
+"""FastAPI application entrypoint for VoiceKhata.
+
+Serves the REST API under `/api/*` and, when built, serves the compiled Vite
+React frontend (`frontend/dist`) on port 3000 with SPA fallback.
+"""
+
+from __future__ import annotations
+
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Query, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .database import Database
+from .ledger_service import DuplicateCustomerError, LedgerService, NotFoundError
+from .reminder_service import ReminderService
+from .schemas import (
+    CustomerCreate,
+    CustomerDetailOut,
+    CustomerOut,
+    CustomerUpdate,
+    DashboardSummary,
+    DeleteCustomerOut,
+    HealthOut,
+    ReminderBatchOut,
+    ReminderLogOut,
+    ReminderPreviewRequest,
+    ShopSettingsOut,
+    ShopSettingsUpdate,
+    TransactionCreate,
+    TransactionOut,
+    VoiceParseRequest,
+    VoiceParseResponse,
+)
+from .voice_parser import parse_voice_transcript
+
+FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+
+def create_app(
+    db_path: Optional[str] = None,
+    shop_name: Optional[str] = None,
+    seed_demo: Optional[bool] = None,
+) -> FastAPI:
+    """Build and configure the FastAPI app (factory supports isolated testing)."""
+    resolved_shop_name = shop_name or os.getenv("VOICEKHATA_SHOP_NAME", "Sri Lakshmi Kirana Store")
+    resolved_seed = (
+        seed_demo
+        if seed_demo is not None
+        else os.getenv("VOICEKHATA_SEED_DEMO", "true").lower() in {"1", "true", "yes"}
+    )
+
+    db = Database(db_path=db_path)
+    ledger = LedgerService(db=db)
+    reminders = ReminderService(db=db, shop_name=resolved_shop_name)
+
+    def _initialize_db() -> None:
+        db.init_schema()
+        if resolved_seed:
+            db.seed_demo_data_if_empty()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        _initialize_db()
+        yield
+
+    app = FastAPI(
+        title="VoiceKhata API",
+        description="Voice-first digital credit ledger for Indian kirana shops.",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    # Ensure schema is ready even if app is called without ASGI lifespan in unit tests
+    _initialize_db()
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health", response_model=HealthOut)
+    def health() -> HealthOut:
+        customers_count, tx_count = ledger.get_counts()
+        return HealthOut(
+            status="ok",
+            shop_name=resolved_shop_name,
+            db_path=db.db_path,
+            customers_count=customers_count,
+            transactions_count=tx_count,
+        )
+
+    @app.get("/api/dashboard", response_model=DashboardSummary)
+    def get_dashboard() -> DashboardSummary:
+        return ledger.get_dashboard_summary(shop_name=resolved_shop_name)
+
+    @app.patch("/api/settings", response_model=ShopSettingsOut)
+    def update_settings(payload: ShopSettingsUpdate) -> ShopSettingsOut:
+        saved = ledger.set_shop_name(payload.shop_name)
+        return ShopSettingsOut(shop_name=saved)
+
+    @app.get("/api/customers", response_model=list[CustomerOut])
+    def list_customers(
+        q: Optional[str] = Query(default=None, description="Search by name or phone"),
+        due_only: bool = Query(default=False, description="Only customers with balance > 0"),
+    ) -> list[CustomerOut]:
+        return ledger.list_customers(query=q, due_only=due_only)
+
+    @app.post(
+        "/api/customers",
+        response_model=CustomerOut,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_customer(payload: CustomerCreate) -> CustomerOut:
+        try:
+            return ledger.create_customer(payload)
+        except DuplicateCustomerError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/customers/{customer_id}", response_model=CustomerDetailOut)
+    def get_customer_detail(customer_id: int) -> CustomerDetailOut:
+        try:
+            return ledger.get_customer_detail(customer_id)
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch("/api/customers/{customer_id}", response_model=CustomerOut)
+    def update_customer(customer_id: int, payload: CustomerUpdate) -> CustomerOut:
+        try:
+            return ledger.update_customer(customer_id, payload)
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/customers/{customer_id}", response_model=DeleteCustomerOut)
+    def delete_customer(customer_id: int) -> DeleteCustomerOut:
+        try:
+            return ledger.delete_customer(customer_id)
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/transactions", response_model=list[TransactionOut])
+    def list_transactions(
+        limit: int = Query(default=50, ge=1, le=200),
+        customer_id: Optional[int] = Query(default=None, ge=1),
+    ) -> list[TransactionOut]:
+        return ledger.list_transactions(limit=limit, customer_id=customer_id)
+
+    @app.post(
+        "/api/transactions",
+        response_model=TransactionOut,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_transaction(payload: TransactionCreate) -> JSONResponse | TransactionOut:
+        try:
+            result = ledger.commit_transaction(payload)
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if result.duplicate_prevented:
+            return JSONResponse(status_code=status.HTTP_200_OK, content=result.model_dump(mode="json"))
+        return result
+
+    @app.post("/api/voice/parse", response_model=VoiceParseResponse)
+    def parse_voice(payload: VoiceParseRequest) -> VoiceParseResponse:
+        rows = ledger.get_all_customer_rows()
+        summary = ledger.get_dashboard_summary(shop_name=resolved_shop_name)
+        return parse_voice_transcript(
+            transcript=payload.transcript,
+            language=payload.language,
+            customer_rows=rows,
+            dashboard_summary=summary,
+        )
+
+    @app.post("/api/reminders/preview", response_model=ReminderBatchOut)
+    def preview_reminders(payload: ReminderPreviewRequest) -> ReminderBatchOut:
+        return reminders.generate_previews(payload)
+
+    @app.post("/api/reminders/simulate-send", response_model=ReminderBatchOut)
+    def simulate_send_reminders(payload: ReminderPreviewRequest) -> ReminderBatchOut:
+        return reminders.log_simulated_dispatch(payload)
+
+    @app.get("/api/reminders/logs", response_model=list[ReminderLogOut])
+    def list_reminder_logs(limit: int = Query(default=25, ge=1, le=100)) -> list[ReminderLogOut]:
+        return reminders.list_logs(limit=limit)
+
+    # Serve compiled Vite static assets and SPA fallback when frontend/dist exists
+    if FRONTEND_DIST_DIR.is_dir():
+        assets_dir = FRONTEND_DIST_DIR / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str):
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found.")
+            dist_root = FRONTEND_DIST_DIR.resolve()
+            candidate = (dist_root / full_path).resolve()
+            if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(dist_root / "index.html")
+
+    return app
+
+
+app = create_app()

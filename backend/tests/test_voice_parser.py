@@ -1,0 +1,161 @@
+"""Unit tests for the deterministic English/Hinglish/Tenglish voice parser."""
+
+from __future__ import annotations
+
+from backend.database import Database
+from backend.models import TransactionType, VoiceIntent
+from backend.voice_parser import parse_voice_transcript
+
+
+def _setup_rows():
+    db = Database(":memory:")
+    db.init_schema()
+    db.seed_demo_data_if_empty()
+    with db.connection() as conn:
+        return conn.execute("SELECT * FROM customers ORDER BY name ASC").fetchall()
+
+
+def test_english_credit_and_note():
+    rows = _setup_rows()
+    res = parse_voice_transcript("Add 150.50 rupees to Suresh for milk.", "en-IN", rows)
+    assert res.intent == VoiceIntent.CREDIT
+    assert res.parsed.tx_type == TransactionType.CREDIT
+    assert res.parsed.amount_paise == 15050
+    assert res.parsed.customer_name == "Suresh Sharma"
+    assert res.parsed.note == "Milk"
+    assert res.requires_confirmation is True
+    assert res.can_commit is True
+
+
+def test_tenglish_credit_with_veyyi_verb():
+    rows = _setup_rows()
+    res = parse_voice_transcript("Suresh khata lo 250 veyyi", "te-IN", rows)
+    assert res.intent == VoiceIntent.CREDIT
+    assert res.parsed.amount_paise == 25000
+    assert res.parsed.customer_name == "Suresh Sharma"
+    assert res.parsed.language_detected == "te-IN"
+    assert res.can_commit is True
+
+
+def test_tenglish_payment_icchadu():
+    rows = _setup_rows()
+    res = parse_voice_transcript("Lakshmi 100 rupees icchadu", "te-IN", rows)
+    assert res.intent == VoiceIntent.PAYMENT
+    assert res.parsed.tx_type == TransactionType.PAYMENT
+    assert res.parsed.amount_paise == 10000
+    assert res.parsed.customer_name == "Lakshmi Devi"
+    assert res.can_commit is True
+
+
+def test_hinglish_credit_and_payment():
+    rows = _setup_rows()
+    res_credit = parse_voice_transcript(
+        "Suresh ke account mein 100 rupees add karo", "hi-IN", rows
+    )
+    assert res_credit.intent == VoiceIntent.CREDIT
+    assert res_credit.parsed.amount_paise == 10000
+    assert res_credit.parsed.customer_name == "Suresh Sharma"
+    assert res_credit.parsed.language_detected == "hi-IN"
+
+    res_pay = parse_voice_transcript("Suresh ne 300 jama kiye", "hi-IN", rows)
+    assert res_pay.intent == VoiceIntent.PAYMENT
+    assert res_pay.parsed.amount_paise == 30000
+    assert res_pay.parsed.customer_name == "Suresh Sharma"
+
+
+def test_indic_scripts_devanagari_and_telugu():
+    rows = _setup_rows()
+    res_hi = parse_voice_transcript("रमेश के खाते में 100 रुपये जोड़ो", "hi-IN", rows)
+    assert res_hi.intent == VoiceIntent.CREDIT
+    assert res_hi.parsed.amount_paise == 10000
+    assert res_hi.needs_disambiguation is True
+
+    res_te = parse_voice_transcript("రమేష్ ఖాతాలో 100 రూపాయలు యాడ్ చెయ్యి", "te-IN", rows)
+    assert res_te.intent == VoiceIntent.CREDIT
+    assert res_te.parsed.amount_paise == 10000
+    assert res_te.needs_disambiguation is True
+
+
+def test_duplicate_name_disambiguation():
+    rows = _setup_rows()
+    res = parse_voice_transcript("Ramesh khata lo 100 rupees add cheyyi", "te-IN", rows)
+    assert res.intent == VoiceIntent.CREDIT
+    assert res.needs_disambiguation is True
+    assert res.can_commit is False
+    assert res.parsed.matched_customer_id is None
+    candidate_names = {c.name for c in res.candidates}
+    assert "Ramesh Kumar" in candidate_names
+    assert "Ramesh Reddy" in candidate_names
+
+
+def test_new_customer_and_comma_amount():
+    rows = _setup_rows()
+    res = parse_voice_transcript("Add 1,250.50 rupees to Vikram.", "en-IN", rows)
+    assert res.intent == VoiceIntent.CREDIT
+    assert res.parsed.amount_paise == 125050
+    assert res.parsed.customer_name == "Vikram"
+    assert res.parsed.is_new_customer is True
+    assert res.can_commit is True
+
+
+def test_cancel_and_balance_query():
+    rows = _setup_rows()
+    cancel_res = parse_voice_transcript("Mat karo cancel", "hi-IN", rows)
+    assert cancel_res.intent == VoiceIntent.CANCEL
+    assert cancel_res.can_commit is False
+
+    bal_res = parse_voice_transcript("Suresh khata balance entha", "te-IN", rows)
+    assert bal_res.intent == VoiceIntent.BALANCE_QUERY
+    assert bal_res.parsed.matched_customer_id is not None
+    assert bal_res.can_commit is False
+
+
+def test_for_customer_name_not_stolen_as_note():
+    rows = _setup_rows()
+    res = parse_voice_transcript("Add 200 rupees for Ramesh", "en-IN", rows)
+    assert res.intent == VoiceIntent.CREDIT
+    assert res.parsed.amount_paise == 20000
+    assert res.parsed.note == ""
+    assert res.needs_disambiguation is True
+
+
+def test_tell_me_balance_and_remove_and_create_customer():
+    rows = _setup_rows()
+
+    # Natural "tell me the balance of X customer"
+    bal_suresh = parse_voice_transcript("Tell me the balance of Suresh customer", "en-IN", rows)
+    assert bal_suresh.intent == VoiceIntent.BALANCE_QUERY
+    assert bal_suresh.parsed.customer_name == "Suresh Sharma"
+    assert bal_suresh.parsed.matched_customer_id is not None
+    assert "₹750" in bal_suresh.tts_prompt
+
+    # Natural "tell me the balance of Ramesh" -> disambiguates and speaks both balances
+    bal_ramesh = parse_voice_transcript("Tell me the balance of Ramesh", "en-IN", rows)
+    assert bal_ramesh.intent == VoiceIntent.BALANCE_QUERY
+    assert bal_ramesh.needs_disambiguation is True
+    assert "Ramesh Kumar" in bal_ramesh.tts_prompt
+    assert "Ramesh Reddy" in bal_ramesh.tts_prompt
+
+    # "Remove Suresh customer" -> DELETE_CUSTOMER requiring confirmation
+    del_suresh = parse_voice_transcript("Remove Suresh customer", "en-IN", rows)
+    assert del_suresh.intent == VoiceIntent.DELETE_CUSTOMER
+    assert del_suresh.parsed.customer_name == "Suresh Sharma"
+    assert del_suresh.requires_confirmation is True
+    assert del_suresh.can_commit is True
+
+    # "Remove 100 from Suresh" -> PAYMENT (NOT delete customer)
+    rem_pay = parse_voice_transcript("Remove 100 from Suresh", "en-IN", rows)
+    assert rem_pay.intent == VoiceIntent.PAYMENT
+    assert rem_pay.parsed.amount_paise == 10000
+    assert rem_pay.parsed.customer_name == "Suresh Sharma"
+
+    # "Add new customer Kiran 9876543210" -> CREATE_CUSTOMER with extracted phone
+    create_cust = parse_voice_transcript("Add new customer Kiran 9876543210", "en-IN", rows)
+    assert create_cust.intent == VoiceIntent.CREATE_CUSTOMER
+    assert create_cust.parsed.customer_name == "Kiran"
+    assert create_cust.parsed.customer_phone == "+91 98765 43210"
+    assert create_cust.can_commit is True
+
+    # "Total pending balance" -> SHOP_SUMMARY
+    summary = parse_voice_transcript("Tell me the total pending balance", "en-IN", rows)
+    assert summary.intent == VoiceIntent.SHOP_SUMMARY
