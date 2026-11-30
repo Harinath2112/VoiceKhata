@@ -1,4 +1,8 @@
-"""Generate a 7-slide selectable-text 16:9 PDF pitch deck for VoiceKhata."""
+"""Historical generator for the previous 7-slide 16:9 VoiceKhata draft PDF.
+
+Preserved for reproducibility only: this script does NOT generate the final
+8-slide submission pitch deck (`docs/VoiceKhata_Pitch_Deck.pdf`).
+"""
 
 from pathlib import Path
 from reportlab.lib import colors

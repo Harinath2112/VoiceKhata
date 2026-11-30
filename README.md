@@ -145,7 +145,8 @@ VoiceKhatha/
 │       ├── types/           # TypeScript API contracts
 │       └── utils/           # Localization & formatting helpers
 ├── docs/
-│   └── VoiceKhata_Pitch_Deck.pdf
+│   ├── VoiceKhata_Pitch_Deck.pdf  # Final 8-slide Round 2 submission pitch deck
+│   └── generate_pitch_deck.py     # Historical script for earlier 7-slide draft (archived)
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .env.example
