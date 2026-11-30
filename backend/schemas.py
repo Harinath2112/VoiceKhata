@@ -160,6 +160,10 @@ class ParsedDraft(BaseModel):
     amount_paise: Optional[int] = None
     amount_rupees: Optional[str] = None
     amount_display: Optional[str] = None
+    current_balance_paise: Optional[int] = None
+    current_balance_display: Optional[str] = None
+    projected_balance_paise: Optional[int] = None
+    projected_balance_display: Optional[str] = None
     note: str = ""
     language_detected: str = "en-IN"
     is_new_customer: bool = False
@@ -182,6 +186,7 @@ class VoiceParseResponse(BaseModel):
     can_commit: bool
     parsed: ParsedDraft
     candidates: list[CandidateCustomer]
+    recent_transactions: list[TransactionOut] = []
     warnings: list[str]
     tts_prompt: str
     suggested_client_tx_id: str

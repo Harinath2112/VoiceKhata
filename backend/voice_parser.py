@@ -165,13 +165,24 @@ _SUMMARY_WORDS = {
 _BALANCE_WORDS = {
     "balance", "balances", "status", "check", "kitna", "baaki", "baki",
     "entha", "enta", "batao", "cheppu", "cheppandi", "show", "dues", "pending",
-    "owe", "owes", "owed", "remaining", "details", "history", "passbook",
+    "owe", "owes", "owed", "remaining", "details",
+}
+
+_HISTORY_WORDS = {
+    "transaction", "transactions", "history", "passbook", "statement", "entries",
 }
 
 _CREDIT_WORDS = {
     "add", "added", "credit", "udhar", "udhaar", "due", "debit", "charge",
-    "lend", "lent", "jodo", "jod", "likho", "likh", "daalo", "dalo",
+    "lend", "lent", "bought", "buy", "purchased", "purchase",
+    "jodo", "jod", "likho", "likh", "daalo", "dalo",
     "cheyyi", "chey", "veyyi", "eyyi", "raayi", "rayi", "kottu",
+}
+
+_STRONG_CREDIT_WORDS = {
+    "credit", "udhar", "udhaar", "due", "debit", "charge",
+    "lend", "lent", "bought", "buy", "purchased", "purchase",
+    "jodo", "jod", "likho", "likh",
 }
 
 _PAYMENT_WORDS = {
@@ -180,6 +191,11 @@ _PAYMENT_WORDS = {
     "jama", "diye", "diya", "mile", "mila", "wapas", "kam", "ghatao",
     "icchadu", "ichadu", "icchindi", "ichindi", "kattadu", "kattindi",
     "vachindi", "chesadu", "chesindi", "tagginchu", "teeyyi", "vasool",
+}
+
+_ITEM_NOUNS = {
+    "product", "products", "item", "items", "groceries", "grocery",
+    "goods", "things", "stuff", "ration", "vegetables", "milk",
 }
 
 _TE_MARKERS = {
@@ -191,7 +207,7 @@ _TE_MARKERS = {
 }
 
 _HI_MARKERS = {
-    "ke", "ka", "ki", "ko", "ne", "se", "mein", "me", "karo", "jodo", "jod",
+    "ke", "ka", "ki", "ko", "ne", "se", "mein", "karo", "jodo", "jod",
     "likho", "likh", "daalo", "dalo", "jama", "diye", "diya", "mile", "mila",
     "wapas", "kam", "ghatao", "rupaye", "khate", "udhar", "udhaar", "kitna",
     "batao", "ruko", "baaki", "liye", "hatao", "nikalo", "banao", "sabka",
@@ -203,8 +219,10 @@ _STOPWORDS = (
     | _REMINDER_WORDS
     | _SUMMARY_WORDS
     | _BALANCE_WORDS
+    | _HISTORY_WORDS
     | _CREDIT_WORDS
     | _PAYMENT_WORDS
+    | _ITEM_NOUNS
     | {
         "rupee", "rupees", "rs", "inr", "rupaye", "rupayalu", "paisa", "paise",
         "khata", "khate", "khaata", "khatas", "account", "accounts", "acct", "ledger",
@@ -214,13 +232,14 @@ _STOPWORDS = (
         "karo", "do", "does", "did", "de", "is", "are", "was", "were", "am", "be",
         "tell", "say", "speak", "get", "find", "search", "open", "view", "see",
         "what", "whats", "how", "much", "many", "who", "whose", "which", "about",
-        "my", "your", "his", "her", "their", "our", "this", "that", "there", "here",
+        "my", "your", "his", "her", "their", "our", "i", "we", "you", "they", "he", "she",
+        "this", "that", "there", "here", "s", "worth",
         "customer", "costomer", "customers", "costomers", "user", "person", "client",
         "new", "create", "make", "register", "banao", "kholo", "naya", "nayi", "kotha",
         "phone", "mobile", "number", "no", "clear", "today", "monthly", "send",
         "please", "pls", "kindly", "just", "only", "now", "hey", "hi", "hello",
         "bro", "bhai", "bhaiya", "ji", "garu", "anna", "akka", "sir", "madam",
-        "gave", "give", "take", "took", "put", "entry", "record", "note", "item",
+        "gave", "give", "take", "took", "taken", "put", "entry", "record", "note",
         "mat", "liye", "kosam", "khatalo", "gurinchi", "voicekhata", "grahak",
     }
 )
@@ -342,16 +361,22 @@ def _extract_phone(normalized: str) -> tuple[Optional[str], str]:
     return f"+91 {digits[:5]} {digits[5:]}", " ".join(cleaned.split())
 
 
-def _extract_amount_paise(normalized: str) -> tuple[Optional[int], str]:
-    """Extract numeric amount in paise and return (amount_paise, text_without_amount)."""
-    # Look for decimal or integer numbers (including comma-grouped in raw, already stripped)
-    match = re.search(r"\b(\d+(?:\.\d{1,2})?)\b", normalized)
-    if match:
-        num_str = match.group(1)
-        paise = rupees_to_paise(Decimal(num_str))
+def _extract_amount_paise(normalized: str) -> tuple[Optional[int], bool, str]:
+    """Extract numeric amount in paise, flag multiple amounts, and strip matched amount."""
+    matches = list(re.finditer(r"\b(\d+(?:\.\d{1,2})?)\b", normalized))
+    if matches:
+        valid_paise: list[int] = []
+        for m in matches:
+            p = rupees_to_paise(Decimal(m.group(1)))
+            if p > 0:
+                valid_paise.append(p)
+        if len(valid_paise) > 1:
+            return None, True, normalized
+        match = matches[0]
+        paise = rupees_to_paise(Decimal(match.group(1)))
         cleaned = (normalized[: match.start()] + " " + normalized[match.end() :]).strip()
         cleaned = " ".join(cleaned.split())
-        return (paise if paise > 0 else None), cleaned
+        return (paise if paise > 0 else None), False, cleaned
 
     # Fallback: spoken number words when no numeric digits are present
     tokens = normalized.lower().split()
@@ -376,9 +401,9 @@ def _extract_amount_paise(normalized: str) -> tuple[Optional[int], str]:
     total += current
     if total > 0:
         remaining = " ".join(t for i, t in enumerate(tokens) if i not in matched_indices)
-        return total * 100, remaining
+        return total * 100, False, remaining
 
-    return None, normalized
+    return None, False, normalized
 
 
 def _extract_note(text: str) -> tuple[str, str]:
@@ -425,64 +450,103 @@ _CREATE_CUSTOMER_PHRASES = (
 )
 
 
-def _classify_intent(normalized: str, tokens: list[str], amount_paise: Optional[int]) -> VoiceIntent:
-    """Determine intent deterministically from normalized tokens and phrase order."""
+def _classify_intent(
+    normalized: str,
+    tokens: list[str],
+    amount_paise: Optional[int],
+    has_multiple_amounts: bool = False,
+) -> tuple[VoiceIntent, Optional[str]]:
+    """Determine intent deterministically and flag conflicting/ambiguous commands."""
     lower = normalized.lower()
     token_set = set(tokens)
 
     if any(p in lower for p in _CANCEL_PHRASES) or (token_set & _CANCEL_WORDS):
-        return VoiceIntent.CANCEL
+        return VoiceIntent.CANCEL, None
+
+    if has_multiple_amounts:
+        return (
+            VoiceIntent.UNKNOWN,
+            "multiple_amounts",
+        )
 
     if amount_paise is None and any(p in lower for p in _CREATE_CUSTOMER_PHRASES):
-        return VoiceIntent.CREATE_CUSTOMER
+        return VoiceIntent.CREATE_CUSTOMER, None
 
     delete_hits = len(token_set & _DELETE_WORDS)
     if delete_hits > 0:
-        # "remove 100 from Suresh" is PAYMENT; "remove customer Suresh" / "remove Suresh" is DELETE_CUSTOMER
         if amount_paise is None or (token_set & {"customer", "costomer", "khata", "account"}):
-            return VoiceIntent.DELETE_CUSTOMER
-        return VoiceIntent.PAYMENT
+            return VoiceIntent.DELETE_CUSTOMER, None
+        return VoiceIntent.PAYMENT, None
 
     if amount_paise is None and (token_set & _REMINDER_WORDS) and not (token_set & _CREDIT_WORDS):
-        return VoiceIntent.REMINDER_QUERY
+        return VoiceIntent.REMINDER_QUERY, None
+
+    # Ambiguous merchant-paid phrasing ("I paid Ramesh 100 rupees")
+    if re.search(r"\bi\s+paid\b", lower):
+        return VoiceIntent.UNKNOWN, "ambiguous_i_paid"
 
     payment_hits = len(token_set & _PAYMENT_WORDS)
     credit_hits = len(token_set & _CREDIT_WORDS)
+    strong_payment_hits = len(token_set & _PAYMENT_WORDS)
+    strong_credit_hits = len(token_set & _STRONG_CREDIT_WORDS)
     balance_hits = len(token_set & _BALANCE_WORDS)
+    history_hits = len(token_set & _HISTORY_WORDS)
     summary_hits = len(token_set & _SUMMARY_WORDS)
+
+    # Contextual handling for "took":
+    # - "Ramesh took 100 rupees" / "took products worth 100" / "took 100 from me" -> CREDIT
+    # - "I took 100 from Ramesh" -> PAYMENT
+    if "took" in token_set or "take" in token_set:
+        if re.search(r"\bfrom\s+(?:me|shop|store|us)\b", lower):
+            credit_hits += 2
+            strong_credit_hits += 1
+        elif re.search(r"\bfrom\b", lower):
+            payment_hits += 1
+            strong_payment_hits += 1
+        else:
+            credit_hits += 2
+            strong_credit_hits += 1
 
     # Disambiguate English "gave"
     if "gave" in token_set:
         if re.search(r"\b(?:to|for)\b", lower):
             credit_hits += 1
+            strong_credit_hits += 1
         else:
             payment_hits += 1
+            strong_payment_hits += 1
 
-    # "do" in Hindi ("udhar do") vs English
     if "udhar" in token_set or "udhaar" in token_set:
         credit_hits += 2
 
+    # Explicit conflict guard: strong credit AND strong payment verbs in the same command
+    if strong_credit_hits > 0 and strong_payment_hits > 0:
+        return VoiceIntent.UNKNOWN, "conflicting_intents"
+
+    if history_hits > 0 and payment_hits == 0 and credit_hits == 0 and amount_paise is None:
+        return VoiceIntent.TRANSACTION_HISTORY, None
+
     if balance_hits > 0 and payment_hits == 0 and credit_hits == 0 and amount_paise is None:
         if summary_hits > 0:
-            return VoiceIntent.SHOP_SUMMARY
-        return VoiceIntent.BALANCE_QUERY
+            return VoiceIntent.SHOP_SUMMARY, None
+        return VoiceIntent.BALANCE_QUERY, None
 
     if payment_hits > credit_hits:
-        return VoiceIntent.PAYMENT
+        return VoiceIntent.PAYMENT, None
     if credit_hits > payment_hits:
-        return VoiceIntent.CREDIT
+        return VoiceIntent.CREDIT, None
     if credit_hits > 0 and payment_hits > 0:
         if token_set & {"payment", "paid", "jama", "received", "deduct", "minus"}:
-            return VoiceIntent.PAYMENT
-        return VoiceIntent.CREDIT
+            return VoiceIntent.PAYMENT, None
+        return VoiceIntent.CREDIT, None
 
     if balance_hits > 0:
-        return VoiceIntent.SHOP_SUMMARY if summary_hits > 0 else VoiceIntent.BALANCE_QUERY
+        return (VoiceIntent.SHOP_SUMMARY if summary_hits > 0 else VoiceIntent.BALANCE_QUERY), None
 
     if summary_hits > 0 and amount_paise is None:
-        return VoiceIntent.SHOP_SUMMARY
+        return VoiceIntent.SHOP_SUMMARY, None
 
-    return VoiceIntent.UNKNOWN
+    return VoiceIntent.UNKNOWN, None
 
 
 def _extract_customer_name(text_without_amount: str) -> Optional[str]:
@@ -534,23 +598,74 @@ def _score_customer(query_name: str, cust: _CustomerRecord) -> tuple[float, str]
     return round(best, 3), "fuzzy_match"
 
 
+def _extract_item_noun_note(tokens: list[str]) -> str:
+    """Capture descriptive purchase item nouns (e.g. 'Groceries', 'Products') as note."""
+    for tok in tokens:
+        low = tok.lower()
+        if low in _ITEM_NOUNS:
+            return low.title()
+    return ""
+
+
 def _build_tts_prompt(
     intent: VoiceIntent,
     language: str,
     customer_name: Optional[str],
+    amount_paise: Optional[int],
     amount_display: Optional[str],
     needs_disambiguation: bool,
     is_new_customer: bool,
+    current_balance_paise: Optional[int] = None,
+    projected_balance_paise: Optional[int] = None,
     matched_balance_display: Optional[str] = None,
     candidates: Optional[list[CandidateCustomer]] = None,
     dashboard_summary: Optional["DashboardSummary"] = None,
+    conflict_reason: Optional[str] = None,
 ) -> str:
-    """Create a clear, concise confirmation prompt for browser speechSynthesis."""
+    """Create a natural, localized confirmation/response prompt for speechSynthesis."""
+    amt_num = paise_to_rupees_str(amount_paise) if amount_paise is not None else None
+    cur_num = paise_to_rupees_str(current_balance_paise) if current_balance_paise is not None else None
+    proj_num = paise_to_rupees_str(projected_balance_paise) if projected_balance_paise is not None else None
+    cur_disp = format_inr(current_balance_paise) if current_balance_paise is not None else matched_balance_display
+    proj_disp = format_inr(projected_balance_paise) if projected_balance_paise is not None else None
+
     if intent == VoiceIntent.CANCEL:
+        if language == "hi-IN":
+            return "रद्द किया गया। खाते में कोई बदलाव नहीं हुआ।"
+        if language == "te-IN":
+            return "రద్దు చేయబడింది. ఖాతాలో ఎలాంటి మార్పు చేయలేదు."
         return "Cancelled. No changes were saved to the ledger."
+
+    if conflict_reason == "multiple_amounts" or conflict_reason == "conflicting_intents":
+        if language == "hi-IN":
+            return "एक ही वाक्य में उधार और जमा या दो राशियाँ मिलीं। कृपया सही विवरण चुनें या दोबारा बोलें।"
+        if language == "te-IN":
+            return "ఒకే వాక్యంలో రెండు మొత్తాలు లేదా వేర్వేరు లావాదేవీలు ఉన్నాయి. దయచేసి సరిచేసి మళ్లీ చెప్పండి."
+        return "Found conflicting credit and payment details in one command. Please clarify or edit manually."
+
+    if conflict_reason == "ambiguous_i_paid":
+        if language == "hi-IN":
+            return "कृपया स्पष्ट करें: क्या ग्राहक ने पैसे जमा किए या आपने उधार दिया? नीचे विकल्प चुनें।"
+        if language == "te-IN":
+            return "దయచేసి స్పష్టం చేయండి: కస్టమర్ చెల్లించారా లేదా మీరు ఖాతాలో జత చేస్తున్నారా? క్రింద ఎంచుకోండి."
+        return (
+            f"Did {customer_name or 'the customer'} pay {amount_display or 'this amount'} "
+            "or are you adding credit? Please choose Credit or Payment below."
+        )
 
     if intent == VoiceIntent.SHOP_SUMMARY:
         if dashboard_summary is not None:
+            tot_num = paise_to_rupees_str(dashboard_summary.total_receivable_paise)
+            if language == "hi-IN":
+                return (
+                    f"{dashboard_summary.shop_name} का कुल बकाया {tot_num} रुपये है, "
+                    f"{dashboard_summary.total_customers} में से {dashboard_summary.customers_with_dues} ग्राहकों पर।"
+                )
+            if language == "te-IN":
+                return (
+                    f"{dashboard_summary.shop_name} మొత్తం రావాల్సిన బాకీ {tot_num} రూపాయలు, "
+                    f"{dashboard_summary.total_customers} మందిలో {dashboard_summary.customers_with_dues} కస్టమర్ల వద్ద ఉంది."
+                )
             return (
                 f"{dashboard_summary.shop_name} has {dashboard_summary.total_receivable_display} "
                 f"total pending credit across {dashboard_summary.customers_with_dues} of "
@@ -560,6 +675,11 @@ def _build_tts_prompt(
 
     if intent == VoiceIntent.REMINDER_QUERY:
         if dashboard_summary is not None:
+            tot_num = paise_to_rupees_str(dashboard_summary.total_receivable_paise)
+            if language == "hi-IN":
+                return f"{dashboard_summary.customers_with_dues} ग्राहकों का कुल {tot_num} रुपये बकाया है। रिमाइंडर देखने के लिए रिमाइंडर टैब खोलें।"
+            if language == "te-IN":
+                return f"{dashboard_summary.customers_with_dues} కస్టమర్ల వద్ద మొత్తం {tot_num} రూపాయలు బాకీ ఉంది. రిమైండర్లు చూడటానికి రిమైండర్స్ ట్యాబ్ తెరవండి."
             return (
                 f"You have {dashboard_summary.customers_with_dues} customers with pending dues "
                 f"totaling {dashboard_summary.total_receivable_display}. Open Reminders to preview or copy messages."
@@ -568,52 +688,133 @@ def _build_tts_prompt(
 
     if intent == VoiceIntent.DELETE_CUSTOMER:
         if needs_disambiguation and customer_name:
+            if language == "hi-IN":
+                return f"{customer_name} नाम के एक से अधिक ग्राहक हैं। हटाने के लिए सही ग्राहक चुनें।"
+            if language == "te-IN":
+                return f"{customer_name} పేరుతో ఒకటి కంటే ఎక్కువ కస్టమర్లు ఉన్నారు. తొలగించాల్సిన కస్టమర్‌ను ఎంచుకోండి."
             return f"Multiple customers match {customer_name}. Please select which customer to remove."
         if customer_name and matched_balance_display is not None:
+            if language == "hi-IN":
+                return f"क्या {customer_name} (बकाया {cur_num} रुपये) को खाते से हटाना है?"
+            if language == "te-IN":
+                return f"{customer_name} (బాకీ {cur_num} రూపాయలు) ను ఖాతా నుండి తొలగించాలా?"
             return (
                 f"Confirm removing customer {customer_name} (current balance {matched_balance_display})? "
                 "This also deletes their history."
             )
         if customer_name:
+            if language == "hi-IN":
+                return f"{customer_name} नाम का कोई ग्राहक नहीं मिला।"
+            if language == "te-IN":
+                return f"{customer_name} పేరుతో కస్టమర్ కనబడలేదు."
             return f"Could not find an existing customer named {customer_name} to remove."
         return "Please tell me which customer you want to remove."
 
     if intent == VoiceIntent.CREATE_CUSTOMER:
         if customer_name and not is_new_customer and matched_balance_display is not None:
+            if language == "hi-IN":
+                return f"{customer_name} पहले से खाते में हैं, जिनका बकाया {cur_num} रुपये है।"
+            if language == "te-IN":
+                return f"{customer_name} ఇప్పటికే ఖాతాలో ఉన్నారు, ప్రస్తుత బాకీ {cur_num} రూపాయలు."
             return f"{customer_name} already exists with balance {matched_balance_display}."
         if customer_name:
+            if language == "hi-IN":
+                return f"क्या नया ग्राहक {customer_name} खाते में जोड़ें?"
+            if language == "te-IN":
+                return f"కొత్త కస్టమర్ {customer_name} ను ఖాతాలో చేర్చాలా?"
             return f"Confirm adding new customer {customer_name} to your khata?"
         return "Please tell me the new customer name."
 
+    if intent == VoiceIntent.TRANSACTION_HISTORY:
+        if needs_disambiguation and customer_name:
+            if language == "hi-IN":
+                return f"{customer_name} नाम के एक से अधिक ग्राहक हैं। लेनदेन देखने के लिए सही ग्राहक चुनें।"
+            if language == "te-IN":
+                return f"{customer_name} పేరుతో ఒకటి కంటే ఎక్కువ కస్టమర్లు ఉన్నారు. లావాదేవీలు చూడటానికి కస్టమర్‌ను ఎంచుకోండి."
+            return f"Multiple customers match {customer_name}. Please select which customer's transactions to view."
+        if customer_name and matched_balance_display is not None:
+            if language == "hi-IN":
+                return f"{customer_name} का पासबुक विवरण तैयार है। वर्तमान बकाया {cur_num} रुपये है।"
+            if language == "te-IN":
+                return f"{customer_name} ఖాతా వివరాలు సిద్ధంగా ఉన్నాయి. ప్రస్తుత బాకీ {cur_num} రూపాయలు."
+            return f"Showing recent transactions for {customer_name}. Current balance is {matched_balance_display}."
+        if customer_name:
+            if language == "hi-IN":
+                return f"{customer_name} का कोई खाता नहीं मिला।"
+            if language == "te-IN":
+                return f"{customer_name} ఖాతా కనబడలేదు."
+            return f"Could not find an existing khata for {customer_name}."
+        return "Please tell me which customer's transactions you want to see."
+
     if intent == VoiceIntent.BALANCE_QUERY:
         if needs_disambiguation and candidates:
+            if language == "hi-IN":
+                parts = [f"{c.name} का बकाया {paise_to_rupees_str(c.balance_paise)} रुपये" for c in candidates[:3]]
+                return f"{len(candidates)} मिलते-जुलते ग्राहक मिले: " + ", ".join(parts) + "।"
+            if language == "te-IN":
+                parts = [f"{c.name} బాకీ {paise_to_rupees_str(c.balance_paise)} రూపాయలు" for c in candidates[:3]]
+                return f"{len(candidates)} కస్టమర్లు ఉన్నారు: " + ", ".join(parts) + "."
             parts = [f"{c.name} owes {c.balance_display}" for c in candidates[:3]]
             return f"Found {len(candidates)} matching customers: " + ", ".join(parts) + "."
         if customer_name and matched_balance_display is not None:
-            return f"{customer_name} has an outstanding balance of {matched_balance_display}."
+            if language == "hi-IN":
+                return f"{customer_name} का बकाया {cur_num} रुपये है।"
+            if language == "te-IN":
+                return f"{customer_name} చెల్లించాల్సిన మొత్తం {cur_num} రూపాయలు."
+            return f"{customer_name}'s pending balance is {matched_balance_display}."
         if customer_name:
+            if language == "hi-IN":
+                return f"{customer_name} का कोई खाता नहीं मिला।"
+            if language == "te-IN":
+                return f"{customer_name} ఖాతా కనబడలేదు."
             return f"Could not find an existing khata for {customer_name}."
-        if dashboard_summary is not None:
-            return (
-                f"Total pending credit across {dashboard_summary.customers_with_dues} customers is "
-                f"{dashboard_summary.total_receivable_display}."
-            )
         return "Please tell me the customer name to check their balance."
 
     if needs_disambiguation and customer_name:
+        if language == "hi-IN":
+            return f"{customer_name} नाम के एक से अधिक ग्राहक हैं। पुष्टि करने से पहले सही ग्राहक चुनें।"
+        if language == "te-IN":
+            return f"{customer_name} పేరుతో పలువురు కస్టమర్లు ఉన్నారు. నిర్ధారించే ముందు సరైన కస్టమర్‌ను ఎంచుకోండి."
         return f"Multiple customers match {customer_name}. Please select the exact customer before confirming."
 
     if intent in {VoiceIntent.CREDIT, VoiceIntent.PAYMENT} and customer_name and amount_display:
-        action_en = "credit" if intent == VoiceIntent.CREDIT else "payment"
-        new_tag = " (new customer)" if is_new_customer else ""
-        if language == "hi-IN":
-            action_hi = "udhar jodne" if intent == VoiceIntent.CREDIT else "jama karne"
-            return f"{customer_name}{new_tag} ke khate mein {amount_display} {action_hi} ki pushti karein?"
-        if language == "te-IN":
-            action_te = "khata lo add cheyyadaniki" if intent == VoiceIntent.CREDIT else "payment record cheyyadaniki"
-            return f"{customer_name}{new_tag} {action_te} {amount_display} confirm cheyyala?"
-        return f"Confirm recording {amount_display} {action_en} for {customer_name}{new_tag}?"
+        if is_new_customer:
+            if language == "hi-IN":
+                if intent == VoiceIntent.CREDIT:
+                    return f"{customer_name} खातों में नहीं मिले। क्या नया ग्राहक जोड़कर {amt_num} रुपये उधार दर्ज करें?"
+                return f"{customer_name} खातों में नहीं मिले। क्या नया ग्राहक जोड़कर {amt_num} रुपये जमा दर्ज करें?"
+            if language == "te-IN":
+                if intent == VoiceIntent.CREDIT:
+                    return f"{customer_name} ఖాతాలో లేరు. కొత్త కస్టమర్‌ను చేర్చి {amt_num} రూపాయలు ఖాతాలో జత చేయాలా?"
+                return f"{customer_name} ఖాతాలో లేరు. కొత్త కస్టమర్‌ను చేర్చి {amt_num} రూపాయలు చెల్లింపు నమోదు చేయాలా?"
+            if intent == VoiceIntent.CREDIT:
+                return f"I couldn't find {customer_name}. Shall I create a new customer account and record {amount_display} as credit?"
+            return f"I couldn't find {customer_name}. Shall I create a new customer account and record {amount_display} as payment?"
 
+        if current_balance_paise is not None and projected_balance_paise is not None:
+            if language == "hi-IN":
+                if intent == VoiceIntent.CREDIT:
+                    return f"{customer_name} का मौजूदा बकाया {cur_num} रुपये है। क्या {amt_num} रुपये जोड़ें, जिससे कुल {proj_num} रुपये हो जाएगा?"
+                return f"{customer_name} का मौजूदा बकाया {cur_num} रुपये है। क्या {amt_num} रुपये जमा दर्ज करें, जिससे शेष {proj_num} रुपये रहेगा?"
+            if language == "te-IN":
+                if intent == VoiceIntent.CREDIT:
+                    return f"{customer_name} ప్రస్తుత బాకీ {cur_num} రూపాయలు. {amt_num} రూపాయలు జత చేసి మొత్తం {proj_num} రూపాయలు చేయాలా?"
+                return f"{customer_name} ప్రస్తుత బాకీ {cur_num} రూపాయలు. {amt_num} రూపాయలు చెల్లింపు నమోదు చేసి, మిగిలిన బాకీ {proj_num} రూపాయలుగా చేయాలా?"
+            if intent == VoiceIntent.CREDIT:
+                return f"{customer_name} currently owes {cur_disp}. Shall I add {amount_display}, making the total {proj_disp}?"
+            return f"{customer_name} currently owes {cur_disp}. Shall I record a payment of {amount_display}, leaving a balance of {proj_disp}?"
+
+    if intent in {VoiceIntent.CREDIT, VoiceIntent.PAYMENT} and customer_name and not amount_display:
+        if language == "hi-IN":
+            return f"{customer_name} के लिए सही राशि नहीं मिली। कृपया नीचे राशि दर्ज करें या दोबारा बोलें।"
+        if language == "te-IN":
+            return f"{customer_name} కోసం మొత్తం స్పష్టంగా వినిపించలేదు. దయచేసి క్రింద మొత్తం నమోదు చేయండి లేదా మళ్లీ చెప్పండి."
+        return f"Missing amount for {customer_name}. Please enter the amount below or retry."
+
+    if language == "hi-IN":
+        return "पूरा विवरण समझ नहीं आया। कृपया नीचे सही जानकारी भरें या दोबारा बोलें।"
+    if language == "te-IN":
+        return "పూర్తి వివరాలు అర్థం కాలేదు. దయచేసి క్రింద వివరాలు సరిచేయండి లేదా మళ్లీ చెప్పండి."
     return "Could not understand all details. Please edit the fields manually or speak again."
 
 
@@ -627,14 +828,19 @@ def parse_voice_transcript(
     normalized, script_hint = _normalize_transcript(transcript)
     all_tokens = normalized.lower().split()
     detected_lang = _detect_language(all_tokens, language, script_hint)
+    response_lang = language if language in {"hi-IN", "te-IN"} else detected_lang
 
     extracted_phone, text_no_phone = _extract_phone(normalized)
-    amount_paise, text_no_amount = _extract_amount_paise(text_no_phone)
-    intent = _classify_intent(normalized, all_tokens, amount_paise)
+    amount_paise, has_multiple_amounts, text_no_amount = _extract_amount_paise(text_no_phone)
+    intent, conflict_reason = _classify_intent(
+        normalized, all_tokens, amount_paise, has_multiple_amounts
+    )
 
     note = ""
     if intent in {VoiceIntent.CREDIT, VoiceIntent.PAYMENT}:
         note, text_no_amount = _extract_note(text_no_amount)
+        if not note:
+            note = _extract_item_noun_note(all_tokens)
 
     extracted_name = (
         None
@@ -642,7 +848,6 @@ def parse_voice_transcript(
         else _extract_customer_name(text_no_amount)
     )
 
-    # If user asked for "balance" with no customer name, treat as shop summary
     if intent == VoiceIntent.BALANCE_QUERY and not extracted_name:
         intent = VoiceIntent.SHOP_SUMMARY
 
@@ -682,6 +887,7 @@ def parse_voice_transcript(
 
     needs_disambiguation = False
     matched_customer_id: Optional[int] = None
+    matched_balance_paise: Optional[int] = None
     matched_balance_display: Optional[str] = None
     resolved_name = extracted_name
     is_new_customer = False
@@ -696,14 +902,46 @@ def parse_voice_transcript(
         elif top.match_score >= 0.72:
             matched_customer_id = top.id
             resolved_name = top.name
+            matched_balance_paise = top.balance_paise
             matched_balance_display = top.balance_display
         else:
             is_new_customer = bool(extracted_name)
     else:
         is_new_customer = bool(extracted_name)
 
+    tx_type: Optional[TransactionType] = None
+    if intent == VoiceIntent.CREDIT:
+        tx_type = TransactionType.CREDIT
+    elif intent == VoiceIntent.PAYMENT:
+        tx_type = TransactionType.PAYMENT
+
+    current_balance_paise: Optional[int] = matched_balance_paise
+    projected_balance_paise: Optional[int] = None
+    if tx_type is not None:
+        if current_balance_paise is None and is_new_customer and resolved_name:
+            current_balance_paise = 0
+
+        if current_balance_paise is not None and amount_paise is not None:
+            projected_balance_paise = (
+                current_balance_paise + amount_paise
+                if tx_type == TransactionType.CREDIT
+                else current_balance_paise - amount_paise
+            )
+
     warnings: list[str] = []
-    if intent in {VoiceIntent.CREDIT, VoiceIntent.PAYMENT}:
+    if conflict_reason == "multiple_amounts":
+        warnings.append(
+            "Multiple amounts detected in one command. Please speak one transaction at a time or edit manually."
+        )
+    elif conflict_reason == "conflicting_intents":
+        warnings.append(
+            "Conflicting credit and payment actions detected. Please clarify or choose Credit/Payment below."
+        )
+    elif conflict_reason == "ambiguous_i_paid":
+        warnings.append(
+            "Unclear direction ('I paid ...'). Choose Credit if adding udhaar, or Payment if customer paid you."
+        )
+    elif intent in {VoiceIntent.CREDIT, VoiceIntent.PAYMENT}:
         if amount_paise is None:
             warnings.append("Missing transaction amount. Please enter amount manually.")
         if not resolved_name:
@@ -735,12 +973,6 @@ def parse_voice_transcript(
             "Could not tell the exact action. Choose Credit, Payment, or edit the fields below."
         )
 
-    tx_type: Optional[TransactionType] = None
-    if intent == VoiceIntent.CREDIT:
-        tx_type = TransactionType.CREDIT
-    elif intent == VoiceIntent.PAYMENT:
-        tx_type = TransactionType.PAYMENT
-
     amount_rupees = paise_to_rupees_str(amount_paise) if amount_paise is not None else None
     amount_display = format_inr(amount_paise) if amount_paise is not None else None
 
@@ -755,6 +987,7 @@ def parse_voice_transcript(
             and amount_paise > 0
             and bool(resolved_name)
             and not needs_disambiguation
+            and conflict_reason is None
         )
 
     confidence = 0.0
@@ -762,6 +995,8 @@ def parse_voice_transcript(
         confidence = 0.94
     elif intent == VoiceIntent.BALANCE_QUERY:
         confidence = 0.90 if matched_customer_id else (0.82 if candidates else 0.55)
+    elif intent == VoiceIntent.TRANSACTION_HISTORY:
+        confidence = 0.90 if matched_customer_id else (0.80 if candidates else 0.55)
     elif intent == VoiceIntent.DELETE_CUSTOMER:
         confidence = 0.90 if matched_customer_id else 0.55
     elif intent == VoiceIntent.CREATE_CUSTOMER:
@@ -780,14 +1015,18 @@ def parse_voice_transcript(
 
     tts_prompt = _build_tts_prompt(
         intent=intent,
-        language=detected_lang,
+        language=response_lang,
         customer_name=resolved_name,
+        amount_paise=amount_paise,
         amount_display=amount_display,
         needs_disambiguation=needs_disambiguation,
         is_new_customer=is_new_customer,
+        current_balance_paise=current_balance_paise,
+        projected_balance_paise=projected_balance_paise,
         matched_balance_display=matched_balance_display,
         candidates=candidates,
         dashboard_summary=dashboard_summary,
+        conflict_reason=conflict_reason,
     )
 
     return VoiceParseResponse(
@@ -816,6 +1055,14 @@ def parse_voice_transcript(
             amount_paise=amount_paise,
             amount_rupees=amount_rupees,
             amount_display=amount_display,
+            current_balance_paise=current_balance_paise,
+            current_balance_display=(
+                format_inr(current_balance_paise) if current_balance_paise is not None else None
+            ),
+            projected_balance_paise=projected_balance_paise,
+            projected_balance_display=(
+                format_inr(projected_balance_paise) if projected_balance_paise is not None else None
+            ),
             note=note,
             language_detected=detected_lang,
             is_new_customer=is_new_customer,

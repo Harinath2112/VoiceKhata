@@ -8,6 +8,7 @@ import {
   type SpeechRecognitionLike,
 } from '../services/speech';
 import type {
+  CandidateCustomer,
   CustomerOut,
   DeleteCustomerOut,
   SupportedLanguage,
@@ -16,7 +17,13 @@ import type {
   VoiceParseResponse,
   VoiceState,
 } from '../types/api';
-import { generateClientTxId } from '../utils/format';
+import {
+  formatPaiseInr,
+  formatPaiseNumber,
+  generateClientTxId,
+  getLocalizedVoiceStrings,
+  rupeesStrToPaise,
+} from '../utils/format';
 
 export type DraftActionKind = 'TRANSACTION' | 'DELETE_CUSTOMER' | 'CREATE_CUSTOMER';
 
@@ -26,9 +33,12 @@ export interface EditableDraft {
   customerId: number | null;
   customerName: string;
   customerPhone: string;
+  currentBalancePaise: number | null;
+  isNewCustomer: boolean;
   amountRupees: string;
   note: string;
   clientTxId: string;
+  conflictUnresolved?: boolean;
 }
 
 export interface UseVoiceSessionOptions {
@@ -180,6 +190,90 @@ export function classifyConfirmationSpeech(raw: string): ConfirmationVoiceIntent
   return 'unknown';
 }
 
+function buildLocalizedConfirmPrompt(
+  lang: SupportedLanguage,
+  customerName: string,
+  txType: TransactionType,
+  amountRupees: string,
+  currentBalancePaise: number | null,
+  isNewCustomer: boolean,
+): string {
+  const amtPaise = rupeesStrToPaise(amountRupees);
+  const amtDisp = amtPaise !== null ? formatPaiseInr(amtPaise) : `₹${amountRupees}`;
+
+  if (isNewCustomer) {
+    if (lang === 'hi-IN') {
+      return txType === 'CREDIT'
+        ? `${customerName} खातों में नहीं मिले। क्या नया ग्राहक जोड़कर ${amountRupees} रुपये उधार दर्ज करें?`
+        : `${customerName} खातों में नहीं मिले। क्या नया ग्राहक जोड़कर ${amountRupees} रुपये जमा दर्ज करें?`;
+    }
+    if (lang === 'te-IN') {
+      return txType === 'CREDIT'
+        ? `${customerName} ఖాతాలో లేరు. కొత్త కస్టమర్‌ను చేర్చి ${amountRupees} రూపాయలు జత చేయాలా?`
+        : `${customerName} ఖాతాలో లేరు. కొత్త కస్టమర్‌ను చేర్చి ${amountRupees} రూపాయలు చెల్లింపు నమోదు చేయాలా?`;
+    }
+    return txType === 'CREDIT'
+      ? `I couldn't find ${customerName}. Shall I create a new customer account and record ${amtDisp} as credit?`
+      : `I couldn't find ${customerName}. Shall I create a new customer account and record ${amtDisp} as payment?`;
+  }
+
+  if (currentBalancePaise !== null && amtPaise !== null) {
+    const curNum = formatPaiseNumber(currentBalancePaise);
+    const curDisp = formatPaiseInr(currentBalancePaise);
+    const projPaise =
+      txType === 'CREDIT' ? currentBalancePaise + amtPaise : currentBalancePaise - amtPaise;
+    const projNum = formatPaiseNumber(projPaise);
+    const projDisp = formatPaiseInr(projPaise);
+
+    if (lang === 'hi-IN') {
+      return txType === 'CREDIT'
+        ? `${customerName} का मौजूदा बकाया ${curNum} रुपये है। क्या ${amountRupees} रुपये जोड़ें, जिससे कुल ${projNum} रुपये हो जाएगा?`
+        : `${customerName} का मौजूदा बकाया ${curNum} रुपये है। क्या ${amountRupees} रुपये जमा दर्ज करें, जिससे शेष ${projNum} रुपये रहेगा?`;
+    }
+    if (lang === 'te-IN') {
+      return txType === 'CREDIT'
+        ? `${customerName} ప్రస్తుత బాకీ ${curNum} రూపాయలు. ${amountRupees} రూపాయలు జత చేసి మొత్తం ${projNum} రూపాయలు చేయాలా?`
+        : `${customerName} ప్రస్తుత బాకీ ${curNum} రూపాయలు. ${amountRupees} రూపాయలు చెల్లింపు నమోదు చేసి, మిగిలిన బాకీ ${projNum} రూపాయలుగా చేయాలా?`;
+    }
+    return txType === 'CREDIT'
+      ? `${customerName} currently owes ${curDisp}. Shall I add ${amtDisp}, making the total ${projDisp}?`
+      : `${customerName} currently owes ${curDisp}. Shall I record a payment of ${amtDisp}, leaving a balance of ${projDisp}?`;
+  }
+
+  return `Confirm recording ${amtDisp} ${txType === 'CREDIT' ? 'credit' : 'payment'} for ${customerName}?`;
+}
+
+function buildLocalizedSuccessPrompt(
+  lang: SupportedLanguage,
+  saved: TransactionOut,
+): string {
+  const amtNum = formatPaiseNumber(saved.amount_paise);
+  const balNum = formatPaiseNumber(saved.balance_after_paise);
+
+  if (saved.duplicate_prevented) {
+    if (lang === 'hi-IN') {
+      return `${saved.customer_name} के लिए ${amtNum} रुपये की एंट्री पहले से दर्ज है। दोहरी एंट्री रोकी गई।`;
+    }
+    if (lang === 'te-IN') {
+      return `${saved.customer_name} కోసం ${amtNum} రూపాయల ఎంట్రీ ఇప్పటికే నమోదైంది. డూప్లికేట్ నిరోధించబడింది.`;
+    }
+    return `Already recorded ${saved.amount_display} for ${saved.customer_name}. Duplicate prevented.`;
+  }
+
+  if (lang === 'hi-IN') {
+    const verb = saved.tx_type === 'CREDIT' ? 'उधार जोड़े गए' : 'जमा दर्ज किए गए';
+    return `लेनदेन दर्ज हो गया। ${saved.customer_name} के खाते में ${amtNum} रुपये ${verb}। नया बकाया ${balNum} रुपये है।`;
+  }
+  if (lang === 'te-IN') {
+    const verb = saved.tx_type === 'CREDIT' ? 'ఖాతాలో జత చేయబడ్డాయి' : 'చెల్లింపు నమోదైంది';
+    return `లావాదేవీ నమోదైంది. ${saved.customer_name} ఖాతాలో ${amtNum} రూపాయలు ${verb}. కొత్త బాకీ ${balNum} రూపాయలు.`;
+  }
+
+  const actionLabel =
+    saved.tx_type === 'CREDIT' ? 'credit added for' : 'payment recorded from';
+  return `Transaction recorded. ${saved.amount_display} ${actionLabel} ${saved.customer_name}. Updated balance is ${saved.balance_after_display}.`;
+}
+
 export function useVoiceSession({
   language,
   onDataChanged,
@@ -187,8 +281,8 @@ export function useVoiceSession({
   const [voiceState, setVoiceState] = useState<VoiceState>('Idle');
   const [transcript, setTranscript] = useState<string>('');
   const [interimTranscript, setInterimTranscript] = useState<string>('');
-  const [assistantMessage, setAssistantMessage] = useState<string>(
-    'Tap the mic and speak any command in English, Hinglish, or Tenglish — add/pay khata, check balances, or manage customers.',
+  const [assistantMessage, setAssistantMessage] = useState<string>(() =>
+    getLocalizedVoiceStrings(language).ready,
   );
   const [parseResult, setParseResult] = useState<VoiceParseResponse | null>(null);
   const [draft, setDraft] = useState<EditableDraft | null>(null);
@@ -214,6 +308,9 @@ export function useVoiceSession({
 
   useEffect(() => {
     languageRef.current = language;
+    if (voiceStateRef.current === 'Idle') {
+      setAssistantMessage(getLocalizedVoiceStrings(language).ready);
+    }
   }, [language]);
 
   useEffect(() => {
@@ -294,11 +391,12 @@ export function useVoiceSession({
     setDeletedCustomer(null);
     setVoiceState('Idle');
     voiceStateRef.current = 'Idle';
-    setAssistantMessage('Cancelled. No changes were saved.');
+    setAssistantMessage(getLocalizedVoiceStrings(languageRef.current).cancelled);
   }, [stopMicIfActive]);
 
   const confirmDraft = useCallback(async () => {
     const activeDraft = draftRef.current;
+    const strings = getLocalizedVoiceStrings(languageRef.current);
     if (voiceStateRef.current !== 'Confirming' || !activeDraft) {
       return;
     }
@@ -308,11 +406,7 @@ export function useVoiceSession({
 
     if (activeDraft.actionKind === 'DELETE_CUSTOMER') {
       if (activeDraft.customerId === null) {
-        setErrorMessage('Please select the exact customer to remove.');
-        return;
-      }
-      if (parseResultRef.current?.needs_disambiguation && activeDraft.customerId === null) {
-        setErrorMessage('Please select the exact customer before removing.');
+        setErrorMessage(strings.pickExactCustomer);
         return;
       }
 
@@ -333,7 +427,12 @@ export function useVoiceSession({
         startedFromMicRef.current = false;
         setVoiceState('Success');
         voiceStateRef.current = 'Success';
-        const msg = `Removed customer ${deleted.deleted_name} from VoiceKhata.`;
+        const msg =
+          languageRef.current === 'hi-IN'
+            ? `ग्राहक ${deleted.deleted_name} को खाते से हटाया गया।`
+            : languageRef.current === 'te-IN'
+              ? `కస్టమర్ ${deleted.deleted_name} ను ఖాతా నుండి తొలగించాము.`
+              : `Removed customer ${deleted.deleted_name} from VoiceKhata.`;
         setAssistantMessage(msg);
         maybeSpeak(msg);
         onDataChanged?.();
@@ -353,7 +452,7 @@ export function useVoiceSession({
     if (activeDraft.actionKind === 'CREATE_CUSTOMER') {
       const cleanName = activeDraft.customerName.trim();
       if (!cleanName) {
-        setErrorMessage('Please enter a customer name.');
+        setErrorMessage(strings.missingCustomer);
         return;
       }
 
@@ -379,7 +478,12 @@ export function useVoiceSession({
         startedFromMicRef.current = false;
         setVoiceState('Success');
         voiceStateRef.current = 'Success';
-        const msg = `Added new customer ${created.name} to VoiceKhata.`;
+        const msg =
+          languageRef.current === 'hi-IN'
+            ? `नया ग्राहक ${created.name} जोड़ा गया।`
+            : languageRef.current === 'te-IN'
+              ? `కొత్త కస్టమర్ ${created.name} ఖాతా సృష్టించబడింది.`
+              : `Added new customer ${created.name} to VoiceKhata.`;
         setAssistantMessage(msg);
         maybeSpeak(msg);
         onDataChanged?.();
@@ -397,18 +501,24 @@ export function useVoiceSession({
     }
 
     // Standard TRANSACTION commit
+    if (activeDraft.conflictUnresolved) {
+      setErrorMessage(
+        'Please resolve the conflicting command by selecting Credit or Payment and entering a single amount first.',
+      );
+      return;
+    }
     const cleanName = activeDraft.customerName.trim();
     const cleanAmount = activeDraft.amountRupees.trim();
     if (activeDraft.customerId === null && !cleanName) {
-      setErrorMessage('Please select an existing customer or enter a customer name.');
+      setErrorMessage(strings.missingCustomer);
       return;
     }
-    if (!cleanAmount || Number(cleanAmount) <= 0 || Number.isNaN(Number(cleanAmount))) {
-      setErrorMessage('Please enter a valid amount greater than ₹0.');
+    if (rupeesStrToPaise(cleanAmount) === null) {
+      setErrorMessage(strings.invalidAmount);
       return;
     }
     if (parseResultRef.current?.needs_disambiguation && activeDraft.customerId === null) {
-      setErrorMessage('Please select the exact customer before confirming.');
+      setErrorMessage(strings.pickExactCustomer);
       return;
     }
 
@@ -442,11 +552,7 @@ export function useVoiceSession({
       setVoiceState('Success');
       voiceStateRef.current = 'Success';
 
-      const actionLabel = saved.tx_type === 'CREDIT' ? 'credit added for' : 'payment recorded from';
-      const successMsg = saved.duplicate_prevented
-        ? `Already recorded ${saved.amount_display} for ${saved.customer_name}. Duplicate prevented.`
-        : `Saved! ${saved.amount_display} ${actionLabel} ${saved.customer_name}. New balance: ${saved.balance_after_display}.`;
-
+      const successMsg = buildLocalizedSuccessPrompt(languageRef.current, saved);
       setAssistantMessage(successMsg);
       maybeSpeak(successMsg);
       onDataChanged?.();
@@ -470,11 +576,17 @@ export function useVoiceSession({
       const intent = classifyConfirmationSpeech(spokenText);
       if (intent === 'cancel') {
         cancelDraft();
-        maybeSpeak('Cancelled. No changes saved.');
+        maybeSpeak(getLocalizedVoiceStrings(languageRef.current).cancelled);
         return;
       }
       if (intent === 'confirm') {
         const d = draftRef.current;
+        if (d.conflictUnresolved) {
+          setConfirmationHint(
+            `Heard "${spokenText}", but this command has conflicting details. Choose Credit/Payment and amount below first.`,
+          );
+          return;
+        }
         if (d.actionKind === 'DELETE_CUSTOMER' && d.customerId === null) {
           setConfirmationHint(
             `Heard "${spokenText}", but please pick the exact customer to remove first.`,
@@ -494,9 +606,9 @@ export function useVoiceSession({
             );
             return;
           }
-          if (!d.amountRupees.trim() || !d.customerName.trim()) {
+          if (rupeesStrToPaise(d.amountRupees) === null || !d.customerName.trim()) {
             setConfirmationHint(
-              `Heard "${spokenText}", but customer name or amount is missing. Complete fields below first.`,
+              `Heard "${spokenText}", but customer name or valid amount is missing. Complete fields below first.`,
             );
             return;
           }
@@ -590,10 +702,11 @@ export function useVoiceSession({
   const processTranscript = useCallback(
     async (rawText: string, startedFromMic = false) => {
       const cleaned = rawText.trim();
+      const strings = getLocalizedVoiceStrings(languageRef.current);
       if (!cleaned) {
         setVoiceState('Error');
         voiceStateRef.current = 'Error';
-        setErrorMessage('No speech or text detected. Please try again or enter manually.');
+        setErrorMessage(strings.didNotCatch);
         return;
       }
 
@@ -616,7 +729,7 @@ export function useVoiceSession({
       setDeletedCustomer(null);
       setVoiceState('Processing');
       voiceStateRef.current = 'Processing';
-      setAssistantMessage('Understanding your command...');
+      setAssistantMessage(strings.processing);
 
       try {
         const result = await api.parseVoiceTranscript(cleaned, languageRef.current);
@@ -636,6 +749,7 @@ export function useVoiceSession({
 
         if (
           result.intent === 'BALANCE_QUERY' ||
+          result.intent === 'TRANSACTION_HISTORY' ||
           result.intent === 'SHOP_SUMMARY' ||
           result.intent === 'REMINDER_QUERY'
         ) {
@@ -656,6 +770,8 @@ export function useVoiceSession({
             customerId: result.parsed.matched_customer_id,
             customerName: result.parsed.customer_name ?? '',
             customerPhone: '',
+            currentBalancePaise: result.parsed.current_balance_paise,
+            isNewCustomer: false,
             amountRupees: '',
             note: '',
             clientTxId: result.suggested_client_tx_id || generateClientTxId('del'),
@@ -683,6 +799,8 @@ export function useVoiceSession({
             customerId: result.parsed.matched_customer_id,
             customerName: result.parsed.customer_name ?? '',
             customerPhone: result.parsed.customer_phone ?? '',
+            currentBalancePaise: result.parsed.current_balance_paise,
+            isNewCustomer: result.parsed.is_new_customer,
             amountRupees: '',
             note: '',
             clientTxId: result.suggested_client_tx_id || generateClientTxId('newc'),
@@ -712,9 +830,12 @@ export function useVoiceSession({
           customerId: result.parsed.matched_customer_id,
           customerName: result.parsed.customer_name ?? '',
           customerPhone: result.parsed.customer_phone ?? '',
+          currentBalancePaise: result.parsed.current_balance_paise,
+          isNewCustomer: result.parsed.is_new_customer,
           amountRupees: result.parsed.amount_rupees ?? '',
           note: result.parsed.note ?? '',
           clientTxId: result.suggested_client_tx_id || generateClientTxId('vtx'),
+          conflictUnresolved: result.intent === 'UNKNOWN',
         };
         setDraft(nextDraft);
         draftRef.current = nextDraft;
@@ -774,9 +895,10 @@ export function useVoiceSession({
       return;
     }
 
+    const strings = getLocalizedVoiceStrings(languageRef.current);
     setVoiceState('Listening');
     voiceStateRef.current = 'Listening';
-    setAssistantMessage('Listening... Speak clearly into your microphone.');
+    setAssistantMessage(strings.listening);
 
     recognitionRef.current = startSpeechRecognition({
       language: languageRef.current,
@@ -802,9 +924,10 @@ export function useVoiceSession({
         }
         setVoiceState((prev) => {
           if (prev === 'Listening') {
+            const msg = getLocalizedVoiceStrings(languageRef.current).didNotCatch;
             voiceStateRef.current = 'Error';
-            setErrorMessage('Did not catch anything. Tap the mic to retry or type below.');
-            setAssistantMessage('Did not catch anything. Tap the mic to retry or type below.');
+            setErrorMessage(msg);
+            setAssistantMessage(msg);
             return 'Error';
           }
           return prev;
@@ -824,14 +947,16 @@ export function useVoiceSession({
   }, [stopMicIfActive]);
 
   const selectCandidateCustomer = useCallback(
-    (customer: CustomerOut | { id: number; name: string }) => {
+    (customer: CustomerOut | CandidateCustomer) => {
       let currentDraft: EditableDraft | null = null;
       setDraft((prev) => {
         if (!prev) return prev;
-        const updated = {
+        const updated: EditableDraft = {
           ...prev,
           customerId: customer.id,
           customerName: customer.name,
+          currentBalancePaise: customer.balance_paise,
+          isNewCustomer: false,
         };
         draftRef.current = updated;
         currentDraft = updated;
@@ -846,6 +971,8 @@ export function useVoiceSession({
             ...prev.parsed,
             matched_customer_id: customer.id,
             customer_name: customer.name,
+            current_balance_paise: customer.balance_paise,
+            current_balance_display: customer.balance_display,
             is_new_customer: false,
           },
         };
@@ -854,21 +981,31 @@ export function useVoiceSession({
       });
       setErrorMessage(null);
 
-      if (startedFromMicRef.current && currentDraft) {
+      if (currentDraft) {
         const d = currentDraft as EditableDraft;
         if (d.actionKind === 'DELETE_CUSTOMER') {
-          const prompt = `Confirm removing customer ${customer.name}?`;
+          const prompt = `Confirm removing customer ${customer.name} (current balance ${customer.balance_display})?`;
           setAssistantMessage(prompt);
-          maybeSpeak(prompt, undefined, () => {
-            scheduleConfirmationListening();
-          });
+          if (startedFromMicRef.current) {
+            maybeSpeak(prompt, undefined, () => {
+              scheduleConfirmationListening();
+            });
+          }
         } else if (d.actionKind === 'TRANSACTION' && d.amountRupees.trim()) {
-          const actionWord = d.txType === 'CREDIT' ? 'credit' : 'payment';
-          const prompt = `Confirm ₹${d.amountRupees} ${actionWord} for ${customer.name}?`;
+          const prompt = buildLocalizedConfirmPrompt(
+            languageRef.current,
+            customer.name,
+            d.txType,
+            d.amountRupees,
+            customer.balance_paise,
+            false,
+          );
           setAssistantMessage(prompt);
-          maybeSpeak(prompt, undefined, () => {
-            scheduleConfirmationListening();
-          });
+          if (startedFromMicRef.current && !d.conflictUnresolved) {
+            maybeSpeak(prompt, undefined, () => {
+              scheduleConfirmationListening();
+            });
+          }
         }
       }
     },
@@ -878,7 +1015,14 @@ export function useVoiceSession({
   const updateDraft = useCallback((patch: Partial<EditableDraft>) => {
     setDraft((prev) => {
       if (!prev) return prev;
-      const updated = { ...prev, ...patch };
+      const updated: EditableDraft = {
+        ...prev,
+        ...patch,
+        conflictUnresolved:
+          patch.txType !== undefined || patch.amountRupees !== undefined
+            ? false
+            : prev.conflictUnresolved,
+      };
       draftRef.current = updated;
       return updated;
     });
@@ -890,6 +1034,7 @@ export function useVoiceSession({
       txType?: TransactionType;
       customerId?: number | null;
       customerName?: string;
+      currentBalancePaise?: number | null;
       amountRupees?: string;
       note?: string;
     }) => {
@@ -910,9 +1055,17 @@ export function useVoiceSession({
         customerId: preset.customerId ?? null,
         customerName: preset.customerName ?? '',
         customerPhone: '',
+        currentBalancePaise:
+          preset.currentBalancePaise !== undefined
+            ? preset.currentBalancePaise
+            : preset.customerId === null
+              ? 0
+              : null,
+        isNewCustomer: preset.customerId === null && Boolean(preset.customerName),
         amountRupees: preset.amountRupees ?? '',
         note: preset.note ?? '',
         clientTxId: generateClientTxId('mtx'),
+        conflictUnresolved: false,
       };
       setDraft(nextDraft);
       draftRef.current = nextDraft;
@@ -947,9 +1100,7 @@ export function useVoiceSession({
     setInterimTranscript('');
     setVoiceState('Idle');
     voiceStateRef.current = 'Idle';
-    setAssistantMessage(
-      'Ready. Tap the mic and speak any command in English, Hinglish, or Tenglish.',
-    );
+    setAssistantMessage(getLocalizedVoiceStrings(languageRef.current).ready);
   }, [stopMicIfActive]);
 
   return {

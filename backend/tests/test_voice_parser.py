@@ -159,3 +159,104 @@ def test_tell_me_balance_and_remove_and_create_customer():
     # "Total pending balance" -> SHOP_SUMMARY
     summary = parse_voice_transcript("Tell me the total pending balance", "en-IN", rows)
     assert summary.intent == VoiceIntent.SHOP_SUMMARY
+
+
+def test_natural_english_credit_and_item_phrases():
+    rows = _setup_rows()
+
+    phrases = [
+        ("Hey VoiceKhata, Ramesh took products worth 100 rupees.", 10000),
+        ("Ramesh took 100 rupees worth of products.", 10000),
+        ("Ramesh took 100 rupees.", 10000),
+        ("Ramesh bought groceries worth 250 rupees.", 25000),
+        ("Ramesh purchased items worth 150 rupees.", 15000),
+        ("Ramesh took groceries worth 100 rupees on credit.", 10000),
+        ("Ramesh took 100 rupees from me.", 10000),
+    ]
+    for transcript, expected_paise in phrases:
+        res = parse_voice_transcript(transcript, "en-IN", rows)
+        assert res.intent == VoiceIntent.CREDIT, transcript
+        assert res.parsed.amount_paise == expected_paise, transcript
+        assert res.needs_disambiguation is True, transcript
+        assert res.requires_confirmation is True, transcript
+        # Ambiguous "Ramesh" must NOT allow silent commit before picking a candidate
+        assert res.can_commit is False, transcript
+
+    # Same phrase with unique existing customer "Suresh" IS immediately confirmable
+    suresh_credit = parse_voice_transcript("Hey VoiceKhata, Suresh took products worth 100 rupees.", "en-IN", rows)
+    assert suresh_credit.intent == VoiceIntent.CREDIT
+    assert suresh_credit.parsed.matched_customer_id is not None
+    assert suresh_credit.can_commit is True
+
+    groceries_res = parse_voice_transcript(
+        "Ramesh bought groceries worth 250 rupees.", "en-IN", rows
+    )
+    assert "groceries" in groceries_res.parsed.note.lower()
+
+    # Unknown customer auto-detected cleanly with 0 -> 100 balance preview
+    kiran = parse_voice_transcript("Kiran took products worth 100 rupees.", "en-IN", rows)
+    assert kiran.intent == VoiceIntent.CREDIT
+    assert kiran.parsed.customer_name == "Kiran"
+    assert kiran.parsed.matched_customer_id is None
+    assert kiran.parsed.amount_paise == 10000
+    assert kiran.parsed.current_balance_paise == 0
+    assert kiran.parsed.projected_balance_paise == 10000
+    assert kiran.can_commit is True
+    assert "new customer" in kiran.tts_prompt.lower()
+
+
+def test_conflicting_and_ambiguous_commands_rejected_safely():
+    rows = _setup_rows()
+
+    mixed = parse_voice_transcript("Ramesh took 100 rupees and paid 50 rupees.", "en-IN", rows)
+    assert mixed.intent == VoiceIntent.UNKNOWN
+    assert mixed.parsed.tx_type is None
+    assert mixed.parsed.amount_paise is None
+    assert mixed.can_commit is False
+    assert len(mixed.warnings) > 0
+
+    ambiguous = parse_voice_transcript("I paid Ramesh 100 rupees.", "en-IN", rows)
+    assert ambiguous.intent == VoiceIntent.UNKNOWN
+    assert ambiguous.parsed.tx_type is None
+    assert ambiguous.can_commit is False
+    assert len(ambiguous.warnings) > 0
+
+
+def test_balance_preview_localization_and_transaction_history():
+    rows = _setup_rows()
+
+    credit_preview = parse_voice_transcript("Suresh took products worth 100 rupees", "en-IN", rows)
+    assert credit_preview.intent == VoiceIntent.CREDIT
+    assert credit_preview.parsed.matched_customer_id is not None
+    assert credit_preview.parsed.current_balance_paise == 75000
+    assert credit_preview.parsed.projected_balance_paise == 85000
+    assert "₹750" in credit_preview.tts_prompt
+    assert "₹850" in credit_preview.tts_prompt
+
+    pay_preview = parse_voice_transcript("Suresh paid 250 rupees", "en-IN", rows)
+    assert pay_preview.intent == VoiceIntent.PAYMENT
+    assert pay_preview.parsed.current_balance_paise == 75000
+    assert pay_preview.parsed.projected_balance_paise == 50000
+    assert "₹500" in pay_preview.tts_prompt
+
+    # Selected UI language should localize tts_prompt in Hindi and Telugu
+    hi_prompt = parse_voice_transcript("Suresh took products worth 100 rupees", "hi-IN", rows)
+    assert "750" in hi_prompt.tts_prompt
+    assert "850" in hi_prompt.tts_prompt
+    assert "बकाया" in hi_prompt.tts_prompt
+
+    te_prompt = parse_voice_transcript("Suresh took products worth 100 rupees", "te-IN", rows)
+    assert "750" in te_prompt.tts_prompt
+    assert "850" in te_prompt.tts_prompt
+    assert "బాకీ" in te_prompt.tts_prompt
+
+    # Read-only voice transaction history intent
+    hist_ambig = parse_voice_transcript("Show Ramesh's transactions.", "en-IN", rows)
+    assert hist_ambig.intent == VoiceIntent.TRANSACTION_HISTORY
+    assert hist_ambig.needs_disambiguation is True
+    assert hist_ambig.can_commit is False
+
+    hist_suresh = parse_voice_transcript("Show Suresh's transactions", "en-IN", rows)
+    assert hist_suresh.intent == VoiceIntent.TRANSACTION_HISTORY
+    assert hist_suresh.parsed.customer_name == "Suresh Sharma"
+    assert hist_suresh.can_commit is False

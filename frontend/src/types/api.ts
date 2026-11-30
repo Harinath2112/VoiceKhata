@@ -6,6 +6,7 @@ export type VoiceIntent =
   | 'CREDIT'
   | 'PAYMENT'
   | 'BALANCE_QUERY'
+  | 'TRANSACTION_HISTORY'
   | 'DELETE_CUSTOMER'
   | 'CREATE_CUSTOMER'
   | 'SHOP_SUMMARY'
@@ -116,6 +117,10 @@ export interface ParsedDraft {
   amount_paise: number | null;
   amount_rupees: string | null;
   amount_display: string | null;
+  current_balance_paise: number | null;
+  current_balance_display: string | null;
+  projected_balance_paise: number | null;
+  projected_balance_display: string | null;
   note: string;
   language_detected: string;
   is_new_customer: boolean;
@@ -138,6 +143,7 @@ export interface VoiceParseResponse {
   can_commit: boolean;
   parsed: ParsedDraft;
   candidates: CandidateCustomer[];
+  recent_transactions?: TransactionOut[];
   warnings: string[];
   tts_prompt: string;
   suggested_client_tx_id: string;

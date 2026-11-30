@@ -102,3 +102,94 @@ export function getVoiceStateCopy(lang: SupportedLanguage): {
     error: 'Please retry or edit manually',
   };
 }
+
+/**
+ * Parse a decimal rupee string into exact integer paise without floating-point arithmetic.
+ */
+export function rupeesStrToPaise(input: string): number | null {
+  const cleaned = input.trim();
+  if (!/^\d+(?:\.\d{1,2})?$/.test(cleaned)) {
+    return null;
+  }
+  const [rupeePart, paisePart = ''] = cleaned.split('.');
+  const rupees = Number.parseInt(rupeePart, 10);
+  const paise = Number.parseInt((paisePart + '00').slice(0, 2), 10);
+  if (!Number.isFinite(rupees) || !Number.isFinite(paise)) {
+    return null;
+  }
+  const total = rupees * 100 + paise;
+  return total > 0 ? total : null;
+}
+
+function formatIndianGrouping(num: number): string {
+  const s = String(num);
+  if (s.length <= 3) return s;
+  const lastThree = s.slice(-3);
+  let rest = s.slice(0, -3);
+  const groups: string[] = [];
+  while (rest.length > 2) {
+    groups.unshift(rest.slice(-2));
+    rest = rest.slice(0, -2);
+  }
+  if (rest) groups.unshift(rest);
+  return `${groups.join(',')},${lastThree}`;
+}
+
+export function formatPaiseInr(paise: number): string {
+  const sign = paise < 0 ? '-' : '';
+  const absPaise = Math.abs(Math.trunc(paise));
+  const rupees = Math.floor(absPaise / 100);
+  const rem = absPaise % 100;
+  const grouped = formatIndianGrouping(rupees);
+  if (rem === 0) return `${sign}₹${grouped}`;
+  return `${sign}₹${grouped}.${String(rem).padStart(2, '0')}`;
+}
+
+export function formatPaiseNumber(paise: number): string {
+  const sign = paise < 0 ? '-' : '';
+  const absPaise = Math.abs(Math.trunc(paise));
+  const rupees = Math.floor(absPaise / 100);
+  const rem = absPaise % 100;
+  if (rem === 0) return `${sign}${rupees}`;
+  return `${sign}${rupees}.${String(rem).padStart(2, '0')}`;
+}
+
+export function getLocalizedVoiceStrings(lang: SupportedLanguage) {
+  if (lang === 'hi-IN') {
+    return {
+      ready: 'तैयार हैं। माइक दबाएं और हिंदी, हिंग्लिश या अंग्रेज़ी में बोलें।',
+      listening: 'सुन रहे हैं... कृपया साफ बोलें।',
+      processing: 'आपका आदेश समझ रहे हैं...',
+      cancelled: 'रद्द किया गया। खाते में कोई बदलाव नहीं हुआ।',
+      missingCustomer: 'कृपया मौजूदा ग्राहक चुनें या नया नाम दर्ज करें।',
+      invalidAmount: 'कृपया ₹0 से अधिक सही राशि दर्ज करें।',
+      pickExactCustomer: 'कृपया पुष्टि करने से पहले सही ग्राहक चुनें।',
+      didNotCatch: 'आवाज़ समझ नहीं आई। कृपया माइक दबाकर दोबारा बोलें या नीचे टाइप करें।',
+      retryListen: 'कृपया दोबारा बोलें।',
+    };
+  }
+  if (lang === 'te-IN') {
+    return {
+      ready: 'సిద్ధంగా ఉంది. మైక్ నొక్కి తెలుగు, తెంగ్లీష్ లేదా ఇంగ్లీష్‌లో మాట్లాడండి.',
+      listening: 'వింటున్నాం... దయచేసి స్పష్టంగా మాట్లాడండి.',
+      processing: 'మీ ఆదేశాన్ని పరిశీలిస్తున్నాం...',
+      cancelled: 'రద్దు చేయబడింది. ఖాతాలో ఎలాంటి మార్పు చేయలేదు.',
+      missingCustomer: 'దయచేసి కస్టమర్‌ను ఎంచుకోండి లేదా పేరు నమోదు చేయండి.',
+      invalidAmount: 'దయచేసి ₹0 కంటే ఎక్కువ సరైన మొత్తాన్ని నమోదు చేయండి.',
+      pickExactCustomer: 'నిర్ధారించే ముందు దయచేసి సరైన కస్టమర్‌ను ఎంచుకోండి.',
+      didNotCatch: 'మీ మాట సరిగా వినిపించలేదు. మైక్ నొక్కి మళ్లీ చెప్పండి లేదా టైప్ చేయండి.',
+      retryListen: 'దయచేసి మళ్లీ చెప్పండి.',
+    };
+  }
+  return {
+    ready: 'Ready. Tap the mic and speak any command in English, Hinglish, or Tenglish.',
+    listening: 'Listening... Speak clearly into your microphone.',
+    processing: 'Understanding your command...',
+    cancelled: 'Cancelled. No changes were saved.',
+    missingCustomer: 'Please select an existing customer or enter a customer name.',
+    invalidAmount: 'Please enter a valid amount greater than ₹0.',
+    pickExactCustomer: 'Please select the exact customer before confirming.',
+    didNotCatch: 'Did not catch anything. Tap the mic to retry or type below.',
+    retryListen: 'Please speak again.',
+  };
+}

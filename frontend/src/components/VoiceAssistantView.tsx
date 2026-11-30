@@ -1,10 +1,13 @@
 import { useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDownLeft,
+  ArrowUpRight,
   BellRing,
   Check,
   CheckCircle2,
   Edit3,
+  History,
   Mic,
   MicOff,
   RotateCcw,
@@ -21,6 +24,7 @@ import {
 import type { EditableDraft } from '../hooks/useVoiceSession';
 import { isSpeechRecognitionSupported, isSpeechSynthesisSupported } from '../services/speech';
 import type {
+  CandidateCustomer,
   CustomerOut,
   DeleteCustomerOut,
   SupportedLanguage,
@@ -28,7 +32,13 @@ import type {
   VoiceParseResponse,
   VoiceState,
 } from '../types/api';
-import { LANGUAGE_OPTIONS, getVoiceStateCopy } from '../utils/format';
+import {
+  LANGUAGE_OPTIONS,
+  formatPaiseInr,
+  formatRelativeDateTime,
+  getVoiceStateCopy,
+  rupeesStrToPaise,
+} from '../utils/format';
 import { VoiceStatusBadge } from './VoiceStatusBadge';
 
 interface VoiceAssistantViewProps {
@@ -56,7 +66,7 @@ interface VoiceAssistantViewProps {
   onStartConfirmationListening: () => void;
   onStopConfirmationListening: () => void;
   onProcessText: (text: string) => Promise<void>;
-  onSelectCandidate: (customer: CustomerOut | { id: number; name: string }) => void;
+  onSelectCandidate: (customer: CustomerOut | CandidateCustomer) => void;
   onUpdateDraft: (patch: Partial<EditableDraft>) => void;
   onOpenManualDraft: () => void;
   onConfirmDraft: () => Promise<void>;
@@ -341,6 +351,118 @@ export function VoiceAssistantView({
         </div>
       )}
 
+      {/* Transaction History Result Card (Read-Only) */}
+      {voiceState === 'Confirming' && parseResult?.intent === 'TRANSACTION_HISTORY' && (
+        <section className="rounded-2xl border-2 border-sky-300 bg-white p-5 shadow-sm">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <History className="h-5 w-5 text-sky-700" />
+              <h3 className="text-base font-bold text-stone-900">
+                {parseResult.parsed.customer_name
+                  ? `Passbook: ${parseResult.parsed.customer_name}`
+                  : 'Transaction History'}
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={onResetToIdle}
+              className="min-h-[40px] rounded-lg border border-stone-300 px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100"
+            >
+              Done
+            </button>
+          </div>
+
+          {parseResult.needs_disambiguation && parseResult.candidates.length > 0 ? (
+            <div className="mt-3 space-y-2">
+              <p className="text-xs font-semibold text-stone-600">
+                Multiple customers matched. Open a passbook below:
+              </p>
+              {parseResult.candidates.map((cand) => (
+                <div
+                  key={cand.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50 p-3.5"
+                >
+                  <div>
+                    <div className="font-bold text-stone-900">{cand.name}</div>
+                    <div className="text-xs text-stone-600">{cand.phone ?? 'No phone saved'}</div>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="text-sm font-bold text-rose-700">{cand.balance_display}</span>
+                    <button
+                      type="button"
+                      onClick={() => onViewCustomer(cand.id)}
+                      className="min-h-[40px] rounded-xl bg-stone-900 px-3 text-xs font-semibold text-white hover:bg-stone-800"
+                    >
+                      Open Passbook
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : parseResult.recent_transactions && parseResult.recent_transactions.length > 0 ? (
+            <div className="mt-3 space-y-2">
+              {parseResult.recent_transactions.map((tx) => {
+                const isCredit = tx.tx_type === 'CREDIT';
+                return (
+                  <div
+                    key={tx.id}
+                    className="flex items-center justify-between rounded-xl border border-stone-200 bg-stone-50 px-3.5 py-2.5"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className={`flex h-8 w-8 items-center justify-center rounded-full ${
+                          isCredit ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'
+                        }`}
+                      >
+                        {isCredit ? (
+                          <ArrowUpRight className="h-4 w-4" />
+                        ) : (
+                          <ArrowDownLeft className="h-4 w-4" />
+                        )}
+                      </span>
+                      <div>
+                        <div className="text-xs font-bold text-stone-900">
+                          {tx.note || (isCredit ? 'Credit added' : 'Payment received')}
+                        </div>
+                        <div className="text-[11px] text-stone-500">
+                          {formatRelativeDateTime(tx.created_at)}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div
+                        className={`text-sm font-extrabold ${
+                          isCredit ? 'text-rose-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {isCredit ? '+' : '-'}
+                        {tx.amount_display}
+                      </div>
+                      <div className="text-[11px] text-stone-500">
+                        Bal: {tx.balance_after_display}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+              {parseResult.parsed.matched_customer_id !== null && (
+                <button
+                  type="button"
+                  onClick={() => onViewCustomer(parseResult.parsed.matched_customer_id!)}
+                  className="mt-2 min-h-[44px] w-full rounded-xl bg-stone-900 px-4 text-xs font-bold text-white hover:bg-stone-800"
+                >
+                  Open Full Passbook
+                </button>
+              )}
+            </div>
+          ) : (
+            <p className="mt-3 text-sm text-stone-700">
+              {parseResult.tts_prompt}
+            </p>
+          )}
+        </section>
+      )}
+
       {/* Balance Query Result Card */}
       {voiceState === 'Confirming' && parseResult?.intent === 'BALANCE_QUERY' && (
         <section className="rounded-2xl border-2 border-sky-300 bg-white p-5 shadow-sm">
@@ -613,47 +735,100 @@ export function VoiceAssistantView({
             </div>
           )}
 
-          {draft.actionKind === 'TRANSACTION' && (
+          {draft.actionKind === 'TRANSACTION' && (() => {
+            const parsedAmtPaise = rupeesStrToPaise(draft.amountRupees);
+            const curPaise = draft.currentBalancePaise;
+            const projectedPaise =
+              curPaise !== null && parsedAmtPaise !== null
+                ? draft.txType === 'CREDIT'
+                  ? curPaise + parsedAmtPaise
+                  : curPaise - parsedAmtPaise
+                : null;
+            return (
             <>
-              <div className="mt-4 grid grid-cols-1 gap-3 rounded-xl border border-stone-200 bg-stone-50 p-4 sm:grid-cols-3">
-                <div>
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
-                    Entry Type
+              <div className="mt-4 space-y-3 rounded-xl border border-stone-200 bg-stone-50 p-4">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
+                      Customer
+                    </div>
+                    <div className="mt-1 text-base font-bold text-stone-900">
+                      {draft.customerName || 'Not selected'}
+                      {draft.customerId === null && draft.customerName && (
+                        <span className="ml-1.5 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800">
+                          New Account
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div
-                    className={`mt-1 inline-flex rounded-full px-3 py-1 text-xs font-bold ${
-                      draft.txType === 'CREDIT'
-                        ? 'bg-rose-100 text-rose-800'
-                        : 'bg-emerald-100 text-emerald-800'
-                    }`}
-                  >
-                    {draft.txType === 'CREDIT' ? 'CREDIT (Udhaar +)' : 'PAYMENT (Jama -)'}
+
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
+                      Transaction Type
+                    </div>
+                    <div
+                      className={`mt-1 inline-flex rounded-full px-3 py-1 text-xs font-bold ${
+                        draft.txType === 'CREDIT'
+                          ? 'bg-rose-100 text-rose-800'
+                          : 'bg-emerald-100 text-emerald-800'
+                      }`}
+                    >
+                      {draft.txType === 'CREDIT' ? 'Credit (Udhaar +)' : 'Payment (Jama -)'}
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
-                    Customer
+
+                {/* Current -> Transaction -> Projected Balance Breakdown */}
+                <div className="grid grid-cols-3 gap-2 border-t border-stone-200 pt-3">
+                  <div className="rounded-lg bg-white p-2.5 border border-stone-200">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-stone-500">
+                      Current Balance
+                    </div>
+                    <div className="mt-0.5 text-sm font-extrabold text-stone-900">
+                      {curPaise !== null
+                        ? curPaise < 0
+                          ? `Advance ${formatPaiseInr(Math.abs(curPaise))}`
+                          : formatPaiseInr(curPaise)
+                        : '—'}
+                    </div>
                   </div>
-                  <div className="mt-1 text-base font-bold text-stone-900">
-                    {draft.customerName || 'Not selected'}
-                    {draft.customerId === null && draft.customerName && (
-                      <span className="ml-1.5 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800">
-                        New
-                      </span>
-                    )}
+
+                  <div className="rounded-lg bg-white p-2.5 border border-stone-200">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-stone-500">
+                      Transaction
+                    </div>
+                    <div
+                      className={`mt-0.5 text-sm font-extrabold ${
+                        draft.txType === 'CREDIT' ? 'text-rose-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {parsedAmtPaise !== null
+                        ? `${draft.txType === 'CREDIT' ? '+' : '-'}${formatPaiseInr(parsedAmtPaise)}`
+                        : draft.amountRupees
+                          ? `₹${draft.amountRupees}`
+                          : '—'}
+                    </div>
                   </div>
-                </div>
-                <div>
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-stone-500">
-                    Amount
-                  </div>
-                  <div className="mt-1 text-xl font-extrabold text-stone-900">
-                    {draft.amountRupees ? `₹${draft.amountRupees}` : '—'}
+
+                  <div className="rounded-lg bg-emerald-50 p-2.5 border border-emerald-200">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800">
+                      Projected Balance
+                    </div>
+                    <div className="mt-0.5 text-sm font-extrabold text-emerald-950">
+                      {projectedPaise !== null
+                        ? projectedPaise < 0
+                          ? `Advance ${formatPaiseInr(Math.abs(projectedPaise))}`
+                          : formatPaiseInr(projectedPaise)
+                        : '—'}
+                    </div>
+                    <div className="text-[9px] font-semibold text-emerald-700">
+                      Not saved yet
+                    </div>
                   </div>
                 </div>
               </div>
 
-              {(showManualFields || !parseResult || !draft.amountRupees || !draft.customerName) && (
+              {(showManualFields || !parseResult || !draft.amountRupees || !draft.customerName || draft.conflictUnresolved) && (
                 <div className="mt-4 space-y-3 rounded-xl border border-stone-200 p-4">
                   <div className="text-xs font-bold uppercase tracking-wider text-stone-600">
                     Edit Details Manually
@@ -694,7 +869,11 @@ export function VoiceAssistantView({
                         onChange={(e) => {
                           const val = e.target.value;
                           if (!val) {
-                            onUpdateDraft({ customerId: null });
+                            onUpdateDraft({
+                              customerId: null,
+                              currentBalancePaise: draft.customerName.trim() ? 0 : null,
+                              isNewCustomer: Boolean(draft.customerName.trim()),
+                            });
                           } else {
                             const found = customers.find((c) => c.id === Number(val));
                             if (found) {
@@ -724,6 +903,8 @@ export function VoiceAssistantView({
                           onUpdateDraft({
                             customerName: e.target.value,
                             customerId: null,
+                            currentBalancePaise: e.target.value.trim() ? 0 : null,
+                            isNewCustomer: Boolean(e.target.value.trim()),
                           })
                         }
                         placeholder="e.g. Ramesh Kumar"
@@ -764,7 +945,8 @@ export function VoiceAssistantView({
                 </div>
               )}
             </>
-          )}
+            );
+          })()}
 
           {/* Voice Confirmation Banner */}
           {micSupported && (

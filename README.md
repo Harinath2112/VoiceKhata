@@ -18,18 +18,19 @@ Millions of Indian kirana shops and small merchants extend daily informal credit
 
 ## Solution
 
-**VoiceKhata** lets a merchant speak natural **English**, **Hinglish**, or **Tenglish** commands at the counter (e.g., *"Ramesh khata lo 100 rupees add cheyyi"*, *"Suresh ke account mein 100 rupees add karo"*, *"Tell me the balance of Suresh"*), confirms the entry aloud and on screen before committing, stores every rupee as **exact integer paise** in SQLite, and prepares localized **monthly reminder previews**.
+**VoiceKhata** lets a merchant speak natural **English**, **Hinglish**, or **Tenglish** commands at the counter (e.g., *"Ramesh took products worth 100 rupees"*, *"Ramesh khata lo 100 rupees add cheyyi"*, *"Suresh ke account mein 100 rupees add karo"*, *"Show Suresh's transactions"*), hears back and reviews the **Current Balance → Transaction → Projected Balance** before confirming, stores every rupee as **exact integer paise** in SQLite, and prepares localized **monthly reminder previews**.
 
 ---
 
 ## Key Features
 
-- **Multilingual Voice Assistant (`en-IN`, `hi-IN`, `te-IN`)**:
-  - Uses browser Web Speech API (`SpeechRecognition` + `speechSynthesis`) paired with a deterministic Python parser ([`backend/voice_parser.py`](backend/voice_parser.py)) supporting English, Hinglish (Romanized + Devanagari), and Tenglish (Romanized + Telugu script).
-  - Handles credit additions, payments/deductions, customer balance enquiries, shop summary checks, adding new customers, and removing customers.
+- **Multilingual Voice Assistant (`en-IN`, `hi-IN`, `te-IN`, persisted in `localStorage`)**:
+  - Uses browser Web Speech API (`SpeechRecognition` + `speechSynthesis`) paired with a deterministic Python parser ([`backend/voice_parser.py`](backend/voice_parser.py)) supporting natural conversational English, Hinglish (Romanized + Devanagari), and Tenglish (Romanized + Telugu script).
+  - Handles credit additions (including automatic new-customer creation on confirmation), payments/deductions, customer balance enquiries, read-only voice transaction history (*"Show Suresh's transactions"*), shop summary checks, adding new customers, and removing customers.
+  - Safely clarifies or blocks conflicting/ambiguous commands (e.g., *"took 100 and paid 50"*, *"I paid Ramesh 100"*) without committing.
   - Supports confirming (`Yes`, `Haan`, `Avunu`, `Avuni`, `Sare`) or cancelling (`No`, `Cancel`, `Nahi`, `Vaddu`) either by voice or by large touch buttons.
 - **Financial Safety & Integrity**:
-  - **Explicit confirmation** before any ledger commit, customer creation, or deletion.
+  - **Explicit confirmation** with live **Current → Amount → Projected Balance** breakdown (both visual and spoken TTS) before any ledger commit, customer creation, or deletion.
   - **Duplicate-name disambiguation** (e.g., prompts the merchant to choose between *Ramesh Kumar* and *Ramesh Reddy*).
   - **Integer-paise arithmetic** converted via Python `Decimal` (never floats).
   - **Idempotent commits** via `client_tx_id` + SQLite `BEGIN IMMEDIATE` transactions preventing duplicate saves on double-taps or network retries.
@@ -79,8 +80,8 @@ Millions of Indian kirana shops and small merchants extend daily informal credit
 ### Option 1: Docker Compose (Recommended — Zero Config)
 
 ```bash
-git clone <your-repo-url>
-cd VoiceKhatha
+git clone https://github.com/Harinath2112/VoiceKhata.git
+cd VoiceKhata
 docker compose up --build
 ```
 

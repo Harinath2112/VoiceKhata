@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .database import Database
 from .ledger_service import DuplicateCustomerError, LedgerService, NotFoundError
+from .models import VoiceIntent, paise_to_rupees_str
 from .reminder_service import ReminderService
 from .schemas import (
     CustomerCreate,
@@ -176,12 +177,43 @@ def create_app(
     def parse_voice(payload: VoiceParseRequest) -> VoiceParseResponse:
         rows = ledger.get_all_customer_rows()
         summary = ledger.get_dashboard_summary(shop_name=resolved_shop_name)
-        return parse_voice_transcript(
+        resp = parse_voice_transcript(
             transcript=payload.transcript,
             language=payload.language,
             customer_rows=rows,
             dashboard_summary=summary,
         )
+        if (
+            resp.intent == VoiceIntent.TRANSACTION_HISTORY
+            and resp.parsed.matched_customer_id is not None
+        ):
+            txs = ledger.list_transactions(
+                limit=5, customer_id=resp.parsed.matched_customer_id
+            )
+            resp.recent_transactions = txs
+            cust = resp.parsed.customer_name or "Customer"
+            bal = resp.parsed.current_balance_display or "₹0"
+            if txs:
+                latest = txs[0]
+                if payload.language == "hi-IN":
+                    resp.tts_prompt = (
+                        f"{cust} के {len(txs)} हालिया लेनदेन: अंतिम {latest.tx_type.lower()} "
+                        f"{paise_to_rupees_str(latest.amount_paise)} रुपये। वर्तमान बकाया {paise_to_rupees_str(resp.parsed.current_balance_paise or 0)} रुपये।"
+                    )
+                elif payload.language == "te-IN":
+                    resp.tts_prompt = (
+                        f"{cust} చివరి {len(txs)} లావాదేవీలు: తాజా {latest.tx_type.lower()} "
+                        f"{paise_to_rupees_str(latest.amount_paise)} రూపాయలు. ప్రస్తుత బాకీ {paise_to_rupees_str(resp.parsed.current_balance_paise or 0)} రూపాయలు."
+                    )
+                else:
+                    resp.tts_prompt = (
+                        f"{cust} has {len(txs)} recent transaction{'s' if len(txs) != 1 else ''}. "
+                        f"Latest: {latest.tx_type.lower()} {latest.amount_display}. "
+                        f"Current balance is {bal}."
+                    )
+            else:
+                resp.tts_prompt = f"{cust} has no transactions recorded yet. Balance is {bal}."
+        return resp
 
     @app.post("/api/reminders/preview", response_model=ReminderBatchOut)
     def preview_reminders(payload: ReminderPreviewRequest) -> ReminderBatchOut:

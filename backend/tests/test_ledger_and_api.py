@@ -147,3 +147,72 @@ def test_api_ledger_flow_and_idempotency(tmp_path: Path):
     assert del_resp.json()["deleted_id"] == cid
     assert del_resp.json()["deleted_name"] == "Anand Rao"
     assert client.get(f"/api/customers/{cid}").status_code == 404
+
+
+def test_unknown_customer_voice_credit_atomic_and_cancel_safe(tmp_path: Path):
+    db_file = str(tmp_path / "test_voice_flow.db")
+    app = create_app(db_path=db_file, shop_name="Kirana Test", seed_demo=True)
+    client = TestClient(app)
+
+    # Parse unknown customer natural English credit command
+    parse_resp = client.post(
+        "/api/voice/parse",
+        json={"transcript": "Kiran took products worth 100 rupees.", "language": "en-IN"},
+    )
+    assert parse_resp.status_code == 200
+    parsed_data = parse_resp.json()
+    assert parsed_data["intent"] == "CREDIT"
+    assert parsed_data["can_commit"] is True
+    assert parsed_data["parsed"]["customer_name"] == "Kiran"
+    assert parsed_data["parsed"]["matched_customer_id"] is None
+    assert parsed_data["parsed"]["current_balance_paise"] == 0
+    assert parsed_data["parsed"]["projected_balance_paise"] == 10000
+
+    # Parse does NOT mutate database (cancel safety before confirmation)
+    customers_before = client.get("/api/customers").json()
+    assert not any(c["name"] == "Kiran" for c in customers_before)
+
+    # Conflicting transcript cannot commit
+    conflict_resp = client.post(
+        "/api/voice/parse",
+        json={"transcript": "Ramesh took 100 rupees and paid 50 rupees.", "language": "en-IN"},
+    )
+    assert conflict_resp.status_code == 200
+    assert conflict_resp.json()["intent"] == "UNKNOWN"
+    assert conflict_resp.json()["can_commit"] is False
+
+    # Confirming creates Kiran (optional phone) + ₹100 credit atomically
+    commit_payload = {
+        "customer_name": "Kiran",
+        "tx_type": "CREDIT",
+        "amount_paise": 10000,
+        "note": "products",
+        "raw_transcript": "Kiran took products worth 100 rupees.",
+        "source": "voice",
+        "client_tx_id": "tx-kiran-atomic-001",
+    }
+    tx_resp = client.post("/api/transactions", json=commit_payload)
+    assert tx_resp.status_code == 201
+    tx_data = tx_resp.json()
+    assert tx_data["balance_after_paise"] == 10000
+    assert tx_data["duplicate_prevented"] is False
+    kiran_id = tx_data["customer_id"]
+
+    # Idempotent retry does not double-charge or recreate customer
+    replay_resp = client.post("/api/transactions", json=commit_payload)
+    assert replay_resp.status_code == 200
+    assert replay_resp.json()["id"] == tx_data["id"]
+    assert replay_resp.json()["duplicate_prevented"] is True
+    assert client.get(f"/api/customers/{kiran_id}").json()["customer"]["balance_paise"] == 10000
+
+    # Read-only voice transaction history endpoint returns passbook entries
+    hist_resp = client.post(
+        "/api/voice/parse",
+        json={"transcript": "Show Kiran's transactions.", "language": "en-IN"},
+    )
+    assert hist_resp.status_code == 200
+    hist_data = hist_resp.json()
+    assert hist_data["intent"] == "TRANSACTION_HISTORY"
+    assert hist_data["can_commit"] is False
+    assert len(hist_data["recent_transactions"]) == 1
+    assert hist_data["recent_transactions"][0]["amount_paise"] == 10000

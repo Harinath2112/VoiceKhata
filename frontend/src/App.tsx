@@ -15,9 +15,32 @@ import type {
 } from './types/api';
 import { LANGUAGE_OPTIONS } from './utils/format';
 
+const LANG_STORAGE_KEY = 'voicekhata_language';
+
+function loadSavedLanguage(): SupportedLanguage {
+  try {
+    const raw = window.localStorage.getItem(LANG_STORAGE_KEY);
+    if (raw === 'en-IN' || raw === 'hi-IN' || raw === 'te-IN') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'en-IN';
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('dashboard');
-  const [language, setLanguage] = useState<SupportedLanguage>('en-IN');
+  const [language, setLanguage] = useState<SupportedLanguage>(loadSavedLanguage);
+
+  const handleLanguageChange = useCallback((nextLang: SupportedLanguage) => {
+    setLanguage(nextLang);
+    try {
+      window.localStorage.setItem(LANG_STORAGE_KEY, nextLang);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [customers, setCustomers] = useState<CustomerOut[]>([]);
@@ -95,6 +118,7 @@ export default function App() {
       txType: 'PAYMENT',
       customerId: cust.id,
       customerName: cust.name,
+      currentBalancePaise: cust.balance_paise,
       amountRupees: cust.balance_rupees,
       note: 'Balance settlement',
     });
@@ -126,7 +150,7 @@ export default function App() {
           <div className="flex items-center gap-2">
             <select
               value={language}
-              onChange={(e) => setLanguage(e.target.value as SupportedLanguage)}
+              onChange={(e) => handleLanguageChange(e.target.value as SupportedLanguage)}
               aria-label="Select voice language"
               className="min-h-[40px] rounded-xl border border-stone-300 bg-stone-50 px-2.5 text-xs font-bold text-stone-800"
             >
@@ -151,7 +175,7 @@ export default function App() {
             error={loadError}
             language={language}
             voiceState={voice.voiceState}
-            onLanguageChange={setLanguage}
+            onLanguageChange={handleLanguageChange}
             onSaveShopName={handleSaveShopName}
             onStartVoiceEntry={handleStartVoiceFromDashboard}
             onTrySampleVoice={handleTrySampleVoiceFromDashboard}
@@ -167,7 +191,7 @@ export default function App() {
         {activeTab === 'voice' && (
           <VoiceAssistantView
             language={language}
-            onLanguageChange={setLanguage}
+            onLanguageChange={handleLanguageChange}
             customers={customers}
             voiceState={voice.voiceState}
             transcript={voice.transcript}
