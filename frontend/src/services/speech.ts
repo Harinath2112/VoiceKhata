@@ -36,6 +36,7 @@ export interface SpeechRecognitionLike extends EventTarget {
   stop(): void;
   abort(): void;
   onstart?: (() => void) | null;
+  onaudiostart?: (() => void) | null;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
   onend: (() => void) | null;
@@ -54,6 +55,7 @@ export interface RecognitionCallbacks {
   mode?: RecognitionMode;
   language: SupportedLanguage;
   onStart?: () => void;
+  onAudioStart?: () => void;
   onInterim?: (text: string) => void;
   onFinal: (result: RecognitionFinalResult) => void;
   onError: (friendlyMessage: string, errorCode?: string) => void;
@@ -65,6 +67,40 @@ export interface RecognitionHandle {
   stop: () => void;
   abort: () => void;
 }
+
+export interface SpeechSynthesisVoiceLike {
+  name: string;
+  lang: string;
+  localService?: boolean;
+  default?: boolean;
+}
+
+export interface SpeechDiagnosticInfo {
+  requestedLang: SupportedLanguage;
+  selectedVoiceName: string | null;
+  selectedVoiceLang: string | null;
+  compatibleVoices: string[];
+  voiceAvailable: boolean;
+  playbackSource?: 'browser-tts' | 'backend-audio' | 'none';
+  status: 'idle' | 'speaking' | 'spoken' | 'no_compatible_voice' | 'error' | 'unsupported';
+  error: string | null;
+}
+
+export interface AudioElementLike {
+  src: string;
+  onended: (() => void) | null;
+  onerror: ((ev?: unknown) => void) | null;
+  play: () => Promise<void>;
+  pause: () => void;
+}
+
+export type FetchTtsAudioFn = (
+  text: string,
+  language: SupportedLanguage,
+  signal?: AbortSignal,
+) => Promise<Blob>;
+
+export type CreateAudioPlayerFn = (url: string) => AudioElementLike;
 
 function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null {
   if (typeof window === 'undefined') {
@@ -83,6 +119,54 @@ export function isSpeechRecognitionSupported(): boolean {
 
 export function isSpeechSynthesisSupported(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
+}
+
+/**
+ * Strictly match compatible SpeechSynthesis voices for the requested language.
+ * Never returns an English voice for Telugu or Hindi script.
+ */
+export function selectCompatibleSpeechVoice<T extends SpeechSynthesisVoiceLike>(
+  voices: readonly T[],
+  requestedLang: SupportedLanguage,
+): {
+  selected: T | null;
+  compatibleVoices: T[];
+} {
+  const target = requestedLang.toLowerCase();
+  const prefix = target.split('-')[0];
+
+  const isNameMatch = (voice: T): boolean => {
+    const low = (voice.name || '').toLowerCase();
+    if (prefix === 'te') {
+      return low.includes('telugu') || low.includes('తెలుగు');
+    }
+    if (prefix === 'hi') {
+      return low.includes('hindi') || low.includes('हिन्दी') || low.includes('हिंदी');
+    }
+    return false;
+  };
+
+  const exactMatches = voices.filter((v) => (v.lang || '').toLowerCase() === target);
+  const prefixMatches = voices.filter((v) => {
+    const langLow = (v.lang || '').toLowerCase();
+    return (
+      langLow !== target &&
+      (langLow === prefix || langLow.startsWith(`${prefix}-`) || langLow.startsWith(`${prefix}_`) || isNameMatch(v))
+    );
+  });
+
+  const compatibleVoices = [...exactMatches, ...prefixMatches];
+  if (compatibleVoices.length === 0) {
+    return { selected: null, compatibleVoices: [] };
+  }
+
+  // Prefer exact regional locale (e.g. te-IN / hi-IN / en-IN), then non-default or Google network voices cleanly
+  const selected =
+    exactMatches[0] ??
+    compatibleVoices.find((v) => (v.lang || '').toLowerCase().startsWith(prefix)) ??
+    compatibleVoices[0];
+
+  return { selected, compatibleVoices };
 }
 
 export function extractAlternativesFromEvent(
@@ -107,22 +191,16 @@ export function extractAlternativesFromEvent(
       if (primaryText.trim()) {
         finalPrimaryParts.push(primaryText.trim());
       }
-      if (isConfirmationMode) {
-        for (let k = 0; k < result.length; k += 1) {
-          const alt = result[k];
-          const text = alt?.transcript?.trim() ?? '';
-          if (text) {
-            collectedAlts.push({
-              transcript: text,
-              confidence: alt.confidence,
-            });
-          }
+      const limit = isConfirmationMode ? result.length : Math.min(result.length, 3);
+      for (let k = 0; k < limit; k += 1) {
+        const alt = result[k];
+        const text = alt?.transcript?.trim() ?? '';
+        if (text) {
+          collectedAlts.push({
+            transcript: text,
+            confidence: alt.confidence,
+          });
         }
-      } else if (primaryText.trim()) {
-        collectedAlts.push({
-          transcript: primaryText.trim(),
-          confidence: result[0]?.confidence,
-        });
       }
     } else if (!isConfirmationMode) {
       interim += primaryText;
@@ -140,8 +218,6 @@ export function extractAlternativesFromEvent(
  * Start Web Speech recognition using either:
  * - command mode (`continuous: false, interimResults: true, maxAlternatives: 3`)
  * - dedicated confirmation mode (`continuous: false, interimResults: false, maxAlternatives: 5`)
- *
- * Accepts an optional constructor override for automated testing.
  */
 export function startSpeechRecognition(
   callbacks: RecognitionCallbacks,
@@ -179,6 +255,7 @@ export function startSpeechRecognition(
   const cleanupHandlers = () => {
     clearTimer();
     recognition.onstart = null;
+    recognition.onaudiostart = null;
     recognition.onresult = null;
     recognition.onerror = null;
     recognition.onend = null;
@@ -186,7 +263,7 @@ export function startSpeechRecognition(
 
   const armTimeout = () => {
     clearTimer();
-    const limit = callbacks.timeoutMs ?? (isConfirmation ? 8000 : 12000);
+    const limit = callbacks.timeoutMs ?? (isConfirmation ? 10000 : 12000);
     timeoutTimer = globalThis.setTimeout(() => {
       if (disposed || deliveredFinal) return;
       disposed = true;
@@ -204,6 +281,11 @@ export function startSpeechRecognition(
     if (disposed) return;
     armTimeout();
     callbacks.onStart?.();
+  };
+
+  recognition.onaudiostart = () => {
+    if (disposed) return;
+    callbacks.onAudioStart?.();
   };
 
   recognition.onresult = (event: SpeechRecognitionEventLike) => {
@@ -224,6 +306,11 @@ export function startSpeechRecognition(
       deliveredFinal = true;
       lastInterim = '';
       cleanupHandlers();
+      try {
+        recognition.stop();
+      } catch {
+        // Ignore if recognizer already stopped
+      }
       callbacks.onFinal({
         primaryTranscript: resolvedPrimary,
         alternatives:
@@ -251,7 +338,7 @@ export function startSpeechRecognition(
         code,
       );
     } else if (code === 'aborted') {
-      // Cancelled intentionally by user/lifecycle cleanup
+      // Cancelled intentionally
     } else {
       callbacks.onError(`Mic error (${code}). Please retry or tap a button.`, code);
     }
@@ -302,71 +389,471 @@ export function startSpeechRecognition(
 
 let speechSessionEpoch = 0;
 let activeFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+let activeSpeakQueueTimer: ReturnType<typeof setTimeout> | null = null;
+let activeVoiceWaitTimer: ReturnType<typeof setTimeout> | null = null;
+let activeUtterance: SpeechSynthesisUtterance | null = null;
+let activeAudioPlayer: AudioElementLike | null = null;
+let activeAudioObjectUrl: string | null = null;
+let activeAudioAbortController: AbortController | null = null;
+let voiceChangeCleanup: (() => void) | null = null;
 
-function clearActiveSpeechTimer(): void {
+function clearActiveSpeechTimers(): void {
   if (activeFallbackTimer !== null) {
     globalThis.clearTimeout(activeFallbackTimer);
     activeFallbackTimer = null;
   }
+  if (activeSpeakQueueTimer !== null) {
+    globalThis.clearTimeout(activeSpeakQueueTimer);
+    activeSpeakQueueTimer = null;
+  }
+  if (activeVoiceWaitTimer !== null) {
+    globalThis.clearTimeout(activeVoiceWaitTimer);
+    activeVoiceWaitTimer = null;
+  }
+  if (voiceChangeCleanup) {
+    voiceChangeCleanup();
+    voiceChangeCleanup = null;
+  }
 }
 
+function clearActiveAudioPlayback(): void {
+  if (activeAudioAbortController) {
+    try {
+      activeAudioAbortController.abort();
+    } catch {
+      // Ignore abort failures
+    }
+    activeAudioAbortController = null;
+  }
+  if (activeAudioPlayer) {
+    activeAudioPlayer.onended = null;
+    activeAudioPlayer.onerror = null;
+    try {
+      activeAudioPlayer.pause();
+      activeAudioPlayer.src = '';
+    } catch {
+      // Ignore pause cleanup errors
+    }
+    activeAudioPlayer = null;
+  }
+  if (activeAudioObjectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try {
+      URL.revokeObjectURL(activeAudioObjectUrl);
+    } catch {
+      // Ignore revoke failures
+    }
+    activeAudioObjectUrl = null;
+  }
+}
+
+function clearActiveSpeechUtterance(): void {
+  if (activeUtterance) {
+    activeUtterance.onend = null;
+    activeUtterance.onerror = null;
+    activeUtterance = null;
+  }
+}
+
+async function defaultFetchTtsAudio(
+  text: string,
+  language: SupportedLanguage,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const response = await fetch('/api/tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, language }),
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`TTS HTTP ${response.status}`);
+  }
+  return await response.blob();
+}
+
+function defaultCreateAudioPlayer(url: string): AudioElementLike {
+  return new Audio(url) as unknown as AudioElementLike;
+}
+
+export interface SpeakTextOptions {
+  onComplete?: () => void;
+  onDiagnostic?: (diag: SpeechDiagnosticInfo) => void;
+  enableBackendFallback?: boolean;
+  fetchAudioOverride?: FetchTtsAudioFn;
+  createAudioOverride?: CreateAudioPlayerFn;
+  synthOverride?: {
+    getVoices: () => SpeechSynthesisVoiceLike[];
+    speak: (utterance: SpeechSynthesisUtterance) => void;
+    cancel: () => void;
+    speaking?: boolean;
+    pending?: boolean;
+    addEventListener?: (event: string, cb: () => void) => void;
+    removeEventListener?: (event: string, cb: () => void) => void;
+  };
+}
+
+/**
+ * Load voices cleanly (handling Chromium's asynchronous `voiceschanged` behavior),
+ * pick ONLY a compatible voice for the requested language (never falling back to
+ * an English voice for Telugu/Hindi script), fall back to local backend eSpeak NG
+ * WAV synthesis when the browser/OS has no regional voice (e.g., Telugu on Windows),
+ * and avoid Chromium's synchronous `cancel()` + `speak()` swallowing bug.
+ */
 export function speakText(
   text: string,
   language: SupportedLanguage,
-  onComplete?: () => void,
+  onCompleteOrOptions?: (() => void) | SpeakTextOptions,
 ): void {
+  const opts: SpeakTextOptions =
+    typeof onCompleteOrOptions === 'function'
+      ? { onComplete: onCompleteOrOptions }
+      : (onCompleteOrOptions ?? {});
+
   speechSessionEpoch += 1;
   const currentEpoch = speechSessionEpoch;
-  clearActiveSpeechTimer();
+  clearActiveSpeechTimers();
+  clearActiveSpeechUtterance();
+  clearActiveAudioPlayback();
 
-  if (!isSpeechSynthesisSupported() || !text.trim()) {
-    onComplete?.();
+  const synth =
+    opts.synthOverride ??
+    (isSpeechSynthesisSupported() ? window.speechSynthesis : null);
+
+  const canBackendAudio =
+    opts.enableBackendFallback !== false &&
+    (Boolean(opts.fetchAudioOverride && opts.createAudioOverride) ||
+      (typeof Audio !== 'undefined' &&
+        typeof fetch !== 'undefined' &&
+        typeof URL !== 'undefined' &&
+        typeof URL.createObjectURL === 'function'));
+
+  if (!text.trim()) {
+    opts.onDiagnostic?.({
+      requestedLang: language,
+      selectedVoiceName: null,
+      selectedVoiceLang: null,
+      compatibleVoices: [],
+      voiceAvailable: Boolean(synth || canBackendAudio),
+      playbackSource: 'none',
+      status: synth || canBackendAudio ? 'idle' : 'unsupported',
+      error: synth || canBackendAudio ? null : 'SpeechSynthesis is not supported in this browser.',
+    });
+    opts.onComplete?.();
     return;
   }
 
   let finished = false;
-  const done = () => {
+  const finish = (
+    diagPatch: Omit<SpeechDiagnosticInfo, 'requestedLang'>,
+  ) => {
     if (finished || currentEpoch !== speechSessionEpoch) return;
     finished = true;
-    clearActiveSpeechTimer();
-    onComplete?.();
+    clearActiveSpeechTimers();
+    clearActiveSpeechUtterance();
+    clearActiveAudioPlayback();
+    opts.onDiagnostic?.({
+      requestedLang: language,
+      ...diagPatch,
+    });
+    opts.onComplete?.();
+  };
+
+  const playBackendFallbackAudio = (fallbackReason: string): boolean => {
+    if (!canBackendAudio || finished || currentEpoch !== speechSessionEpoch) {
+      return false;
+    }
+
+    const fetchFn = opts.fetchAudioOverride ?? defaultFetchTtsAudio;
+    const createPlayer = opts.createAudioOverride ?? defaultCreateAudioPlayer;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    activeAudioAbortController = controller;
+
+    opts.onDiagnostic?.({
+      requestedLang: language,
+      selectedVoiceName: 'eSpeak NG (Local Audio)',
+      selectedVoiceLang: language,
+      compatibleVoices: ['eSpeak NG (Local Audio)'],
+      voiceAvailable: true,
+      playbackSource: 'backend-audio',
+      status: 'speaking',
+      error: null,
+    });
+
+    const audioSafetyMs = Math.min(20000, Math.max(4500, text.length * 145));
+    activeFallbackTimer = globalThis.setTimeout(() => {
+      finish({
+        selectedVoiceName: 'eSpeak NG (Local Audio)',
+        selectedVoiceLang: language,
+        compatibleVoices: ['eSpeak NG (Local Audio)'],
+        voiceAvailable: true,
+        playbackSource: 'backend-audio',
+        status: 'spoken',
+        error: null,
+      });
+    }, audioSafetyMs);
+
+    void fetchFn(text, language, controller?.signal)
+      .then((blob) => {
+        if (finished || currentEpoch !== speechSessionEpoch) return;
+        const objectUrl =
+          typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(blob)
+            : 'blob:voicekhata-tts';
+        activeAudioObjectUrl = objectUrl === 'blob:voicekhata-tts' ? null : objectUrl;
+
+        const player = createPlayer(objectUrl);
+        activeAudioPlayer = player;
+
+        player.onended = () => {
+          finish({
+            selectedVoiceName: 'eSpeak NG (Local Audio)',
+            selectedVoiceLang: language,
+            compatibleVoices: ['eSpeak NG (Local Audio)'],
+            voiceAvailable: true,
+            playbackSource: 'backend-audio',
+            status: 'spoken',
+            error: null,
+          });
+        };
+
+        player.onerror = () => {
+          finish({
+            selectedVoiceName: null,
+            selectedVoiceLang: null,
+            compatibleVoices: [],
+            voiceAvailable: false,
+            playbackSource: 'none',
+            status: 'error',
+            error: `${fallbackReason} Local audio playback failed.`,
+          });
+        };
+
+        return Promise.resolve(player.play()).catch((playErr: unknown) => {
+          const msg = playErr instanceof Error ? playErr.message : 'Audio autoplay blocked';
+          finish({
+            selectedVoiceName: null,
+            selectedVoiceLang: null,
+            compatibleVoices: [],
+            voiceAvailable: false,
+            playbackSource: 'none',
+            status: 'no_compatible_voice',
+            error: `${fallbackReason} (${msg})`,
+          });
+        });
+      })
+      .catch((fetchErr: unknown) => {
+        if (finished || currentEpoch !== speechSessionEpoch) return;
+        const msg = fetchErr instanceof Error ? fetchErr.message : 'Local TTS request failed';
+        finish({
+          selectedVoiceName: null,
+          selectedVoiceLang: null,
+          compatibleVoices: [],
+          voiceAvailable: false,
+          playbackSource: 'none',
+          status: 'no_compatible_voice',
+          error: `${fallbackReason} (${msg})`,
+        });
+      });
+
+    return true;
+  };
+
+  if (!synth) {
+    if (!playBackendFallbackAudio('Browser SpeechSynthesis unavailable.')) {
+      opts.onDiagnostic?.({
+        requestedLang: language,
+        selectedVoiceName: null,
+        selectedVoiceLang: null,
+        compatibleVoices: [],
+        voiceAvailable: false,
+        playbackSource: 'none',
+        status: 'unsupported',
+        error: 'SpeechSynthesis is not supported in this browser.',
+      });
+      opts.onComplete?.();
+    }
+    return;
+  }
+
+  let attemptedAudioOnNativeError = false;
+
+  const speakWithResolvedVoices = (voices: readonly SpeechSynthesisVoiceLike[]) => {
+    if (finished || currentEpoch !== speechSessionEpoch) return;
+
+    const { selected, compatibleVoices } = selectCompatibleSpeechVoice(voices, language);
+    const compatibleLabels = compatibleVoices.map((v) => `${v.name} (${v.lang})`);
+
+    // Never silently read Telugu or Hindi Unicode text using an English/foreign voice.
+    // Instead, invoke the free offline eSpeak NG audio endpoint when compatible voices are missing.
+    if (compatibleVoices.length === 0 && language !== 'en-IN' && (voices.length > 0 || canBackendAudio)) {
+      const langLabel = language === 'te-IN' ? 'Telugu (te-IN)' : 'Hindi (hi-IN)';
+      const fallbackReason = `No compatible ${langLabel} TTS voice found in browser/OS.`;
+      if (playBackendFallbackAudio(fallbackReason)) {
+        return;
+      }
+      finish({
+        selectedVoiceName: null,
+        selectedVoiceLang: null,
+        compatibleVoices: [],
+        voiceAvailable: false,
+        playbackSource: 'none',
+        status: 'no_compatible_voice',
+        error: `${fallbackReason} Text shown on screen.`,
+      });
+      return;
+    }
+
+    try {
+      const UtteranceCtor =
+        typeof SpeechSynthesisUtterance !== 'undefined'
+          ? SpeechSynthesisUtterance
+          : (class {
+              text: string;
+              lang = '';
+              rate = 1;
+              voice: SpeechSynthesisVoiceLike | null = null;
+              onend: (() => void) | null = null;
+              onerror: ((e?: unknown) => void) | null = null;
+              constructor(t: string) {
+                this.text = t;
+              }
+            } as unknown as typeof SpeechSynthesisUtterance);
+
+      const utterance = new UtteranceCtor(text);
+      activeUtterance = utterance;
+      utterance.lang = selected?.lang || language;
+      utterance.rate = 0.96;
+      if (selected && 'voice' in utterance) {
+        utterance.voice = selected as SpeechSynthesisVoice;
+      }
+
+      opts.onDiagnostic?.({
+        requestedLang: language,
+        selectedVoiceName: selected?.name ?? (voices.length === 0 ? 'browser-default' : null),
+        selectedVoiceLang: selected?.lang ?? language,
+        compatibleVoices: compatibleLabels,
+        voiceAvailable: compatibleVoices.length > 0 || voices.length === 0,
+        playbackSource: 'browser-tts',
+        status: 'speaking',
+        error: null,
+      });
+
+      const fallbackDelayMs = Math.min(14000, Math.max(3000, text.length * 115));
+      activeFallbackTimer = globalThis.setTimeout(() => {
+        finish({
+          selectedVoiceName: selected?.name ?? null,
+          selectedVoiceLang: selected?.lang ?? language,
+          compatibleVoices: compatibleLabels,
+          voiceAvailable: compatibleVoices.length > 0 || voices.length === 0,
+          playbackSource: 'browser-tts',
+          status: 'spoken',
+          error: null,
+        });
+      }, fallbackDelayMs);
+
+      utterance.onend = () => {
+        if (currentEpoch !== speechSessionEpoch) return;
+        finish({
+          selectedVoiceName: selected?.name ?? null,
+          selectedVoiceLang: selected?.lang ?? language,
+          compatibleVoices: compatibleLabels,
+          voiceAvailable: compatibleVoices.length > 0 || voices.length === 0,
+          playbackSource: 'browser-tts',
+          status: 'spoken',
+          error: null,
+        });
+      };
+
+      utterance.onerror = (ev) => {
+        if (currentEpoch !== speechSessionEpoch || finished) return;
+        const errText =
+          typeof ev === 'object' && ev !== null && 'error' in ev
+            ? String((ev as { error?: unknown }).error)
+            : 'tts_error';
+        if (!attemptedAudioOnNativeError && language !== 'en-IN') {
+          attemptedAudioOnNativeError = true;
+          clearActiveSpeechTimers();
+          clearActiveSpeechUtterance();
+          if (playBackendFallbackAudio(`Browser TTS failed (${errText}).`)) {
+            return;
+          }
+        }
+        finish({
+          selectedVoiceName: selected?.name ?? null,
+          selectedVoiceLang: selected?.lang ?? language,
+          compatibleVoices: compatibleLabels,
+          voiceAvailable: compatibleVoices.length > 0,
+          playbackSource: 'none',
+          status: 'error',
+          error: errText,
+        });
+      };
+
+      const startSpeak = () => {
+        if (finished || currentEpoch !== speechSessionEpoch) return;
+        synth.speak(utterance);
+      };
+
+      // Avoid Chromium's cancel()+speak() race: only cancel when something is actively playing/pending,
+      // and yield 60ms before queuing the new utterance so cancellation speech isn't swallowed.
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+        activeSpeakQueueTimer = globalThis.setTimeout(startSpeak, 60);
+      } else {
+        startSpeak();
+      }
+    } catch (err) {
+      finish({
+        selectedVoiceName: selected?.name ?? null,
+        selectedVoiceLang: selected?.lang ?? language,
+        compatibleVoices: compatibleLabels,
+        voiceAvailable: false,
+        playbackSource: 'none',
+        status: 'error',
+        error: err instanceof Error ? err.message : 'Speech synthesis failed.',
+      });
+    }
   };
 
   try {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = language;
-    utterance.rate = 0.98;
-    const voices = window.speechSynthesis.getVoices();
-    const matchingVoice =
-      voices.find((v) => v.lang.toLowerCase() === language.toLowerCase()) ??
-      voices.find((v) =>
-        v.lang.toLowerCase().startsWith(language.split('-')[0].toLowerCase()),
-      );
-    if (matchingVoice) {
-      utterance.voice = matchingVoice;
+    const initialVoices = synth.getVoices();
+    if (initialVoices.length > 0) {
+      speakWithResolvedVoices(initialVoices);
+      return;
     }
 
-    const fallbackDelayMs = Math.min(9500, Math.max(2500, text.length * 85));
-    activeFallbackTimer = globalThis.setTimeout(done, fallbackDelayMs);
+    // Wait briefly for Chromium's async `voiceschanged` event before speaking
+    const onVoicesReady = () => {
+      if (currentEpoch !== speechSessionEpoch || finished) return;
+      clearActiveSpeechTimers();
+      speakWithResolvedVoices(synth.getVoices());
+    };
 
-    utterance.onend = () => {
-      if (currentEpoch !== speechSessionEpoch) return;
-      done();
-    };
-    utterance.onerror = () => {
-      if (currentEpoch !== speechSessionEpoch) return;
-      done();
-    };
-    window.speechSynthesis.speak(utterance);
+    if (synth.addEventListener) {
+      synth.addEventListener('voiceschanged', onVoicesReady);
+      voiceChangeCleanup = () => {
+        synth.removeEventListener?.('voiceschanged', onVoicesReady);
+      };
+    }
+
+    activeVoiceWaitTimer = globalThis.setTimeout(() => {
+      if (currentEpoch !== speechSessionEpoch || finished) return;
+      if (voiceChangeCleanup) {
+        voiceChangeCleanup();
+        voiceChangeCleanup = null;
+      }
+      speakWithResolvedVoices(synth.getVoices());
+    }, 280);
   } catch {
-    done();
+    speakWithResolvedVoices([]);
   }
 }
 
 export function stopSpeaking(): void {
   speechSessionEpoch += 1;
-  clearActiveSpeechTimer();
+  clearActiveSpeechTimers();
+  clearActiveSpeechUtterance();
+  clearActiveAudioPlayback();
   if (!isSpeechSynthesisSupported()) {
     return;
   }

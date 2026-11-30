@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -35,8 +35,16 @@ from .schemas import (
     ShopSettingsUpdate,
     TransactionCreate,
     TransactionOut,
+    TtsStatusOut,
+    TtsSynthesisRequest,
     VoiceParseRequest,
     VoiceParseResponse,
+)
+from .tts_service import (
+    TtsSynthesisError,
+    TtsUnavailableError,
+    get_tts_status,
+    synthesize_wav,
 )
 from .voice_parser import parse_voice_transcript
 
@@ -226,6 +234,29 @@ def create_app(
     @app.get("/api/reminders/logs", response_model=list[ReminderLogOut])
     def list_reminder_logs(limit: int = Query(default=25, ge=1, le=100)) -> list[ReminderLogOut]:
         return reminders.list_logs(limit=limit)
+
+    @app.get("/api/tts/status", response_model=TtsStatusOut)
+    def tts_status() -> TtsStatusOut:
+        return TtsStatusOut(**get_tts_status())
+
+    @app.post("/api/tts")
+    def synthesize_tts_audio(payload: TtsSynthesisRequest) -> Response:
+        try:
+            wav_bytes, voice = synthesize_wav(payload.text, payload.language)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except TtsUnavailableError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        except TtsSynthesisError as exc:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "Cache-Control": "no-store",
+                "X-VoiceKhata-TTS-Voice": voice,
+            },
+        )
 
     # Serve compiled Vite static assets and SPA fallback when frontend/dist exists
     if FRONTEND_DIST_DIR.is_dir():

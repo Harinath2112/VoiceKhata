@@ -157,10 +157,12 @@ export function formatPaiseNumber(paise: number): string {
 export function getLocalizedVoiceStrings(lang: SupportedLanguage) {
   if (lang === 'hi-IN') {
     return {
-      ready: 'तैयार हैं। माइक दबाएं और हिंदी, हिंग्लिश या अंग्रेज़ी में बोलें।',
-      listening: 'सुन रहे हैं... कृपया साफ बोलें।',
+      instruction: 'अपना लेनदेन बोलें। पुष्टि के लिए हाँ और रद्द करने के लिए नहीं कहें।',
+      ready: 'तैयार हैं। अपना लेनदेन बोलें।',
+      listening: 'आदेश सुन रहे हैं... कृपया साफ बोलें।',
       processing: 'आपका आदेश समझ रहे हैं...',
-      cancelled: 'रद्द किया गया। खाते में कोई बदलाव नहीं हुआ।',
+      cancelled: 'लेनदेन रद्द कर दिया गया है। खाते में कोई बदलाव नहीं किया गया है।',
+      confirmHint: 'पुष्टि करने के लिए हाँ और रद्द करने के लिए नहीं कहें।',
       missingCustomer: 'कृपया मौजूदा ग्राहक चुनें या नया नाम दर्ज करें।',
       invalidAmount: 'कृपया ₹0 से अधिक सही राशि दर्ज करें।',
       pickExactCustomer: 'कृपया पुष्टि करने से पहले सही ग्राहक चुनें।',
@@ -170,10 +172,12 @@ export function getLocalizedVoiceStrings(lang: SupportedLanguage) {
   }
   if (lang === 'te-IN') {
     return {
-      ready: 'సిద్ధంగా ఉంది. మైక్ నొక్కి తెలుగు, తెంగ్లీష్ లేదా ఇంగ్లీష్‌లో మాట్లాడండి.',
-      listening: 'వింటున్నాం... దయచేసి స్పష్టంగా మాట్లాడండి.',
+      instruction: 'మీ లావాదేవీని చెప్పండి. నిర్ధారించడానికి అవును అని, రద్దు చేయడానికి వద్దు అని చెప్పండి.',
+      ready: 'సిద్ధంగా ఉంది. మీ లావాదేవీని చెప్పండి.',
+      listening: 'ఆదేశాన్ని వింటున్నాం... దయచేసి స్పష్టంగా మాట్లాడండి.',
       processing: 'మీ ఆదేశాన్ని పరిశీలిస్తున్నాం...',
-      cancelled: 'రద్దు చేయబడింది. ఖాతాలో ఎలాంటి మార్పు చేయలేదు.',
+      cancelled: 'లావాదేవీని రద్దు చేశాను. ఖాతాలో ఎలాంటి మార్పులు చేయలేదు.',
+      confirmHint: 'నిర్ధారించడానికి అవును అని, రద్దు చేయడానికి వద్దు అని చెప్పండి.',
       missingCustomer: 'దయచేసి కస్టమర్‌ను ఎంచుకోండి లేదా పేరు నమోదు చేయండి.',
       invalidAmount: 'దయచేసి ₹0 కంటే ఎక్కువ సరైన మొత్తాన్ని నమోదు చేయండి.',
       pickExactCustomer: 'నిర్ధారించే ముందు దయచేసి సరైన కస్టమర్‌ను ఎంచుకోండి.',
@@ -182,10 +186,12 @@ export function getLocalizedVoiceStrings(lang: SupportedLanguage) {
     };
   }
   return {
-    ready: 'Ready. Tap the mic and speak any command in English, Hinglish, or Tenglish.',
-    listening: 'Listening... Speak clearly into your microphone.',
+    instruction: 'Speak your transaction. Say Okay to confirm or No to cancel.',
+    ready: 'Ready. Speak your transaction in English, Hinglish, or Tenglish.',
+    listening: 'Listening to command... Speak clearly into your microphone.',
     processing: 'Understanding your command...',
-    cancelled: 'Cancelled. No changes were saved.',
+    cancelled: 'Transaction cancelled. No changes have been made.',
+    confirmHint: 'Say Okay to confirm or No to cancel.',
     missingCustomer: 'Please select an existing customer or enter a customer name.',
     invalidAmount: 'Please enter a valid amount greater than ₹0.',
     pickExactCustomer: 'Please select the exact customer before confirming.',
@@ -201,5 +207,5 @@ export function getConfirmationRetryPrompt(lang: SupportedLanguage): string {
   if (lang === 'hi-IN') {
     return 'आपका जवाब समझ नहीं आया। कृपया हाँ या नहीं कहें।';
   }
-  return "I couldn't understand your confirmation. Please say Yes or No.";
+  return "I couldn't understand your confirmation. Please say Okay or No.";
 }

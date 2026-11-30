@@ -12,12 +12,17 @@ import {
   type DiagnosticLogPayload,
 } from '../src/utils/confirmationLifecycle';
 import {
+  selectCompatibleSpeechVoice,
+  speakText,
   startSpeechRecognition,
+  stopSpeaking,
+  type AudioElementLike,
   type RecognitionCallbacks,
-  type RecognitionHandle,
+  type SpeechDiagnosticInfo,
   type SpeechRecognitionErrorEventLike,
   type SpeechRecognitionEventLike,
   type SpeechRecognitionLike,
+  type SpeechSynthesisVoiceLike,
 } from '../src/services/speech';
 import type { SupportedLanguage } from '../src/types/api';
 
@@ -147,6 +152,7 @@ test('handles conflicting negative/affirmative responses safely (never CONFIRM)'
   const mustBeAmbiguous: string[] = [
     'Yes, no, wait.',
     'Avunu, vaddu.',
+    'Haan, nahi.',
     'No, okay.',
   ];
   for (const phrase of mustBeAmbiguous) {
@@ -210,11 +216,35 @@ test('evaluates multiple Web Speech alternatives safely without single low-confi
   ]);
   assert.equal(noConfAlt.classification, 'UNKNOWN');
 
-  // Low confidence single primary must not confirm uncorroborated
+  // Low confidence single primary (< 0.20) must not confirm uncorroborated
   const weakPrimary = classifyConfirmationAlternatives([
     { transcript: 'yes', confidence: 0.18 },
   ]);
   assert.equal(weakPrimary.classification, 'UNKNOWN');
+  assert.equal(weakPrimary.reason, 'low_confidence_primary_uncorroborated');
+
+  // Exact primary short-word recognition with realistic browser score (0.25) succeeds
+  const realisticPrimaryYes = classifyConfirmationAlternatives([
+    { transcript: 'Yes', confidence: 0.25 },
+  ]);
+  assert.equal(realisticPrimaryYes.classification, 'CONFIRM');
+  assert.equal(realisticPrimaryYes.reason, 'primary_confirm');
+
+  // Unavailable or zero confidence on exact primary valid command succeeds
+  for (const cmd of ['Yes', 'Avunu', 'Haan', 'అవును', 'हाँ']) {
+    const undefConf = classifyConfirmationAlternatives([{ transcript: cmd }]);
+    assert.equal(undefConf.classification, 'CONFIRM');
+    assert.equal(undefConf.reason, 'primary_confirm_unavailable_confidence');
+
+    const zeroConf = classifyConfirmationAlternatives([{ transcript: cmd, confidence: 0 }]);
+    assert.equal(zeroConf.classification, 'CONFIRM');
+    assert.equal(zeroConf.reason, 'primary_confirm_unavailable_confidence');
+  }
+
+  for (const cancelCmd of ['No', 'Vaddu', 'Nahi', 'వద్దు', 'नहीं']) {
+    const cancelRes = classifyConfirmationAlternatives([{ transcript: cancelCmd }]);
+    assert.equal(cancelRes.classification, 'CANCEL');
+  }
 
   // Conflicting alternatives ("Avunu" vs "Vaddu") -> AMBIGUOUS
   const conflicting = classifyConfirmationAlternatives([
@@ -457,12 +487,12 @@ test('lifecycle retries up to 3 attempts with localized prompts & English fallba
   assert.equal(h.getCommitCount(), 0);
   assert.equal(h.spoken.length, 3);
 
-  // Attempt 3: automatic controlled English fallback (en-IN)
+  // Attempt 3: stays strictly in selected primary language (te-IN) without silent switching
   h.spoken[2].finish();
   await wait(20);
   assert.equal(h.mics.length, 3);
-  assert.equal(h.mics[2].callbacks.language, 'en-IN');
-  assert.equal(h.controller.getSnapshot().usingEnglishFallback, true);
+  assert.equal(h.mics[2].callbacks.language, 'te-IN');
+  assert.equal(h.controller.getSnapshot().usingEnglishFallback, false);
   h.mics[2].callbacks.onStart?.();
   h.mics[2].callbacks.onError('Listening timed out.', 'timeout');
 
@@ -470,6 +500,18 @@ test('lifecycle retries up to 3 attempts with localized prompts & English fallba
   assert.equal(h.getCommitCount(), 0);
   assert.equal(h.spoken.length, 3);
   assert.equal(h.controller.getSnapshot().retriesExhausted, true);
+
+  // Explicit manual Retry in English switches recognition language to en-IN
+  h.controller.startManualListen('te-IN', 'en-IN');
+  assert.equal(h.mics.length, 4);
+  assert.equal(h.mics[3].callbacks.language, 'en-IN');
+  assert.equal(h.controller.getSnapshot().usingEnglishFallback, true);
+  h.mics[3].callbacks.onStart?.();
+  h.mics[3].callbacks.onFinal({
+    primaryTranscript: 'Okay',
+    alternatives: [{ transcript: 'Okay', confidence: 0.9 }],
+  });
+  assert.equal(h.getCommitCount(), 1);
 });
 
 test('stale recognition callbacks after cancellation are completely ignored', async () => {
@@ -511,4 +553,338 @@ test('TTS error / missing synthesis support still invokes confirmation mic grace
   });
   assert.equal(h.getCommitCount(), 0);
   assert.equal(h.getCancelCount(), 1);
+});
+
+test('startSpeechRecognition triggers timeout error on hanging mic and calls stop() cleanly after onFinal', async () => {
+  let stopCount = 0;
+  let aborted = false;
+  let capturedErrorCode = '';
+
+  class HangingRecognition extends EventTarget implements SpeechRecognitionLike {
+    lang = '';
+    continuous = true;
+    interimResults = true;
+    maxAlternatives = 1;
+    onstart: (() => void) | null = null;
+    onresult: ((event: SpeechRecognitionEventLike) => void) | null = null;
+    onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null = null;
+    onend: (() => void) | null = null;
+    start() {
+      this.onstart?.();
+    }
+    stop() {
+      stopCount += 1;
+    }
+    abort() {
+      aborted = true;
+    }
+  }
+
+  startSpeechRecognition(
+    {
+      mode: 'confirmation',
+      language: 'en-IN',
+      timeoutMs: 25,
+      onFinal: () => {},
+      onError: (_msg, code) => {
+        capturedErrorCode = code ?? '';
+      },
+      onEnd: () => {},
+    },
+    HangingRecognition,
+  );
+
+  await wait(45);
+  assert.equal(capturedErrorCode, 'timeout');
+  assert.equal(aborted, true);
+
+  let stoppableInstance: HangingRecognition | null = null;
+  class FinalRecognition extends HangingRecognition {
+    constructor() {
+      super();
+      stoppableInstance = this;
+    }
+  }
+
+  let gotFinal = '';
+  startSpeechRecognition(
+    {
+      mode: 'command',
+      language: 'en-IN',
+      timeoutMs: 1000,
+      onFinal: (res) => {
+        gotFinal = res.primaryTranscript;
+      },
+      onError: () => {},
+      onEnd: () => {},
+    },
+    FinalRecognition,
+  );
+
+  (stoppableInstance as FinalRecognition | null)?.onresult?.({
+    resultIndex: 0,
+    results: {
+      length: 1,
+      0: {
+        isFinal: true,
+        length: 1,
+        0: { transcript: 'Suresh took 100 rupees', confidence: 0.9 },
+      },
+    },
+  } as unknown as SpeechRecognitionEventLike);
+
+  assert.equal(gotFinal, 'Suresh took 100 rupees');
+  assert.equal(stopCount, 1);
+});
+
+test('silence (onEnd with empty transcript) never confirms and preserves diagnostic error/reason fields', async () => {
+  const h = createHarness({ maxAttempts: 1 });
+  h.controller.setDiagnosticsEnabled(true);
+  h.controller.begin('Suresh owes ₹750. Say Yes to confirm or No to cancel.', 'hi-IN', true);
+  h.spoken[0].finish();
+  await wait(20);
+
+  assert.equal(h.mics.length, 1);
+  assert.equal(h.mics[0].callbacks.language, 'hi-IN');
+  h.mics[0].callbacks.onStart?.();
+  assert.equal(h.controller.getSnapshot().micStatus, 'listening');
+
+  h.mics[0].callbacks.onAudioStart?.();
+  assert.equal(h.controller.getSnapshot().micStatus, 'audio_active');
+
+  // Empty silence ending
+  h.mics[0].callbacks.onEnd('');
+  assert.equal(h.getCommitCount(), 0);
+  assert.equal(h.controller.getSnapshot().stage, 'unclear');
+  assert.equal(h.controller.getSnapshot().reason, 'ended_without_final_result');
+  assert.equal(h.controller.getSnapshot().retriesExhausted, true);
+});
+
+test('selectCompatibleSpeechVoice prefers regional voice and never selects English voice for Telugu or Hindi', () => {
+  const sampleVoices: SpeechSynthesisVoiceLike[] = [
+    { name: 'Microsoft Heera - English (India)', lang: 'en-IN' },
+    { name: 'Microsoft Ravi - English (India)', lang: 'en-IN' },
+    { name: 'Google हिन्दी', lang: 'hi-IN' },
+    { name: 'Google తెలుగు', lang: 'te-IN' },
+  ];
+
+  const te = selectCompatibleSpeechVoice(sampleVoices, 'te-IN');
+  assert.equal(te.selected?.name, 'Google తెలుగు');
+  assert.equal(te.selected?.lang, 'te-IN');
+
+  const hi = selectCompatibleSpeechVoice(sampleVoices, 'hi-IN');
+  assert.equal(hi.selected?.name, 'Google हिन्दी');
+
+  // Missing Telugu voice on Windows: must NOT silently pick Microsoft Heera (en-IN)
+  const enOnly: SpeechSynthesisVoiceLike[] = [
+    { name: 'Microsoft Heera - English (India)', lang: 'en-IN' },
+    { name: 'Microsoft Hemant - Hindi (India)', lang: 'hi-IN' },
+  ];
+  const teMissing = selectCompatibleSpeechVoice(enOnly, 'te-IN');
+  assert.equal(teMissing.selected, null);
+  assert.equal(teMissing.compatibleVoices.length, 0);
+});
+
+test('speakText handles async voiceschanged loading, missing Telugu voice diagnostics, and safe cancel-to-speak transition', async () => {
+  // Case 1: Async voiceschanged populates Telugu voice cleanly
+  let voicesReady: SpeechSynthesisVoiceLike[] = [];
+  const listeners = new Map<string, () => void>();
+  const spokenUtterances: Array<{ text: string; lang: string; voiceName?: string }> = [];
+
+  speakText('లావాదేవీని రద్దు చేశాను. ఖాతాలో ఎలాంటి మార్పులు చేయలేదు.', 'te-IN', {
+    synthOverride: {
+      getVoices: () => voicesReady,
+      speak: (u) => {
+        spokenUtterances.push({
+          text: u.text,
+          lang: u.lang,
+          voiceName: (u.voice as SpeechSynthesisVoiceLike | null)?.name,
+        });
+        u.onend?.(new Event('end') as SpeechSynthesisEvent);
+      },
+      cancel: () => {},
+      speaking: false,
+      pending: false,
+      addEventListener: (ev, cb) => listeners.set(ev, cb),
+      removeEventListener: (ev) => listeners.delete(ev),
+    },
+  });
+
+  voicesReady = [{ name: 'Google తెలుగు', lang: 'te-IN' }];
+  listeners.get('voiceschanged')?.();
+  await wait(10);
+
+  assert.equal(spokenUtterances.length, 1);
+  assert.equal(spokenUtterances[0].lang, 'te-IN');
+  assert.equal(spokenUtterances[0].voiceName, 'Google తెలుగు');
+
+  // Case 2: Missing Telugu voice reports diagnostic cleanly & calls onComplete without feeding Telugu text to English voice
+  let completed = false;
+  let diagStatus = '';
+  const spokenWhenMissing: string[] = [];
+
+  speakText('లావాదేవీని రద్దు చేశాను.', 'te-IN', {
+    synthOverride: {
+      getVoices: () => [{ name: 'Microsoft Heera', lang: 'en-IN' }],
+      speak: (u) => spokenWhenMissing.push(u.text),
+      cancel: () => {},
+    },
+    onDiagnostic: (d) => {
+      diagStatus = d.status;
+    },
+    onComplete: () => {
+      completed = true;
+    },
+  });
+
+  assert.equal(diagStatus, 'no_compatible_voice');
+  assert.equal(spokenWhenMissing.length, 0);
+  assert.equal(completed, true);
+
+  // Case 3: Interrupting active speech yields cleanly so cancellation message is spoken without swallow
+  let cancelCalled = false;
+  const queuedTexts: string[] = [];
+  speakText('Transaction cancelled. No changes have been made.', 'en-IN', {
+    synthOverride: {
+      getVoices: () => [{ name: 'Microsoft Heera', lang: 'en-IN' }],
+      speaking: true,
+      pending: false,
+      cancel: () => {
+        cancelCalled = true;
+      },
+      speak: (u) => {
+        queuedTexts.push(u.text);
+        u.onend?.(new Event('end') as SpeechSynthesisEvent);
+      },
+    },
+  });
+
+  assert.equal(cancelCalled, true);
+  assert.equal(queuedTexts.length, 0);
+  await wait(80);
+  assert.equal(queuedTexts.length, 1);
+  assert.equal(queuedTexts[0], 'Transaction cancelled. No changes have been made.');
+});
+
+test('speakText falls back to local backend Telugu audio when browser lacks Telugu voices and completes lifecycle cleanly', async () => {
+  const fetchCalls: Array<{ text: string; language: SupportedLanguage }> = [];
+  const createdPlayers: Array<{
+    player: AudioElementLike;
+    playCount: number;
+    pauseCount: number;
+  }> = [];
+
+  const createMockAudio = () => {
+    const entry: {
+      player: AudioElementLike;
+      playCount: number;
+      pauseCount: number;
+    } = {
+      playCount: 0,
+      pauseCount: 0,
+      player: {
+        src: '',
+        onended: null,
+        onerror: null,
+        play: async () => {
+          entry.playCount += 1;
+        },
+        pause: () => {
+          entry.pauseCount += 1;
+        },
+      },
+    };
+    createdPlayers.push(entry);
+    return entry.player;
+  };
+
+  // Case A: Telugu confirmation question + cancellation announcement play via backend audio
+  for (const teluguPhrase of [
+    'Suresh ఖాతాలో ₹750 బాకీ నమోదు చేయాలా? దయచేసి Avunu లేదా Vaddu అని చెప్పండి.',
+    'లావాదేవీని రద్దు చేశాను. ఖాతాలో ఎలాంటి మార్పులు చేయలేదు.',
+  ]) {
+    let completed = false;
+    const diags: SpeechDiagnosticInfo[] = [];
+
+    speakText(teluguPhrase, 'te-IN', {
+      synthOverride: {
+        getVoices: () => [{ name: 'Microsoft Heera - English (India)', lang: 'en-IN' }],
+        speak: () => {
+          throw new Error('Should not use English browser voice for Telugu.');
+        },
+        cancel: () => {},
+      },
+      fetchAudioOverride: async (text, language) => {
+        fetchCalls.push({ text, language });
+        return new Blob(['RIFFdemoWAVE'], { type: 'audio/wav' });
+      },
+      createAudioOverride: createMockAudio,
+      onDiagnostic: (d) => diags.push(d),
+      onComplete: () => {
+        completed = true;
+      },
+    });
+
+    await wait(15);
+    assert.equal(createdPlayers.length > 0, true);
+    const latest = createdPlayers[createdPlayers.length - 1];
+    assert.equal(latest.playCount, 1);
+    assert.equal(completed, false);
+
+    latest.player.onended?.();
+    assert.equal(completed, true);
+    assert.equal(diags[diags.length - 1].status, 'spoken');
+    assert.equal(diags[diags.length - 1].playbackSource, 'backend-audio');
+    assert.equal(diags[diags.length - 1].voiceAvailable, true);
+  }
+
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[0].language, 'te-IN');
+  assert.equal(fetchCalls[1].text, 'లావాదేవీని రద్దు చేశాను. ఖాతాలో ఎలాంటి మార్పులు చేయలేదు.');
+
+  // Case B: Autoplay rejection gracefully unlocks onComplete without blocking confirmation mic
+  let blockedCompleted = false;
+  let blockedStatus = '';
+  speakText('నమోదు చేయాలా?', 'te-IN', {
+    synthOverride: {
+      getVoices: () => [{ name: 'Microsoft Heera', lang: 'en-IN' }],
+      speak: () => {},
+      cancel: () => {},
+    },
+    fetchAudioOverride: async () => new Blob(['RIFF'], { type: 'audio/wav' }),
+    createAudioOverride: () => ({
+      src: '',
+      onended: null,
+      onerror: null,
+      play: async () => {
+        throw new Error('NotAllowedError');
+      },
+      pause: () => {},
+    }),
+    onDiagnostic: (d) => {
+      blockedStatus = d.status;
+    },
+    onComplete: () => {
+      blockedCompleted = true;
+    },
+  });
+
+  await wait(15);
+  assert.equal(blockedCompleted, true);
+  assert.equal(blockedStatus, 'no_compatible_voice');
+
+  // Case C: stopSpeaking pauses active backend audio cleanly
+  speakText('ధన్యవాదాలు.', 'te-IN', {
+    synthOverride: {
+      getVoices: () => [{ name: 'Microsoft Heera', lang: 'en-IN' }],
+      speak: () => {},
+      cancel: () => {},
+    },
+    fetchAudioOverride: async () => new Blob(['RIFF'], { type: 'audio/wav' }),
+    createAudioOverride: createMockAudio,
+  });
+  await wait(15);
+  const stoppable = createdPlayers[createdPlayers.length - 1];
+  stopSpeaking();
+  assert.equal(stoppable.pauseCount >= 1, true);
 });

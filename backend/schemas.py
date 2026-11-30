@@ -271,3 +271,14 @@ class ReminderLogOut(BaseModel):
     message_text: str
     is_simulated: bool
     created_at: str
+
+
+class TtsSynthesisRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=600)
+    language: str = Field(default="te-IN", max_length=16)
+
+
+class TtsStatusOut(BaseModel):
+    available: bool
+    engine: Optional[str] = None
+    voices: list[str] = []

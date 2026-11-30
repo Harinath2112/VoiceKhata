@@ -17,8 +17,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     VOICEKHATA_SHOP_NAME="Sri Lakshmi Kirana Store" \
     VOICEKHATA_SEED_DEMO=true
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends espeak-ng \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY backend/requirements.txt ./backend/requirements.txt
-RUN pip install --no-cache-dir -r ./backend/requirements.txt
+RUN pip install --no-cache-dir --default-timeout=120 --retries 5 -r ./backend/requirements.txt
 
 COPY backend/ ./backend/
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist

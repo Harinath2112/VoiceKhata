@@ -6,6 +6,7 @@ import {
   startSpeechRecognition,
   stopSpeaking,
   type RecognitionHandle,
+  type SpeechDiagnosticInfo,
 } from '../services/speech';
 import type {
   CandidateCustomer,
@@ -20,6 +21,7 @@ import type {
 import {
   classifyConfirmationAlternatives,
   classifyConfirmationSpeech,
+  type RecognitionAlternativeInput,
 } from '../utils/confirmationClassifier';
 import {
   ConfirmationLifecycleController,
@@ -57,6 +59,17 @@ export interface UseVoiceSessionOptions {
   onDataChanged?: () => void;
 }
 
+export interface VoiceSessionDiagnostics {
+  initialRecognitionLang: SupportedLanguage;
+  initialTranscript: string;
+  initialAlternatives: RecognitionAlternativeInput[];
+  parsedIntent: string | null;
+  parsedCustomer: string | null;
+  parsedAmount: string | null;
+  tts: SpeechDiagnosticInfo | null;
+  cancellationSpeechStatus: string;
+}
+
 function buildLocalizedConfirmPrompt(
   lang: SupportedLanguage,
   customerName: string,
@@ -71,17 +84,17 @@ function buildLocalizedConfirmPrompt(
   if (isNewCustomer) {
     if (lang === 'hi-IN') {
       return txType === 'CREDIT'
-        ? `${customerName} खातों में नहीं मिले। क्या नया ग्राहक जोड़कर ${amountRupees} रुपये उधार दर्ज करें?`
-        : `${customerName} खातों में नहीं मिले। क्या नया ग्राहक जोड़कर ${amountRupees} रुपये जमा दर्ज करें?`;
+        ? `नया ग्राहक ${customerName}, ${amountRupees} रुपये उधार। पुष्टि करने के लिए हाँ और रद्द करने के लिए नहीं कहें।`
+        : `नया ग्राहक ${customerName}, ${amountRupees} रुपये जमा। पुष्टि करने के लिए हाँ और रद्द करने के लिए नहीं कहें।`;
     }
     if (lang === 'te-IN') {
       return txType === 'CREDIT'
-        ? `${customerName} ఖాతాలో లేరు. కొత్త కస్టమర్‌ను చేర్చి ${amountRupees} రూపాయలు జత చేయాలా?`
-        : `${customerName} ఖాతాలో లేరు. కొత్త కస్టమర్‌ను చేర్చి ${amountRupees} రూపాయలు చెల్లింపు నమోదు చేయాలా?`;
+        ? `కొత్త కస్టమర్ ${customerName}, ${amountRupees} రూపాయలు బాకీ. నిర్ధారించడానికి అవును అని, రద్దు చేయడానికి వద్దు అని చెప్పండి.`
+        : `కొత్త కస్టమర్ ${customerName}, ${amountRupees} రూపాయలు చెల్లింపు. నిర్ధారించడానికి అవును అని, రద్దు చేయడానికి వద్దు అని చెప్పండి.`;
     }
     return txType === 'CREDIT'
-      ? `I couldn't find ${customerName}. Shall I create a new customer account and record ${amtDisp} as credit?`
-      : `I couldn't find ${customerName}. Shall I create a new customer account and record ${amtDisp} as payment?`;
+      ? `New customer ${customerName}, ${amtDisp} credit. Say Okay to confirm or No to cancel.`
+      : `New customer ${customerName}, ${amtDisp} payment. Say Okay to confirm or No to cancel.`;
   }
 
   if (currentBalancePaise !== null && amtPaise !== null) {
@@ -94,20 +107,20 @@ function buildLocalizedConfirmPrompt(
 
     if (lang === 'hi-IN') {
       return txType === 'CREDIT'
-        ? `${customerName} का मौजूदा बकाया ${curNum} रुपये है। क्या ${amountRupees} रुपये जोड़ें, जिससे कुल ${projNum} रुपये हो जाएगा?`
-        : `${customerName} का मौजूदा बकाया ${curNum} रुपये है। क्या ${amountRupees} रुपये जमा दर्ज करें, जिससे शेष ${projNum} रुपये रहेगा?`;
+        ? `${customerName} के खाते में वर्तमान बकाया ${curNum} रुपये है। ${amountRupees} रुपये जोड़ने पर कुल बकाया ${projNum} रुपये होगा। पुष्टि करने के लिए हाँ और रद्द करने के लिए नहीं कहें।`
+        : `${customerName} के खाते में वर्तमान बकाया ${curNum} रुपये है। ${amountRupees} रुपये जमा करने पर शेष बकाया ${projNum} रुपये रहेगा। पुष्टि करने के लिए हाँ और रद्द करने के लिए नहीं कहें।`;
     }
     if (lang === 'te-IN') {
       return txType === 'CREDIT'
-        ? `${customerName} ప్రస్తుత బాకీ ${curNum} రూపాయలు. ${amountRupees} రూపాయలు జత చేసి మొత్తం ${projNum} రూపాయలు చేయాలా?`
-        : `${customerName} ప్రస్తుత బాకీ ${curNum} రూపాయలు. ${amountRupees} రూపాయలు చెల్లింపు నమోదు చేసి, మిగిలిన బాకీ ${projNum} రూపాయలుగా చేయాలా?`;
+        ? `${customerName} ఖాతాలో ప్రస్తుతం ${curNum} రూపాయలు బాకీ ఉంది. మరో ${amountRupees} రూపాయలు జత చేస్తే మొత్తం ${projNum} రూపాయలు అవుతుంది. నిర్ధారించడానికి అవును అని, రద్దు చేయడానికి వద్దు అని చెప్పండి.`
+        : `${customerName} ఖాతాలో ప్రస్తుతం ${curNum} రూపాయలు బాకీ ఉంది. ${amountRupees} రూపాయలు చెల్లింపు నమోదు చేస్తే మిగిలిన బాకీ ${projNum} రూపాయలు అవుతుంది. నిర్ధారించడానికి అవును అని, రద్దు చేయడానికి వద్దు అని చెప్పండి.`;
     }
     return txType === 'CREDIT'
-      ? `${customerName} currently owes ${curDisp}. Shall I add ${amtDisp}, making the total ${projDisp}?`
-      : `${customerName} currently owes ${curDisp}. Shall I record a payment of ${amtDisp}, leaving a balance of ${projDisp}?`;
+      ? `${customerName} owes ${curDisp}. Add ${amtDisp}, new balance ${projDisp}. Say Okay to confirm or No to cancel.`
+      : `${customerName} owes ${curDisp}. Record payment ${amtDisp}, new balance ${projDisp}. Say Okay to confirm or No to cancel.`;
   }
 
-  return `Confirm recording ${amtDisp} ${txType === 'CREDIT' ? 'credit' : 'payment'} for ${customerName}?`;
+  return `Confirm ${amtDisp} ${txType === 'CREDIT' ? 'credit' : 'payment'} for ${customerName}. Say Okay to confirm or No to cancel.`;
 }
 
 function buildLocalizedSuccessPrompt(
@@ -128,22 +141,31 @@ function buildLocalizedSuccessPrompt(
   }
 
   if (lang === 'hi-IN') {
-    const verb = saved.tx_type === 'CREDIT' ? 'उधार जोड़े गए' : 'जमा दर्ज किए गए';
-    return `लेनदेन दर्ज हो गया। ${saved.customer_name} के खाते में ${amtNum} रुपये ${verb}। नया बकाया ${balNum} रुपये है।`;
+    return `लेनदेन सफलतापूर्वक दर्ज हो गया है। ${saved.customer_name} का नया बकाया ${balNum} रुपये है।`;
   }
   if (lang === 'te-IN') {
-    const verb = saved.tx_type === 'CREDIT' ? 'ఖాతాలో జత చేయబడ్డాయి' : 'చెల్లింపు నమోదైంది';
-    return `లావాదేవీ నమోదైంది. ${saved.customer_name} ఖాతాలో ${amtNum} రూపాయలు ${verb}. కొత్త బాకీ ${balNum} రూపాయలు.`;
+    return `లావాదేవీ విజయవంతంగా నమోదు చేశాను. ${saved.customer_name} కొత్త బాకీ ${balNum} రూపాయలు.`;
   }
 
   const actionLabel =
     saved.tx_type === 'CREDIT' ? 'credit added for' : 'payment recorded from';
-  return `Transaction recorded. ${saved.amount_display} ${actionLabel} ${saved.customer_name}. Updated balance is ${saved.balance_after_display}.`;
+  return `Transaction recorded successfully. ${saved.amount_display} ${actionLabel} ${saved.customer_name}. Updated balance is ${saved.balance_after_display}.`;
 }
 
 function isDevBuild(): boolean {
   try {
     return Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+  } catch {
+    return false;
+  }
+}
+
+function loadInitialDiagnosticMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('voiceDebug') === '1') return true;
+    return window.localStorage.getItem('voicekhata_voice_debug') === '1';
   } catch {
     return false;
   }
@@ -167,8 +189,21 @@ export function useVoiceSession({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [ttsEnabled, setTtsEnabled] = useState<boolean>(true);
+  const [diagnosticMode, setDiagnosticMode] = useState<boolean>(loadInitialDiagnosticMode);
+  const [recentOutcome, setRecentOutcome] = useState<'cancelled' | null>(null);
+  const [voiceDiagnostics, setVoiceDiagnostics] = useState<VoiceSessionDiagnostics>({
+    initialRecognitionLang: language,
+    initialTranscript: '',
+    initialAlternatives: [],
+    parsedIntent: null,
+    parsedCustomer: null,
+    parsedAmount: null,
+    tts: null,
+    cancellationSpeechStatus: 'idle',
+  });
   const [confirmationState, setConfirmationState] = useState<ConfirmationSnapshot>({
     stage: 'idle',
+    micStatus: 'idle',
     attempt: 0,
     maxAttempts: DEFAULT_CONFIRM_MAX_ATTEMPTS,
     primaryLanguage: language,
@@ -176,12 +211,15 @@ export function useVoiceSession({
     usingEnglishFallback: false,
     recognizedTranscript: null,
     decision: null,
+    reason: null,
+    lastError: null,
     hint: null,
     retriesExhausted: false,
   });
 
   const commandRecognitionRef = useRef<RecognitionHandle | null>(null);
   const languageRef = useRef<SupportedLanguage>(language);
+  const prevLanguageRef = useRef<SupportedLanguage>(language);
   const ttsEnabledRef = useRef<boolean>(ttsEnabled);
   const voiceStateRef = useRef<VoiceState>(voiceState);
   const draftRef = useRef<EditableDraft | null>(draft);
@@ -195,9 +233,24 @@ export function useVoiceSession({
   const confirmationControllerRef = useRef<ConfirmationLifecycleController | null>(null);
 
   const maybeSpeak = useCallback(
-    (text: string, langOverride?: SupportedLanguage, onComplete?: () => void) => {
+    (
+      text: string,
+      langOverride?: SupportedLanguage,
+      onComplete?: () => void,
+      onSpeechDiag?: (diag: SpeechDiagnosticInfo) => void,
+    ) => {
+      const targetLang = langOverride ?? languageRef.current;
       if (ttsEnabledRef.current && text.trim()) {
-        speakText(text, langOverride ?? languageRef.current, onComplete);
+        speakText(text, targetLang, {
+          onComplete,
+          onDiagnostic: (diag) => {
+            setVoiceDiagnostics((prev) => ({ ...prev, tts: diag }));
+            if (loadInitialDiagnosticMode()) {
+              console.info('[VoiceKhata TTS]', diag);
+            }
+            onSpeechDiag?.(diag);
+          },
+        });
       } else {
         onComplete?.();
       }
@@ -227,12 +280,59 @@ export function useVoiceSession({
     });
   }
 
+  const stopCommandMicIfActive = useCallback(() => {
+    if (commandRecognitionRef.current) {
+      try {
+        commandRecognitionRef.current.abort();
+      } catch {
+        // Ignore
+      }
+      commandRecognitionRef.current = null;
+    }
+  }, []);
+
+  const stopAllMicAndSpeech = useCallback(() => {
+    stopCommandMicIfActive();
+    confirmationControllerRef.current?.reset();
+    stopSpeaking();
+  }, [stopCommandMicIfActive]);
+
   useEffect(() => {
     languageRef.current = language;
-    if (voiceStateRef.current === 'Idle') {
+    const isSwitch = prevLanguageRef.current !== language;
+    prevLanguageRef.current = language;
+
+    if (isSwitch) {
+      stopAllMicAndSpeech();
+      confirmLockRef.current = false;
+      startedFromMicRef.current = false;
+      setDraft(null);
+      draftRef.current = null;
+      setParseResult(null);
+      parseResultRef.current = null;
+      setCommittedTx(null);
+      setCreatedCustomer(null);
+      setDeletedCustomer(null);
+      setInterimTranscript('');
+      setErrorMessage(null);
+      setRecentOutcome(null);
+      setVoiceState('Idle');
+      voiceStateRef.current = 'Idle';
+      setAssistantMessage(getLocalizedVoiceStrings(language).ready);
+      setVoiceDiagnostics({
+        initialRecognitionLang: language,
+        initialTranscript: '',
+        initialAlternatives: [],
+        parsedIntent: null,
+        parsedCustomer: null,
+        parsedAmount: null,
+        tts: null,
+        cancellationSpeechStatus: 'idle',
+      });
+    } else if (voiceStateRef.current === 'Idle') {
       setAssistantMessage(getLocalizedVoiceStrings(language).ready);
     }
-  }, [language]);
+  }, [language, stopAllMicAndSpeech]);
 
   useEffect(() => {
     voiceStateRef.current = voiceState;
@@ -257,23 +357,6 @@ export function useVoiceSession({
     }
   }, [ttsEnabled]);
 
-  const stopCommandMicIfActive = useCallback(() => {
-    if (commandRecognitionRef.current) {
-      try {
-        commandRecognitionRef.current.abort();
-      } catch {
-        // Ignore
-      }
-      commandRecognitionRef.current = null;
-    }
-  }, []);
-
-  const stopAllMicAndSpeech = useCallback(() => {
-    stopCommandMicIfActive();
-    confirmationControllerRef.current?.reset();
-    stopSpeaking();
-  }, [stopCommandMicIfActive]);
-
   useEffect(() => {
     return () => {
       stopCommandMicIfActive();
@@ -283,9 +366,8 @@ export function useVoiceSession({
   }, [stopCommandMicIfActive]);
 
   const cancelDraft = useCallback(
-    (speakCancelMsg = false) => {
+    (speakCancelMsg = true) => {
       stopCommandMicIfActive();
-      stopSpeaking();
       confirmationControllerRef.current?.markCancelled();
       confirmLockRef.current = false;
       startedFromMicRef.current = false;
@@ -298,12 +380,32 @@ export function useVoiceSession({
       setCommittedTx(null);
       setCreatedCustomer(null);
       setDeletedCustomer(null);
+      setRecentOutcome('cancelled');
       setVoiceState('Idle');
       voiceStateRef.current = 'Idle';
       const cancelMsg = getLocalizedVoiceStrings(languageRef.current).cancelled;
       setAssistantMessage(cancelMsg);
       if (speakCancelMsg) {
-        maybeSpeak(cancelMsg);
+        setVoiceDiagnostics((prev) => ({
+          ...prev,
+          cancellationSpeechStatus: ttsEnabledRef.current ? 'speaking' : 'muted',
+        }));
+        // Let speakText handle safe cancellation queue yielding so Chromium speaks the
+        // full localized cancellation phrase cleanly without interruption.
+        maybeSpeak(
+          cancelMsg,
+          languageRef.current,
+          undefined,
+          (diag) => {
+            setVoiceDiagnostics((prev) => ({
+              ...prev,
+              tts: diag,
+              cancellationSpeechStatus: diag.status,
+            }));
+          },
+        );
+      } else {
+        stopSpeaking();
       }
     },
     [maybeSpeak, stopCommandMicIfActive],
@@ -536,6 +638,7 @@ export function useVoiceSession({
       transcriptRef.current = cleaned;
       setInterimTranscript('');
       setErrorMessage(null);
+      setRecentOutcome(null);
       setCommittedTx(null);
       setCreatedCustomer(null);
       setDeletedCustomer(null);
@@ -547,6 +650,14 @@ export function useVoiceSession({
         const result = await api.parseVoiceTranscript(cleaned, languageRef.current);
         setParseResult(result);
         parseResultRef.current = result;
+        setVoiceDiagnostics((prev) => ({
+          ...prev,
+          initialRecognitionLang: languageRef.current,
+          initialTranscript: prev.initialTranscript || cleaned,
+          parsedIntent: result.intent,
+          parsedCustomer: result.parsed.customer_name ?? null,
+          parsedAmount: result.parsed.amount_display ?? result.parsed.amount_rupees ?? null,
+        }));
 
         if (result.intent === 'CANCEL') {
           startedFromMicRef.current = false;
@@ -686,6 +797,7 @@ export function useVoiceSession({
     confirmLockRef.current = false;
     startedFromMicRef.current = true;
     setErrorMessage(null);
+    setRecentOutcome(null);
     setCommittedTx(null);
     setCreatedCustomer(null);
     setDeletedCustomer(null);
@@ -705,19 +817,36 @@ export function useVoiceSession({
       return;
     }
 
-    const strings = getLocalizedVoiceStrings(languageRef.current);
+    const activeLang = languageRef.current;
+    const strings = getLocalizedVoiceStrings(activeLang);
     setVoiceState('Listening');
     voiceStateRef.current = 'Listening';
     setAssistantMessage(strings.listening);
+    setVoiceDiagnostics((prev) => ({
+      ...prev,
+      initialRecognitionLang: activeLang,
+      initialTranscript: '',
+      initialAlternatives: [],
+      parsedIntent: null,
+      parsedCustomer: null,
+      parsedAmount: null,
+      cancellationSpeechStatus: 'idle',
+    }));
 
     commandRecognitionRef.current = startSpeechRecognition({
       mode: 'command',
-      language: languageRef.current,
+      language: activeLang,
       onInterim: (interim) => {
         setInterimTranscript(interim);
       },
       onFinal: (finalRes) => {
         commandRecognitionRef.current = null;
+        setVoiceDiagnostics((prev) => ({
+          ...prev,
+          initialRecognitionLang: activeLang,
+          initialTranscript: finalRes.primaryTranscript,
+          initialAlternatives: finalRes.alternatives,
+        }));
         void processTranscript(finalRes.primaryTranscript, true);
       },
       onError: (friendlyError) => {
@@ -906,13 +1035,34 @@ export function useVoiceSession({
     setDeletedCustomer(null);
     setErrorMessage(null);
     setInterimTranscript('');
+    setRecentOutcome(null);
     setVoiceState('Idle');
     voiceStateRef.current = 'Idle';
     setAssistantMessage(getLocalizedVoiceStrings(languageRef.current).ready);
   }, [stopAllMicAndSpeech]);
 
-  const isListeningForConfirmation =
-    confirmationState.stage === 'starting_mic' || confirmationState.stage === 'listening';
+  const toggleDiagnosticMode = useCallback(() => {
+    setDiagnosticMode((prev) => {
+      const next = !prev;
+      try {
+        if (next) {
+          window.localStorage.setItem('voicekhata_voice_debug', '1');
+        } else {
+          window.localStorage.removeItem('voicekhata_voice_debug');
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+      confirmationControllerRef.current?.setDiagnosticsEnabled(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    confirmationControllerRef.current?.setDiagnosticsEnabled(diagnosticMode);
+  }, [diagnosticMode]);
+
+  const isListeningForConfirmation = confirmationState.stage === 'listening';
 
   return {
     voiceState,
@@ -927,16 +1077,20 @@ export function useVoiceSession({
     errorMessage,
     isSubmitting,
     ttsEnabled,
+    diagnosticMode,
+    recentOutcome,
+    voiceDiagnostics,
     isListeningForConfirmation,
     confirmationState,
     confirmationHint: confirmationState.hint,
     setTtsEnabled,
+    toggleDiagnosticMode,
     startListening,
     stopListening,
     startConfirmationListening,
     stopConfirmationListening,
     processTranscript: (text: string) => processTranscript(text, false),
-    cancelDraft: () => cancelDraft(false),
+    cancelDraft: () => cancelDraft(true),
     selectCandidateCustomer,
     updateDraft,
     openManualDraft,

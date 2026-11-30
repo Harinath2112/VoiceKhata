@@ -375,8 +375,11 @@ export function classifyConfirmationAlternatives(
   }
 
   if (primary.classification === 'CONFIRM') {
-    // Reject explicitly reported very-low-confidence single primary hit unless corroborated.
-    if (primary.confidence !== null && primary.confidence < 0.35 && confirmAlts.length < 2) {
+    // Reject explicitly reported very-low-confidence (< 0.20) single primary hits unless
+    // corroborated by a second alternative. When browsers omit confidence (null/0) or return
+    // typical short-word confidence (>= 0.20) for an exact primary match with zero conflict,
+    // accept cleanly.
+    if (primary.confidence !== null && primary.confidence < 0.2 && confirmAlts.length < 2) {
       return {
         classification: 'UNKNOWN',
         matchedPhrase: null,
@@ -392,7 +395,10 @@ export function classifyConfirmationAlternatives(
       primaryTranscript: primary.transcript,
       normalizedTranscript: primary.normalized,
       evaluatedAlternatives: evaluated,
-      reason: 'primary_confirm',
+      reason:
+        primary.confidence === null
+          ? 'primary_confirm_unavailable_confidence'
+          : 'primary_confirm',
     };
   }
 

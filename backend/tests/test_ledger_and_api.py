@@ -216,3 +216,38 @@ def test_unknown_customer_voice_credit_atomic_and_cancel_safe(tmp_path: Path):
     assert hist_data["can_commit"] is False
     assert len(hist_data["recent_transactions"]) == 1
     assert hist_data["recent_transactions"][0]["amount_paise"] == 10000
+
+
+def test_local_tts_endpoints_generate_valid_telugu_and_hindi_wav(tmp_path) -> None:
+    import io
+    import wave
+
+    app = create_app(db_path=str(tmp_path / "test_tts.db"), seed_demo=False)
+    client = TestClient(app)
+
+    status_resp = client.get("/api/tts/status")
+    assert status_resp.status_code == 200
+    status_data = status_resp.json()
+    assert status_data["available"] is True
+    assert status_data["engine"] == "espeak-ng"
+    assert "te" in status_data["voices"]
+
+    for lang, expected_voice, text in [
+        ("te-IN", "te", "లావాదేవీని రద్దు చేశాను. ఖాతాలో ఎలాంటి మార్పులు చేయలేదు."),
+        ("te-IN", "te", "Suresh ఖాతాలో ₹750 బాకీ నమోదు చేయాలా? దయచేసి Avunu లేదా Vaddu అని చెప్పండి."),
+        ("hi-IN", "hi", "लेनदेन सफलतापूर्वक दर्ज हो गया है।"),
+    ]:
+        tts_resp = client.post("/api/tts", json={"text": text, "language": lang})
+        assert tts_resp.status_code == 200
+        assert tts_resp.headers["content-type"].startswith("audio/wav")
+        assert tts_resp.headers["x-voicekhata-tts-voice"] == expected_voice
+        assert tts_resp.content[:4] == b"RIFF"
+        assert tts_resp.content[8:12] == b"WAVE"
+        with wave.open(io.BytesIO(tts_resp.content), "rb") as wav_file:
+            assert wav_file.getnchannels() == 1
+            assert wav_file.getframerate() == 22050
+            duration_s = wav_file.getnframes() / float(wav_file.getframerate())
+            assert 0.5 < duration_s < 20.0
+
+    blank_resp = client.post("/api/tts", json={"text": "   ", "language": "te-IN"})
+    assert blank_resp.status_code == 400

@@ -260,3 +260,54 @@ def test_balance_preview_localization_and_transaction_history():
     assert hist_suresh.intent == VoiceIntent.TRANSACTION_HISTORY
     assert hist_suresh.parsed.customer_name == "Suresh Sharma"
     assert hist_suresh.can_commit is False
+
+
+def test_hindi_hinglish_devanagari_credit_repayment_and_balance():
+    rows = _setup_rows()
+
+    credit_cases = [
+        "Suresh ke khate mein 100 rupaye jod do.",
+        "Suresh ke account mein 100 rupees add karo.",
+        "Suresh ne 100 rupaye ka samaan liya.",
+        "सुरेश के खाते में 100 रुपये जोड़ दो।",
+        "सुरेश के खाते में सौ रुपये जोड़ दो।",
+        "सुरेश ने 100 रुपये का सामान लिया।",
+    ]
+    for phrase in credit_cases:
+        res = parse_voice_transcript(phrase, "hi-IN", rows)
+        assert res.intent == VoiceIntent.CREDIT, phrase
+        assert res.parsed.amount_paise == 10000, phrase
+        assert res.parsed.customer_name == "Suresh Sharma", phrase
+        assert res.parsed.matched_customer_id == 3, phrase
+        assert res.can_commit is True, phrase
+
+    payment_cases = [
+        "Suresh ne 100 rupaye jama kiye.",
+        "Suresh ne 100 rupaye diye.",
+        "सुरेश ने 100 रुपये जमा किए।",
+        "सुरेश ने 100 रुपये दिए।",
+    ]
+    for phrase in payment_cases:
+        res = parse_voice_transcript(phrase, "hi-IN", rows)
+        assert res.intent == VoiceIntent.PAYMENT, phrase
+        assert res.parsed.amount_paise == 10000, phrase
+        assert res.parsed.customer_name == "Suresh Sharma", phrase
+        assert res.parsed.matched_customer_id == 3, phrase
+        assert res.can_commit is True, phrase
+
+    balance_cases = [
+        "Suresh ka kitna paisa baaki hai?",
+        "सुरेश के कितने रुपये बाकी हैं?",
+    ]
+    for phrase in balance_cases:
+        res = parse_voice_transcript(phrase, "hi-IN", rows)
+        assert res.intent == VoiceIntent.BALANCE_QUERY, phrase
+        assert res.parsed.customer_name == "Suresh Sharma", phrase
+        assert res.parsed.matched_customer_id == 3, phrase
+        assert res.can_commit is False, phrase
+
+    # Duplicate-customer disambiguation still works for Devanagari Ramesh
+    dev_ramesh = parse_voice_transcript("रमेश के खाते में 100 रुपये जोड़ दो।", "hi-IN", rows)
+    assert dev_ramesh.intent == VoiceIntent.CREDIT
+    assert dev_ramesh.needs_disambiguation is True
+    assert dev_ramesh.can_commit is False

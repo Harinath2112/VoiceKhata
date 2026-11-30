@@ -37,6 +37,7 @@ import {
   LANGUAGE_OPTIONS,
   formatPaiseInr,
   formatRelativeDateTime,
+  getLocalizedVoiceStrings,
   getVoiceStateCopy,
   rupeesStrToPaise,
 } from '../utils/format';
@@ -58,6 +59,7 @@ interface VoiceAssistantViewProps {
   errorMessage: string | null;
   isSubmitting: boolean;
   ttsEnabled: boolean;
+  recentOutcome?: 'cancelled' | null;
   isListeningForConfirmation: boolean;
   confirmationState?: ConfirmationSnapshot;
   confirmationHint: string | null;
@@ -89,9 +91,9 @@ const EXTRA_COMMAND_SAMPLES = [
 function getConfirmationStageLabel(stage?: ConfirmationStage): string {
   switch (stage) {
     case 'speaking':
-      return 'Assistant speaking...';
+      return 'Speaking confirmation question...';
     case 'starting_mic':
-      return 'Starting microphone...';
+      return 'Preparing microphone...';
     case 'listening':
       return 'Listening for confirmation...';
     case 'processing':
@@ -99,9 +101,9 @@ function getConfirmationStageLabel(stage?: ConfirmationStage): string {
     case 'recognized':
       return 'Confirmation recognized';
     case 'unclear':
-      return 'Confirmation unclear — please retry';
+      return 'Retry required — Confirmation unclear';
     case 'saved':
-      return 'Transaction saved';
+      return 'Transaction successful';
     case 'cancelled':
       return 'Transaction cancelled';
     default:
@@ -125,6 +127,7 @@ export function VoiceAssistantView({
   errorMessage,
   isSubmitting,
   ttsEnabled,
+  recentOutcome = null,
   isListeningForConfirmation,
   confirmationState,
   confirmationHint,
@@ -149,8 +152,9 @@ export function VoiceAssistantView({
   const [showManualFields, setShowManualFields] = useState<boolean>(false);
 
   const micSupported = isSpeechRecognitionSupported();
-  const ttsSupported = isSpeechSynthesisSupported();
+  const ttsSupported = isSpeechSynthesisSupported() || typeof Audio !== 'undefined';
   const stateCopy = getVoiceStateCopy(language);
+  const localizedStrings = getLocalizedVoiceStrings(language);
   const currentLangOption =
     LANGUAGE_OPTIONS.find((opt) => opt.code === language) ?? LANGUAGE_OPTIONS[0];
 
@@ -248,9 +252,14 @@ export function VoiceAssistantView({
             {voiceState === 'Listening' && stateCopy.listening}
             {voiceState === 'Processing' && stateCopy.processing}
             {voiceState === 'Confirming' && stateCopy.confirming}
-            {voiceState === 'Success' && stateCopy.success}
+            {voiceState === 'Success' && 'Transaction successful'}
             {voiceState === 'Error' && stateCopy.error}
-            {voiceState === 'Idle' && stateCopy.tapToSpeak}
+            {voiceState === 'Idle' &&
+              (recentOutcome === 'cancelled' ? 'Transaction cancelled' : `Ready — ${stateCopy.tapToSpeak}`)}
+          </p>
+
+          <p className="mt-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-semibold text-emerald-900">
+            {localizedStrings.instruction}
           </p>
 
           {!micSupported && (
@@ -626,13 +635,8 @@ export function VoiceAssistantView({
                     : 'Confirm Ledger Entry'}
               </h3>
             </div>
-            <div className="flex items-center gap-2">
-              {parseResult && (
-                <span className="rounded-full bg-stone-100 px-2.5 py-1 text-xs font-semibold text-stone-700">
-                  Confidence: {Math.round(parseResult.confidence * 100)}%
-                </span>
-              )}
-              {draft.actionKind === 'TRANSACTION' && (
+            {draft.actionKind === 'TRANSACTION' && (
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setShowManualFields((prev) => !prev)}
@@ -641,8 +645,8 @@ export function VoiceAssistantView({
                   <Edit3 className="h-3.5 w-3.5" />
                   <span>{showManualFields ? 'Hide Edits' : 'Edit Fields'}</span>
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
 
           {/* Warnings */}
@@ -1017,7 +1021,7 @@ export function VoiceAssistantView({
                       <span>&ldquo;{confirmationState.recognizedTranscript}&rdquo;</span>
                       {confirmationState.decision?.classification === 'CONFIRM' ? (
                         <span className="ml-2 font-bold text-emerald-800">
-                          • Confirmation understood: Yes
+                          • Confirmation understood: Confirmed
                         </span>
                       ) : confirmationState.decision?.classification === 'CANCEL' ? (
                         <span className="ml-2 font-bold text-rose-800">
@@ -1025,7 +1029,7 @@ export function VoiceAssistantView({
                         </span>
                       ) : (
                         <span className="ml-2 font-bold text-amber-900">
-                          • Please say Yes, Okay, Avunu or Haan.
+                          • Please say Okay, No, Avunu or Haan.
                         </span>
                       )}
                     </div>
@@ -1036,7 +1040,7 @@ export function VoiceAssistantView({
                       ? `Hearing: “${interimTranscript}”`
                       : (confirmationState?.hint ??
                         confirmationHint ??
-                        'Say "Yes / Haan / Avunu / Sare" to Confirm, or "No / Cancel / Vaddu / Nahi" to Cancel.')}
+                        localizedStrings.confirmHint)}
                   </div>
                 </div>
               </div>
@@ -1067,7 +1071,7 @@ export function VoiceAssistantView({
                       <span>
                         {confirmationState?.retriesExhausted || confirmationState?.stage === 'unclear'
                           ? 'Try speaking again'
-                          : 'Listen Yes / No'}
+                          : 'Listen Okay / No'}
                       </span>
                     </>
                   )}

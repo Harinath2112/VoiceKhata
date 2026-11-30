@@ -23,6 +23,7 @@ export type ConfirmationStage =
 
 export interface ConfirmationSnapshot {
   stage: ConfirmationStage;
+  micStatus: string;
   attempt: number;
   maxAttempts: number;
   primaryLanguage: SupportedLanguage;
@@ -30,6 +31,8 @@ export interface ConfirmationSnapshot {
   usingEnglishFallback: boolean;
   recognizedTranscript: string | null;
   decision: ConfirmationDecision | null;
+  reason: string | null;
+  lastError: string | null;
   hint: string | null;
   retriesExhausted: boolean;
 }
@@ -65,7 +68,7 @@ export interface ConfirmationLifecycleDeps {
   isDev?: boolean;
 }
 
-export const DEFAULT_CONFIRM_SETTLE_DELAY_MS = 320;
+export const DEFAULT_CONFIRM_SETTLE_DELAY_MS = 450;
 export const DEFAULT_CONFIRM_MAX_ATTEMPTS = 3;
 
 export function formatConfirmationDiagnostic(payload: DiagnosticLogPayload): string {
@@ -96,6 +99,7 @@ export class ConfirmationLifecycleController {
   private epoch = 0;
   private micHandle: RecognitionHandle | null = null;
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
+  private diagnosticsEnabled: boolean;
   private state: ConfirmationSnapshot;
 
   constructor(deps: ConfirmationLifecycleDeps) {
@@ -103,8 +107,10 @@ export class ConfirmationLifecycleController {
     this.settleDelayMs = deps.settleDelayMs ?? DEFAULT_CONFIRM_SETTLE_DELAY_MS;
     this.maxAttempts = deps.maxAttempts ?? DEFAULT_CONFIRM_MAX_ATTEMPTS;
     this.isDev = deps.isDev ?? false;
+    this.diagnosticsEnabled = this.isDev;
     this.state = {
       stage: 'idle',
+      micStatus: 'idle',
       attempt: 0,
       maxAttempts: this.maxAttempts,
       primaryLanguage: 'en-IN',
@@ -112,9 +118,15 @@ export class ConfirmationLifecycleController {
       usingEnglishFallback: false,
       recognizedTranscript: null,
       decision: null,
+      reason: null,
+      lastError: null,
       hint: null,
       retriesExhausted: false,
     };
+  }
+
+  public setDiagnosticsEnabled(enabled: boolean): void {
+    this.diagnosticsEnabled = enabled || this.isDev;
   }
 
   public getSnapshot(): ConfirmationSnapshot {
@@ -152,7 +164,7 @@ export class ConfirmationLifecycleController {
     primaryTranscript: string,
     action: string,
   ): void {
-    if (!this.isDev && !this.deps.onDiagnosticLog) return;
+    if (!this.diagnosticsEnabled && !this.deps.onDiagnosticLog) return;
     const payload: DiagnosticLogPayload = {
       language: lang,
       attempt,
@@ -167,7 +179,7 @@ export class ConfirmationLifecycleController {
       confirmLocked: this.deps.confirmLockRef.current,
     };
     this.deps.onDiagnosticLog?.(payload);
-    if (this.isDev) {
+    if (this.diagnosticsEnabled) {
       console.info(formatConfirmationDiagnostic(payload));
     }
   }
@@ -194,6 +206,7 @@ export class ConfirmationLifecycleController {
 
     this.emit({
       stage: promptText.trim() ? 'speaking' : 'idle',
+      micStatus: promptText.trim() ? 'speaking_tts' : 'idle',
       attempt: 0,
       maxAttempts: this.maxAttempts,
       primaryLanguage,
@@ -201,6 +214,8 @@ export class ConfirmationLifecycleController {
       usingEnglishFallback: false,
       recognizedTranscript: null,
       decision: null,
+      reason: null,
+      lastError: null,
       hint: promptText.trim()
         ? 'Assistant speaking confirmation prompt...'
         : 'Confirm by voice or tap buttons below.',
@@ -212,10 +227,14 @@ export class ConfirmationLifecycleController {
       if (!autoListen || !this.deps.canUseMic()) {
         this.emit({
           stage: 'idle',
-          hint: 'Say "Yes / Haan / Avunu / Sare" or tap Confirm / Cancel.',
+          micStatus: 'idle',
+          hint: 'Say Okay / Avunu / Haan to confirm or No / Vaddu / Nahi to cancel.',
         });
         return;
       }
+      this.emit({
+        micStatus: 'settling',
+      });
       this.scheduleListen(myEpoch);
     });
   }
@@ -243,6 +262,8 @@ export class ConfirmationLifecycleController {
       usingEnglishFallback: Boolean(languageOverride && languageOverride === 'en-IN' && primaryLanguage !== 'en-IN'),
       recognizedTranscript: null,
       decision: null,
+      reason: null,
+      lastError: null,
       retriesExhausted: false,
     });
     this.listenOnce(myEpoch, languageOverride);
@@ -253,20 +274,21 @@ export class ConfirmationLifecycleController {
     this.abortActiveMic();
     this.emit({
       stage: 'idle',
-      hint: 'Voice confirmation paused. Tap Confirm, Cancel, or "Listen Yes / No".',
+      micStatus: 'paused',
+      hint: 'Voice confirmation paused. Tap Confirm, Cancel, or "Listen Okay / No".',
     });
   }
 
   public markSaved(): void {
     this.epoch += 1;
     this.abortActiveMic();
-    this.emit({ stage: 'saved' });
+    this.emit({ stage: 'saved', micStatus: 'stopped' });
   }
 
   public markCancelled(): void {
     this.epoch += 1;
     this.abortActiveMic();
-    this.emit({ stage: 'cancelled' });
+    this.emit({ stage: 'cancelled', micStatus: 'stopped' });
   }
 
   public reset(): void {
@@ -274,9 +296,12 @@ export class ConfirmationLifecycleController {
     this.abortActiveMic();
     this.emit({
       stage: 'idle',
+      micStatus: 'idle',
       attempt: 0,
       recognizedTranscript: null,
       decision: null,
+      reason: null,
+      lastError: null,
       hint: null,
       usingEnglishFallback: false,
       retriesExhausted: false,
@@ -305,20 +330,21 @@ export class ConfirmationLifecycleController {
     }
 
     const primaryLang = this.state.primaryLanguage;
-    const autoEnglishFallback =
-      !languageOverride && nextAttempt === this.maxAttempts && primaryLang !== 'en-IN';
-    const effectiveLang: SupportedLanguage =
-      languageOverride ?? (autoEnglishFallback ? 'en-IN' : primaryLang);
+    // Do not silently switch recognition language during normal retries; only switch if
+    // the user explicitly clicked the manual "Retry in English" button.
+    const effectiveLang: SupportedLanguage = languageOverride ?? primaryLang;
     const usingFallback = effectiveLang === 'en-IN' && primaryLang !== 'en-IN';
 
     this.emit({
       stage: 'starting_mic',
+      micStatus: 'starting',
       attempt: nextAttempt,
       activeLanguage: effectiveLang,
       usingEnglishFallback: usingFallback,
+      lastError: null,
       hint: usingFallback
-        ? `Starting English confirmation fallback (${nextAttempt}/${this.maxAttempts})...`
-        : `Starting confirmation mic (${nextAttempt}/${this.maxAttempts})...`,
+        ? `Preparing English confirmation mic (${nextAttempt}/${this.maxAttempts})...`
+        : `Preparing microphone (${nextAttempt}/${this.maxAttempts})...`,
     });
 
     this.micHandle = this.deps.startMic({
@@ -328,10 +354,19 @@ export class ConfirmationLifecycleController {
         if (!this.isSessionActive(myEpoch)) return;
         this.emit({
           stage: 'listening',
+          micStatus: 'listening',
           hint: usingFallback
-            ? `Listening in English fallback (${nextAttempt}/${this.maxAttempts}): say "Yes", "Okay", or "No".`
-            : `Listening for confirmation (${nextAttempt}/${this.maxAttempts}): say "Yes / Avunu / Sare / Haan" or "No / Vaddu / Nahi".`,
+            ? `Listening in English (${nextAttempt}/${this.maxAttempts}): say "Okay" or "No".`
+            : effectiveLang === 'hi-IN'
+              ? `पुष्टि सुन रहे हैं (${nextAttempt}/${this.maxAttempts}): "हाँ" या "नहीं" बोलें।`
+              : effectiveLang === 'te-IN'
+                ? `నిర్ధారణ వింటున్నాం (${nextAttempt}/${this.maxAttempts}): "అవును" లేదా "వద్దు" అని చెప్పండి.`
+                : `Listening for confirmation (${nextAttempt}/${this.maxAttempts}): say "Okay" or "No".`,
         });
+      },
+      onAudioStart: () => {
+        if (!this.isSessionActive(myEpoch)) return;
+        this.emit({ micStatus: 'audio_active' });
       },
       onFinal: (result: RecognitionFinalResult) => {
         this.micHandle = null;
@@ -339,6 +374,7 @@ export class ConfirmationLifecycleController {
 
         this.emit({
           stage: 'processing',
+          micStatus: 'processing',
           recognizedTranscript: result.primaryTranscript,
         });
 
@@ -355,9 +391,12 @@ export class ConfirmationLifecycleController {
           this.abortActiveMic();
           this.emit({
             stage: 'recognized',
+            micStatus: 'stopped',
             recognizedTranscript: decision.primaryTranscript,
             decision,
-            hint: 'Confirmation recognized: Yes',
+            reason: decision.reason,
+            lastError: null,
+            hint: 'Confirmation recognized: Confirmed',
           });
           void this.deps.onCommit();
           return;
@@ -375,8 +414,11 @@ export class ConfirmationLifecycleController {
           this.abortActiveMic();
           this.emit({
             stage: 'cancelled',
+            micStatus: 'stopped',
             recognizedTranscript: decision.primaryTranscript,
             decision,
+            reason: decision.reason,
+            lastError: null,
             hint: 'Transaction cancelled',
           });
           this.deps.onCancel(true);
@@ -388,18 +430,25 @@ export class ConfirmationLifecycleController {
             ? 'Ambiguous polarity — request clarification retry'
             : 'Unrecognized transcript — request controlled retry';
         this.logDiag(effectiveLang, nextAttempt, decision, result.primaryTranscript, actionLabel);
-        this.handleUnclearOrRetry(myEpoch, decision.primaryTranscript, decision);
+        this.handleUnclearOrRetry(
+          myEpoch,
+          decision.primaryTranscript,
+          decision,
+          decision.reason,
+          null,
+        );
       },
       onError: (friendlyMessage, errorCode) => {
         this.micHandle = null;
         if (!this.isSessionActive(myEpoch)) return;
 
+        const errLabel = errorCode ? `${errorCode}: ${friendlyMessage}` : friendlyMessage;
         this.logDiag(
           effectiveLang,
           nextAttempt,
           null,
           '',
-          `Mic error (${errorCode ?? 'unknown'}): ${friendlyMessage}`,
+          `Mic error (${errLabel})`,
         );
 
         const fatalHardwareOrNetwork =
@@ -412,6 +461,9 @@ export class ConfirmationLifecycleController {
         if (fatalHardwareOrNetwork) {
           this.emit({
             stage: 'unclear',
+            micStatus: 'error',
+            reason: errorCode ?? 'mic_error',
+            lastError: errLabel,
             retriesExhausted: true,
             hint: friendlyMessage,
           });
@@ -419,7 +471,13 @@ export class ConfirmationLifecycleController {
         }
 
         // Recoverable silence / no-speech / timeout -> never commit; controlled retry
-        this.handleUnclearOrRetry(myEpoch, null, null);
+        this.handleUnclearOrRetry(
+          myEpoch,
+          null,
+          null,
+          errorCode ?? 'no_speech_or_timeout',
+          errLabel,
+        );
       },
       onEnd: (lastInterim) => {
         this.micHandle = null;
@@ -433,7 +491,13 @@ export class ConfirmationLifecycleController {
           lastInterim,
           'Recognition ended without final result — controlled retry',
         );
-        this.handleUnclearOrRetry(myEpoch, lastInterim.trim() || null, null);
+        this.handleUnclearOrRetry(
+          myEpoch,
+          lastInterim.trim() || null,
+          null,
+          'ended_without_final_result',
+          null,
+        );
       },
     });
   }
@@ -442,6 +506,8 @@ export class ConfirmationLifecycleController {
     myEpoch: number,
     spokenTranscript: string | null,
     decision: ConfirmationDecision | null,
+    reason: string | null,
+    lastError: string | null,
   ): void {
     if (!this.isSessionActive(myEpoch)) return;
 
@@ -451,17 +517,26 @@ export class ConfirmationLifecycleController {
     if (currentAttempt < this.maxAttempts) {
       this.emit({
         stage: 'unclear',
+        micStatus: 'retrying',
         recognizedTranscript: spokenTranscript,
         decision,
+        reason,
+        lastError,
         retriesExhausted: false,
-        hint: spokenTranscript
-          ? 'Confirmation unclear — please say Yes, Okay, Avunu, or Haan (or No / Cancel).'
-          : 'Did not hear Yes or No clearly — retrying confirmation...',
+        hint:
+          primaryLang === 'hi-IN'
+            ? 'उत्तर स्पष्ट नहीं है — कृपया "हाँ" या "नहीं" बोलें।'
+            : primaryLang === 'te-IN'
+              ? 'సమాధానం స్పష్టంగా లేదు — దయచేసి "అవును" లేదా "వద్దు" అని చెప్పండి.'
+              : spokenTranscript
+                ? 'Confirmation unclear — please say "Okay" or "No".'
+                : 'Did not hear Okay or No clearly — retrying confirmation...',
       });
 
       const retryPrompt = getConfirmationRetryPrompt(primaryLang);
       this.deps.speak(retryPrompt, primaryLang, () => {
         if (!this.isSessionActive(myEpoch)) return;
+        this.emit({ micStatus: 'settling' });
         this.scheduleListen(myEpoch);
       });
       return;
@@ -469,8 +544,11 @@ export class ConfirmationLifecycleController {
 
     this.emit({
       stage: 'unclear',
+      micStatus: 'stopped',
       recognizedTranscript: spokenTranscript,
       decision,
+      reason,
+      lastError,
       retriesExhausted: true,
       hint: 'Could not confirm automatically after 3 attempts. Tap Confirm, Cancel, or Try speaking again.',
     });

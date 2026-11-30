@@ -205,6 +205,7 @@ export default function App() {
             errorMessage={voice.errorMessage}
             isSubmitting={voice.isSubmitting}
             ttsEnabled={voice.ttsEnabled}
+            recentOutcome={voice.recentOutcome}
             isListeningForConfirmation={voice.isListeningForConfirmation}
             confirmationState={voice.confirmationState}
             confirmationHint={voice.confirmationHint}

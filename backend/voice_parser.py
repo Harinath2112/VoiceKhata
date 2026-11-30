@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -32,37 +33,85 @@ _SCRIPT_PHRASE_MAP: dict[str, str] = {
     "रुपये": "rupees",
     "रुपए": "rupees",
     "रुपया": "rupees",
+    "रूपये": "rupees",
+    "रूपए": "rupees",
+    "रु": "rupees",
+    "पैसे": "paise",
+    "पैसा": "paisa",
+    "सौ": "sau",
+    "हजार": "hazaar",
+    "हज़ार": "hazaar",
+    "पचास": "pachas",
+    "बीस": "bees",
+    "दस": "das",
+    "एक": "ek",
     "खाते": "khate",
     "खाता": "khata",
     "अकाउंट": "account",
     "उधार": "udhar",
+    "उधारी": "udhar",
+    "ऐड": "add",
+    "एड": "add",
+    "क्रेडिट": "credit",
     "जोड़ो": "jodo",
-    "जोड़ो": "jodo",
+    "जोड़": "jodo",
+    "चढ़ा": "jodo",
     "लिखो": "likho",
+    "लिख": "likh",
     "डालो": "dalo",
+    "लिया": "liya",
+    "लिए": "liye",
+    "ली": "liya",
+    "सामान": "samaan",
+    "समान": "samaan",
+    "माल": "goods",
+    "चीज": "items",
+    "चीजें": "items",
+    "खरीदा": "purchased",
+    "खरीदी": "purchased",
     "जमा": "jama",
+    "पेमेंट": "payment",
+    "माइनस": "minus",
+    "घटाओ": "ghatao",
     "दिए": "diye",
+    "दिये": "diye",
     "दिया": "diya",
+    "किए": "kiye",
+    "किये": "kiye",
+    "किया": "kiya",
     "मिले": "mile",
+    "मिला": "mila",
     "वापस": "wapas",
     "कम": "kam",
     "करो": "karo",
+    "कर": "karo",
+    "दो": "do",
     "में": "mein",
+    "मे": "mein",
     "के": "ke",
     "का": "ka",
     "की": "ki",
     "को": "ko",
     "ने": "ne",
     "से": "se",
+    "है": "hai",
+    "हैं": "hain",
     "कितना": "kitna",
+    "कितने": "kitne",
+    "कितनी": "kitni",
     "बाकी": "baki",
+    "बकाया": "baki",
     "बैलेंस": "balance",
     "बताओ": "batao",
+    "दिखाओ": "show",
     "हटाओ": "hatao",
     "डिलीट": "delete",
     "नया": "new",
+    "ग्राहक": "customer",
     "रिमाइंडर": "reminder",
     "रद्द": "cancel",
+    "नहीं": "cancel",
+    "नही": "cancel",
     "रुको": "ruko",
     # Telugu script
     "రూపాయలు": "rupayalu",
@@ -163,7 +212,7 @@ _SUMMARY_WORDS = {
 }
 
 _BALANCE_WORDS = {
-    "balance", "balances", "status", "check", "kitna", "baaki", "baki",
+    "balance", "balances", "status", "check", "kitna", "kitne", "kitni", "baaki", "baki",
     "entha", "enta", "batao", "cheppu", "cheppandi", "show", "dues", "pending",
     "owe", "owes", "owed", "remaining", "details",
 }
@@ -196,6 +245,7 @@ _PAYMENT_WORDS = {
 _ITEM_NOUNS = {
     "product", "products", "item", "items", "groceries", "grocery",
     "goods", "things", "stuff", "ration", "vegetables", "milk",
+    "samaan", "saman",
 }
 
 _TE_MARKERS = {
@@ -210,7 +260,8 @@ _HI_MARKERS = {
     "ke", "ka", "ki", "ko", "ne", "se", "mein", "karo", "jodo", "jod",
     "likho", "likh", "daalo", "dalo", "jama", "diye", "diya", "mile", "mila",
     "wapas", "kam", "ghatao", "rupaye", "khate", "udhar", "udhaar", "kitna",
-    "batao", "ruko", "baaki", "liye", "hatao", "nikalo", "banao", "sabka",
+    "kitne", "kitni", "batao", "ruko", "baaki", "liye", "liya", "liye", "hatao",
+    "nikalo", "banao", "sabka", "kiye", "kiya", "hain", "samaan", "saman",
 }
 
 _STOPWORDS = (
@@ -229,7 +280,8 @@ _STOPWORDS = (
         "bill", "amount", "money", "cash", "upi", "paytm", "phonepe", "gpay",
         "ke", "ka", "ki", "ko", "ne", "se", "mein", "me", "lo", "ni", "nunchi", "nuddi",
         "to", "from", "for", "in", "on", "at", "of", "the", "a", "an", "and", "or",
-        "karo", "do", "does", "did", "de", "is", "are", "was", "were", "am", "be",
+        "karo", "kar", "kiye", "kiya", "liya", "liye", "do", "does", "did", "de",
+        "is", "are", "was", "were", "am", "be", "hai", "hain", "hu", "tha", "thi", "the",
         "tell", "say", "speak", "get", "find", "search", "open", "view", "see",
         "what", "whats", "how", "much", "many", "who", "whose", "which", "about",
         "my", "your", "his", "her", "their", "our", "i", "we", "you", "they", "he", "she",
@@ -240,7 +292,7 @@ _STOPWORDS = (
         "please", "pls", "kindly", "just", "only", "now", "hey", "hi", "hello",
         "bro", "bhai", "bhaiya", "ji", "garu", "anna", "akka", "sir", "madam",
         "gave", "give", "take", "took", "taken", "put", "entry", "record", "note",
-        "mat", "liye", "kosam", "khatalo", "gurinchi", "voicekhata", "grahak",
+        "mat", "kosam", "khatalo", "gurinchi", "voicekhata", "grahak",
     }
 )
 
@@ -310,7 +362,7 @@ def _normalize_transcript(raw: str) -> tuple[str, str]:
 
     Returns (normalized_text, script_lang_hint).
     """
-    text = raw.translate(_INDIC_DIGITS).strip()
+    text = unicodedata.normalize("NFC", raw).translate(_INDIC_DIGITS).strip()
     script_hint = ""
     if any("\u0c00" <= ch <= "\u0c7f" for ch in text):
         script_hint = "te-IN"
@@ -319,9 +371,10 @@ def _normalize_transcript(raw: str) -> tuple[str, str]:
 
     # Strip thousand commas and isolate currency/punctuation without breaking Indic combining marks
     text = re.sub(r"(?<=\d),(?=\d)", "", text)
+    text = re.sub(r"/-", " ", text)
     text = re.sub(r"[₹]", " rs ", text)
     text = re.sub(r"(?<!\d)\.|(?<!\d)\.(?!\d)|\.(?!\d)", " ", text)
-    text = re.sub(r"[,!?;:()\[\]{}\"'/\\]+", " ", text)
+    text = re.sub(r"[,!?;:()\[\]{}\"'/\\।॥]+", " ", text)
 
     mapped_tokens: list[str] = []
     for tok in text.split():
@@ -501,6 +554,17 @@ def _classify_intent(
             credit_hits += 2
             strong_credit_hits += 1
         elif re.search(r"\bfrom\b", lower):
+            payment_hits += 1
+            strong_payment_hits += 1
+        else:
+            credit_hits += 2
+            strong_credit_hits += 1
+
+    # Contextual handling for Hindi "liya"/"liye":
+    # - "Suresh ne 100 rupaye ka samaan liya" / "udhar liye" -> CREDIT
+    # - "Maine Suresh se 100 rupaye liye" (without item noun/udhar) -> PAYMENT
+    if "liya" in token_set or "liye" in token_set:
+        if "se" in token_set and not (token_set & _ITEM_NOUNS) and "udhar" not in token_set:
             payment_hits += 1
             strong_payment_hits += 1
         else:
@@ -781,28 +845,28 @@ def _build_tts_prompt(
         if is_new_customer:
             if language == "hi-IN":
                 if intent == VoiceIntent.CREDIT:
-                    return f"{customer_name} खातों में नहीं मिले। क्या नया ग्राहक जोड़कर {amt_num} रुपये उधार दर्ज करें?"
-                return f"{customer_name} खातों में नहीं मिले। क्या नया ग्राहक जोड़कर {amt_num} रुपये जमा दर्ज करें?"
+                    return f"नया ग्राहक {customer_name}, {amt_num} रुपये उधार। पुष्टि करने के लिए हाँ और रद्द करने के लिए नहीं कहें।"
+                return f"नया ग्राहक {customer_name}, {amt_num} रुपये जमा। पुष्टि करने के लिए हाँ और रद्द करने के लिए नहीं कहें।"
             if language == "te-IN":
                 if intent == VoiceIntent.CREDIT:
-                    return f"{customer_name} ఖాతాలో లేరు. కొత్త కస్టమర్‌ను చేర్చి {amt_num} రూపాయలు ఖాతాలో జత చేయాలా?"
-                return f"{customer_name} ఖాతాలో లేరు. కొత్త కస్టమర్‌ను చేర్చి {amt_num} రూపాయలు చెల్లింపు నమోదు చేయాలా?"
+                    return f"కొత్త కస్టమర్ {customer_name}, {amt_num} రూపాయలు బాకీ. నిర్ధారించడానికి అవును అని, రద్దు చేయడానికి వద్దు అని చెప్పండి."
+                return f"కొత్త కస్టమర్ {customer_name}, {amt_num} రూపాయలు చెల్లింపు. నిర్ధారించడానికి అవును అని, రద్దు చేయడానికి వద్దు అని చెప్పండి."
             if intent == VoiceIntent.CREDIT:
-                return f"I couldn't find {customer_name}. Shall I create a new customer account and record {amount_display} as credit?"
-            return f"I couldn't find {customer_name}. Shall I create a new customer account and record {amount_display} as payment?"
+                return f"New customer {customer_name}, {amount_display} credit. Say Okay to confirm or No to cancel."
+            return f"New customer {customer_name}, {amount_display} payment. Say Okay to confirm or No to cancel."
 
         if current_balance_paise is not None and projected_balance_paise is not None:
             if language == "hi-IN":
                 if intent == VoiceIntent.CREDIT:
-                    return f"{customer_name} का मौजूदा बकाया {cur_num} रुपये है। क्या {amt_num} रुपये जोड़ें, जिससे कुल {proj_num} रुपये हो जाएगा?"
-                return f"{customer_name} का मौजूदा बकाया {cur_num} रुपये है। क्या {amt_num} रुपये जमा दर्ज करें, जिससे शेष {proj_num} रुपये रहेगा?"
+                    return f"{customer_name} के खाते में वर्तमान बकाया {cur_num} रुपये है। {amt_num} रुपये जोड़ने पर कुल बकाया {proj_num} रुपये होगा। पुष्टि करने के लिए हाँ और रद्द करने के लिए नहीं कहें।"
+                return f"{customer_name} के खाते में वर्तमान बकाया {cur_num} रुपये है। {amt_num} रुपये जमा करने पर शेष बकाया {proj_num} रुपये रहेगा। पुष्टि करने के लिए हाँ और रद्द करने के लिए नहीं कहें।"
             if language == "te-IN":
                 if intent == VoiceIntent.CREDIT:
-                    return f"{customer_name} ప్రస్తుత బాకీ {cur_num} రూపాయలు. {amt_num} రూపాయలు జత చేసి మొత్తం {proj_num} రూపాయలు చేయాలా?"
-                return f"{customer_name} ప్రస్తుత బాకీ {cur_num} రూపాయలు. {amt_num} రూపాయలు చెల్లింపు నమోదు చేసి, మిగిలిన బాకీ {proj_num} రూపాయలుగా చేయాలా?"
+                    return f"{customer_name} ఖాతాలో ప్రస్తుతం {cur_num} రూపాయలు బాకీ ఉంది. మరో {amt_num} రూపాయలు జత చేస్తే మొత్తం {proj_num} రూపాయలు అవుతుంది. నిర్ధారించడానికి అవును అని, రద్దు చేయడానికి వద్దు అని చెప్పండి."
+                return f"{customer_name} ఖాతాలో ప్రస్తుతం {cur_num} రూపాయలు బాకీ ఉంది. {amt_num} రూపాయలు చెల్లింపు నమోదు చేస్తే మిగిలిన బాకీ {proj_num} రూపాయలు అవుతుంది. నిర్ధారించడానికి అవును అని, రద్దు చేయడానికి వద్దు అని చెప్పండి."
             if intent == VoiceIntent.CREDIT:
-                return f"{customer_name} currently owes {cur_disp}. Shall I add {amount_display}, making the total {proj_disp}?"
-            return f"{customer_name} currently owes {cur_disp}. Shall I record a payment of {amount_display}, leaving a balance of {proj_disp}?"
+                return f"{customer_name} owes {cur_disp}. Add {amount_display}, new balance {proj_disp}. Say Okay to confirm or No to cancel."
+            return f"{customer_name} owes {cur_disp}. Record payment {amount_display}, new balance {proj_disp}. Say Okay to confirm or No to cancel."
 
     if intent in {VoiceIntent.CREDIT, VoiceIntent.PAYMENT} and customer_name and not amount_display:
         if language == "hi-IN":
