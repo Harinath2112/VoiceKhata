@@ -5,7 +5,7 @@ import {
   speakText,
   startSpeechRecognition,
   stopSpeaking,
-  type SpeechRecognitionLike,
+  type RecognitionHandle,
 } from '../services/speech';
 import type {
   CandidateCustomer,
@@ -18,12 +18,23 @@ import type {
   VoiceState,
 } from '../types/api';
 import {
+  classifyConfirmationAlternatives,
+  classifyConfirmationSpeech,
+} from '../utils/confirmationClassifier';
+import {
+  ConfirmationLifecycleController,
+  DEFAULT_CONFIRM_MAX_ATTEMPTS,
+  type ConfirmationSnapshot,
+} from '../utils/confirmationLifecycle';
+import {
   formatPaiseInr,
   formatPaiseNumber,
   generateClientTxId,
   getLocalizedVoiceStrings,
   rupeesStrToPaise,
 } from '../utils/format';
+
+export { classifyConfirmationSpeech, classifyConfirmationAlternatives };
 
 export type DraftActionKind = 'TRANSACTION' | 'DELETE_CUSTOMER' | 'CREATE_CUSTOMER';
 
@@ -44,150 +55,6 @@ export interface EditableDraft {
 export interface UseVoiceSessionOptions {
   language: SupportedLanguage;
   onDataChanged?: () => void;
-}
-
-const CONFIRM_WORDS = new Set([
-  // English & Romanized
-  'yes',
-  'yeah',
-  'yep',
-  'yup',
-  'ok',
-  'okay',
-  'confirm',
-  'confirmed',
-  'sure',
-  'correct',
-  'right',
-  'haan',
-  'ha',
-  'han',
-  'theek',
-  'thik',
-  'avunu',
-  'avuni',
-  'aunu',
-  'auni',
-  'avunuu',
-  'sare',
-  'sari',
-  // Devanagari (hi-IN Chrome SpeechRecognition)
-  'यस',
-  'येस',
-  'यश',
-  'हाँ',
-  'हां',
-  'हा',
-  'हँ',
-  'जी',
-  'ठीक',
-  'ओके',
-  'कन्फर्म',
-  'कंफर्म',
-  // Telugu script (te-IN Chrome SpeechRecognition)
-  'యెస్',
-  'ఎస్',
-  'ఏస్',
-  'అవును',
-  'అవుని',
-  'అవునూ',
-  'ఆవును',
-  'సరే',
-  'సరి',
-  'ఓకే',
-  'కన్ఫర్మ్',
-  'హా',
-]);
-
-const CANCEL_WORDS = new Set([
-  // English & Romanized
-  'no',
-  'cancel',
-  'nope',
-  'nah',
-  'nahi',
-  'nahin',
-  'na',
-  'vaddu',
-  'oddu',
-  'vaddhu',
-  'raddhu',
-  'raddu',
-  'stop',
-  // Devanagari
-  'नो',
-  'नहीं',
-  'नही',
-  'ना',
-  'कैंसल',
-  'रद्द',
-  'मत',
-  // Telugu script
-  'నో',
-  'వద్దు',
-  'వద్దూ',
-  'ఒద్దు',
-  'కాదు',
-  'రద్దు',
-  'క్యాన్సిల్',
-]);
-
-const POLITE_FILLERS = new Set([
-  'please',
-  'pls',
-  'ji',
-  'garu',
-  'sir',
-  'madam',
-  'hai',
-  'karo',
-  'kardo',
-  'cheyyi',
-  'chey',
-  'save',
-  'delete',
-  'remove',
-  'जी',
-  'है',
-  'करो',
-  'సర్',
-  'గారు',
-  'ప్లీజ్',
-  'చెయ్యి',
-]);
-
-export type ConfirmationVoiceIntent = 'confirm' | 'cancel' | 'unknown';
-
-export function classifyConfirmationSpeech(raw: string): ConfirmationVoiceIntent {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[.,!?;:'"()।]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  if (!cleaned) return 'unknown';
-
-  const tokens = cleaned.split(' ');
-  if (tokens.length > 4) return 'unknown';
-
-  let hasConfirm = false;
-  let hasCancel = false;
-  for (const tok of tokens) {
-    if (CONFIRM_WORDS.has(tok)) {
-      hasConfirm = true;
-    } else if (CANCEL_WORDS.has(tok)) {
-      hasCancel = true;
-    } else if (POLITE_FILLERS.has(tok)) {
-      continue;
-    } else {
-      return 'unknown';
-    }
-  }
-
-  if (hasCancel && !hasConfirm) return 'cancel';
-  if (hasConfirm && !hasCancel) return 'confirm';
-  return 'unknown';
 }
 
 function buildLocalizedConfirmPrompt(
@@ -274,6 +141,14 @@ function buildLocalizedSuccessPrompt(
   return `Transaction recorded. ${saved.amount_display} ${actionLabel} ${saved.customer_name}. Updated balance is ${saved.balance_after_display}.`;
 }
 
+function isDevBuild(): boolean {
+  try {
+    return Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+  } catch {
+    return false;
+  }
+}
+
 export function useVoiceSession({
   language,
   onDataChanged,
@@ -292,11 +167,20 @@ export function useVoiceSession({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [ttsEnabled, setTtsEnabled] = useState<boolean>(true);
-  const [isListeningForConfirmation, setIsListeningForConfirmation] = useState<boolean>(false);
-  const [confirmationHint, setConfirmationHint] = useState<string | null>(null);
+  const [confirmationState, setConfirmationState] = useState<ConfirmationSnapshot>({
+    stage: 'idle',
+    attempt: 0,
+    maxAttempts: DEFAULT_CONFIRM_MAX_ATTEMPTS,
+    primaryLanguage: language,
+    activeLanguage: language,
+    usingEnglishFallback: false,
+    recognizedTranscript: null,
+    decision: null,
+    hint: null,
+    retriesExhausted: false,
+  });
 
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const confirmTimerRef = useRef<number | null>(null);
+  const commandRecognitionRef = useRef<RecognitionHandle | null>(null);
   const languageRef = useRef<SupportedLanguage>(language);
   const ttsEnabledRef = useRef<boolean>(ttsEnabled);
   const voiceStateRef = useRef<VoiceState>(voiceState);
@@ -305,6 +189,43 @@ export function useVoiceSession({
   const transcriptRef = useRef<string>(transcript);
   const confirmLockRef = useRef<boolean>(false);
   const startedFromMicRef = useRef<boolean>(false);
+
+  const confirmDraftFnRef = useRef<() => Promise<void>>(async () => {});
+  const cancelDraftFnRef = useRef<(speakCancel?: boolean) => void>(() => {});
+  const confirmationControllerRef = useRef<ConfirmationLifecycleController | null>(null);
+
+  const maybeSpeak = useCallback(
+    (text: string, langOverride?: SupportedLanguage, onComplete?: () => void) => {
+      if (ttsEnabledRef.current && text.trim()) {
+        speakText(text, langOverride ?? languageRef.current, onComplete);
+      } else {
+        onComplete?.();
+      }
+    },
+    [],
+  );
+
+  // Lazy-init dedicated ConfirmationLifecycleController without stale closures
+  if (confirmationControllerRef.current === null) {
+    confirmationControllerRef.current = new ConfirmationLifecycleController({
+      speak: (text, lang, onComplete) => maybeSpeak(text, lang, onComplete),
+      stopSpeak: stopSpeaking,
+      startMic: (callbacks) =>
+        startSpeechRecognition({
+          ...callbacks,
+          mode: 'confirmation',
+        }),
+      canUseMic: isSpeechRecognitionSupported,
+      confirmLockRef,
+      getSessionState: () => voiceStateRef.current,
+      canAcceptConfirmation: () =>
+        voiceStateRef.current === 'Confirming' && draftRef.current !== null,
+      onCommit: () => confirmDraftFnRef.current(),
+      onCancel: (speakCancel) => cancelDraftFnRef.current(speakCancel),
+      onChange: (snap) => setConfirmationState(snap),
+      isDev: isDevBuild(),
+    });
+  }
 
   useEffect(() => {
     languageRef.current = language;
@@ -336,63 +257,59 @@ export function useVoiceSession({
     }
   }, [ttsEnabled]);
 
-  const clearConfirmTimer = useCallback(() => {
-    if (confirmTimerRef.current !== null) {
-      window.clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = null;
-    }
-  }, []);
-
-  const maybeSpeak = useCallback(
-    (text: string, langOverride?: SupportedLanguage, onComplete?: () => void) => {
-      if (ttsEnabledRef.current && text.trim()) {
-        speakText(text, langOverride ?? languageRef.current, onComplete);
-      } else {
-        onComplete?.();
-      }
-    },
-    [],
-  );
-
-  const stopMicIfActive = useCallback(() => {
-    clearConfirmTimer();
-    if (recognitionRef.current) {
+  const stopCommandMicIfActive = useCallback(() => {
+    if (commandRecognitionRef.current) {
       try {
-        recognitionRef.current.abort();
+        commandRecognitionRef.current.abort();
       } catch {
         // Ignore
       }
-      recognitionRef.current = null;
+      commandRecognitionRef.current = null;
     }
-    setIsListeningForConfirmation(false);
-  }, [clearConfirmTimer]);
+  }, []);
+
+  const stopAllMicAndSpeech = useCallback(() => {
+    stopCommandMicIfActive();
+    confirmationControllerRef.current?.reset();
+    stopSpeaking();
+  }, [stopCommandMicIfActive]);
 
   useEffect(() => {
     return () => {
-      stopMicIfActive();
+      stopCommandMicIfActive();
+      confirmationControllerRef.current?.reset();
       stopSpeaking();
     };
-  }, [stopMicIfActive]);
+  }, [stopCommandMicIfActive]);
 
-  const cancelDraft = useCallback(() => {
-    stopMicIfActive();
-    stopSpeaking();
-    confirmLockRef.current = false;
-    startedFromMicRef.current = false;
-    setDraft(null);
-    draftRef.current = null;
-    setParseResult(null);
-    parseResultRef.current = null;
-    setInterimTranscript('');
-    setErrorMessage(null);
-    setConfirmationHint(null);
-    setCommittedTx(null);
-    setCreatedCustomer(null);
-    setDeletedCustomer(null);
-    setVoiceState('Idle');
-    voiceStateRef.current = 'Idle';
-    setAssistantMessage(getLocalizedVoiceStrings(languageRef.current).cancelled);
-  }, [stopMicIfActive]);
+  const cancelDraft = useCallback(
+    (speakCancelMsg = false) => {
+      stopCommandMicIfActive();
+      stopSpeaking();
+      confirmationControllerRef.current?.markCancelled();
+      confirmLockRef.current = false;
+      startedFromMicRef.current = false;
+      setDraft(null);
+      draftRef.current = null;
+      setParseResult(null);
+      parseResultRef.current = null;
+      setInterimTranscript('');
+      setErrorMessage(null);
+      setCommittedTx(null);
+      setCreatedCustomer(null);
+      setDeletedCustomer(null);
+      setVoiceState('Idle');
+      voiceStateRef.current = 'Idle';
+      const cancelMsg = getLocalizedVoiceStrings(languageRef.current).cancelled;
+      setAssistantMessage(cancelMsg);
+      if (speakCancelMsg) {
+        maybeSpeak(cancelMsg);
+      }
+    },
+    [maybeSpeak, stopCommandMicIfActive],
+  );
+
+  cancelDraftFnRef.current = cancelDraft;
 
   const confirmDraft = useCallback(async () => {
     const activeDraft = draftRef.current;
@@ -411,11 +328,11 @@ export function useVoiceSession({
       }
 
       confirmLockRef.current = true;
-      stopMicIfActive();
+      stopCommandMicIfActive();
       stopSpeaking();
+      confirmationControllerRef.current?.markSaved();
       setIsSubmitting(true);
       setErrorMessage(null);
-      setConfirmationHint(null);
 
       try {
         const deleted = await api.deleteCustomer(activeDraft.customerId);
@@ -457,11 +374,11 @@ export function useVoiceSession({
       }
 
       confirmLockRef.current = true;
-      stopMicIfActive();
+      stopCommandMicIfActive();
       stopSpeaking();
+      confirmationControllerRef.current?.markSaved();
       setIsSubmitting(true);
       setErrorMessage(null);
-      setConfirmationHint(null);
 
       try {
         const created = await api.createCustomer({
@@ -523,11 +440,11 @@ export function useVoiceSession({
     }
 
     confirmLockRef.current = true;
-    stopMicIfActive();
+    stopCommandMicIfActive();
     stopSpeaking();
+    confirmationControllerRef.current?.markSaved();
     setIsSubmitting(true);
     setErrorMessage(null);
-    setConfirmationHint(null);
 
     try {
       const saved = await api.commitTransaction({
@@ -566,65 +483,11 @@ export function useVoiceSession({
       confirmLockRef.current = false;
       setIsSubmitting(false);
     }
-  }, [maybeSpeak, onDataChanged, stopMicIfActive]);
+  }, [maybeSpeak, onDataChanged, stopCommandMicIfActive]);
 
-  const handleConfirmationSpeech = useCallback(
-    (spokenText: string) => {
-      if (voiceStateRef.current !== 'Confirming' || !draftRef.current || confirmLockRef.current) {
-        return;
-      }
-      const intent = classifyConfirmationSpeech(spokenText);
-      if (intent === 'cancel') {
-        cancelDraft();
-        maybeSpeak(getLocalizedVoiceStrings(languageRef.current).cancelled);
-        return;
-      }
-      if (intent === 'confirm') {
-        const d = draftRef.current;
-        if (d.conflictUnresolved) {
-          setConfirmationHint(
-            `Heard "${spokenText}", but this command has conflicting details. Choose Credit/Payment and amount below first.`,
-          );
-          return;
-        }
-        if (d.actionKind === 'DELETE_CUSTOMER' && d.customerId === null) {
-          setConfirmationHint(
-            `Heard "${spokenText}", but please pick the exact customer to remove first.`,
-          );
-          return;
-        }
-        if (d.actionKind === 'CREATE_CUSTOMER' && !d.customerName.trim()) {
-          setConfirmationHint(
-            `Heard "${spokenText}", but customer name is missing. Enter it below first.`,
-          );
-          return;
-        }
-        if (d.actionKind === 'TRANSACTION') {
-          if (parseResultRef.current?.needs_disambiguation && d.customerId === null) {
-            setConfirmationHint(
-              `Heard "${spokenText}", but please pick the exact customer above before confirming.`,
-            );
-            return;
-          }
-          if (rupeesStrToPaise(d.amountRupees) === null || !d.customerName.trim()) {
-            setConfirmationHint(
-              `Heard "${spokenText}", but customer name or valid amount is missing. Complete fields below first.`,
-            );
-            return;
-          }
-        }
-        void confirmDraft();
-        return;
-      }
+  confirmDraftFnRef.current = confirmDraft;
 
-      setConfirmationHint(
-        `Heard "${spokenText}" — not a clear confirmation. Say "Yes / Haan / Avunu", "Cancel / Vaddu", or tap a button.`,
-      );
-    },
-    [cancelDraft, confirmDraft, maybeSpeak],
-  );
-
-  const startConfirmationListening = useCallback(() => {
+  const startConfirmationListening = useCallback((langOverride?: SupportedLanguage) => {
     if (
       voiceStateRef.current !== 'Confirming' ||
       !draftRef.current ||
@@ -633,71 +496,14 @@ export function useVoiceSession({
     ) {
       return;
     }
-
-    stopMicIfActive();
+    stopCommandMicIfActive();
     stopSpeaking();
-    setInterimTranscript('');
-    setConfirmationHint(
-      'Listening for confirmation: say "Yes / Haan / Avunu / Sare" to Confirm, or "No / Cancel / Vaddu" to Cancel.',
-    );
-    setIsListeningForConfirmation(true);
-
-    recognitionRef.current = startSpeechRecognition({
-      language: languageRef.current,
-      onInterim: (interim) => {
-        if (voiceStateRef.current === 'Confirming') {
-          setInterimTranscript(interim);
-        }
-      },
-      onFinal: (finalText) => {
-        recognitionRef.current = null;
-        setIsListeningForConfirmation(false);
-        setInterimTranscript('');
-        handleConfirmationSpeech(finalText);
-      },
-      onError: () => {
-        recognitionRef.current = null;
-        setIsListeningForConfirmation(false);
-        if (voiceStateRef.current === 'Confirming' && draftRef.current) {
-          setConfirmationHint(
-            'Voice confirmation paused. Tap Confirm, Cancel, or "Listen Yes / No".',
-          );
-        }
-      },
-      onEnd: (lastInterim) => {
-        recognitionRef.current = null;
-        setIsListeningForConfirmation(false);
-        setInterimTranscript('');
-        if (lastInterim && voiceStateRef.current === 'Confirming' && draftRef.current) {
-          const fallbackIntent = classifyConfirmationSpeech(lastInterim);
-          if (fallbackIntent !== 'unknown') {
-            handleConfirmationSpeech(lastInterim);
-            return;
-          }
-          setConfirmationHint(
-            `Heard "${lastInterim}" — tap Confirm/Cancel or "Listen Yes / No" to try again.`,
-          );
-        }
-      },
-    });
-  }, [handleConfirmationSpeech, stopMicIfActive]);
+    confirmationControllerRef.current?.startManualListen(languageRef.current, langOverride);
+  }, [stopCommandMicIfActive]);
 
   const stopConfirmationListening = useCallback(() => {
-    stopMicIfActive();
-    setConfirmationHint(
-      'Voice confirmation paused. Tap Confirm, Cancel, or "Listen Yes / No".',
-    );
-  }, [stopMicIfActive]);
-
-  const scheduleConfirmationListening = useCallback(() => {
-    clearConfirmTimer();
-    confirmTimerRef.current = window.setTimeout(() => {
-      confirmTimerRef.current = null;
-      if (voiceStateRef.current === 'Confirming' && draftRef.current && !confirmLockRef.current) {
-        startConfirmationListening();
-      }
-    }, 180);
-  }, [clearConfirmTimer, startConfirmationListening]);
+    confirmationControllerRef.current?.stopListening();
+  }, []);
 
   const processTranscript = useCallback(
     async (rawText: string, startedFromMic = false) => {
@@ -710,20 +516,26 @@ export function useVoiceSession({
         return;
       }
 
+      // Allow typed "Yes / Haan / Avunu / No / Cancel" in fallback input during Confirming
       if (!startedFromMic && voiceStateRef.current === 'Confirming' && draftRef.current) {
-        const directIntent = classifyConfirmationSpeech(cleaned);
-        if (directIntent === 'confirm' || directIntent === 'cancel') {
-          handleConfirmationSpeech(cleaned);
+        const directDecision = classifyConfirmationAlternatives([{ transcript: cleaned }]);
+        if (directDecision.classification === 'CONFIRM') {
+          void confirmDraft();
+          return;
+        }
+        if (directDecision.classification === 'CANCEL') {
+          cancelDraft(true);
           return;
         }
       }
 
+      stopCommandMicIfActive();
+      confirmationControllerRef.current?.reset();
       startedFromMicRef.current = startedFromMic;
       setTranscript(cleaned);
       transcriptRef.current = cleaned;
       setInterimTranscript('');
       setErrorMessage(null);
-      setConfirmationHint(null);
       setCommittedTx(null);
       setCreatedCustomer(null);
       setDeletedCustomer(null);
@@ -784,11 +596,11 @@ export function useVoiceSession({
 
           const readyForVoiceConfirm =
             startedFromMic && !result.needs_disambiguation && delDraft.customerId !== null;
-          maybeSpeak(result.tts_prompt, undefined, () => {
-            if (readyForVoiceConfirm) {
-              scheduleConfirmationListening();
-            }
-          });
+          confirmationControllerRef.current?.begin(
+            result.tts_prompt,
+            languageRef.current,
+            readyForVoiceConfirm,
+          );
           return;
         }
 
@@ -815,11 +627,11 @@ export function useVoiceSession({
             startedFromMic &&
             Boolean(createDraft.customerName.trim()) &&
             createDraft.customerId === null;
-          maybeSpeak(result.tts_prompt, undefined, () => {
-            if (readyForVoiceConfirm) {
-              scheduleConfirmationListening();
-            }
-          });
+          confirmationControllerRef.current?.begin(
+            result.tts_prompt,
+            languageRef.current,
+            readyForVoiceConfirm,
+          );
           return;
         }
 
@@ -850,11 +662,11 @@ export function useVoiceSession({
           Boolean(nextDraft.customerName.trim()) &&
           Boolean(nextDraft.amountRupees.trim());
 
-        maybeSpeak(result.tts_prompt, undefined, () => {
-          if (readyForVoiceConfirm) {
-            scheduleConfirmationListening();
-          }
-        });
+        confirmationControllerRef.current?.begin(
+          result.tts_prompt,
+          languageRef.current,
+          readyForVoiceConfirm,
+        );
       } catch (err) {
         const msg =
           err instanceof ApiError
@@ -866,16 +678,14 @@ export function useVoiceSession({
         setAssistantMessage(msg);
       }
     },
-    [handleConfirmationSpeech, maybeSpeak, scheduleConfirmationListening],
+    [cancelDraft, confirmDraft, maybeSpeak, stopCommandMicIfActive],
   );
 
   const startListening = useCallback(() => {
-    stopMicIfActive();
-    stopSpeaking();
+    stopAllMicAndSpeech();
     confirmLockRef.current = false;
     startedFromMicRef.current = true;
     setErrorMessage(null);
-    setConfirmationHint(null);
     setCommittedTx(null);
     setCreatedCustomer(null);
     setDeletedCustomer(null);
@@ -900,24 +710,25 @@ export function useVoiceSession({
     voiceStateRef.current = 'Listening';
     setAssistantMessage(strings.listening);
 
-    recognitionRef.current = startSpeechRecognition({
+    commandRecognitionRef.current = startSpeechRecognition({
+      mode: 'command',
       language: languageRef.current,
       onInterim: (interim) => {
         setInterimTranscript(interim);
       },
-      onFinal: (finalText) => {
-        recognitionRef.current = null;
-        void processTranscript(finalText, true);
+      onFinal: (finalRes) => {
+        commandRecognitionRef.current = null;
+        void processTranscript(finalRes.primaryTranscript, true);
       },
       onError: (friendlyError) => {
-        recognitionRef.current = null;
+        commandRecognitionRef.current = null;
         setVoiceState('Error');
         voiceStateRef.current = 'Error';
         setErrorMessage(friendlyError);
         setAssistantMessage(friendlyError);
       },
       onEnd: (lastInterim) => {
-        recognitionRef.current = null;
+        commandRecognitionRef.current = null;
         if (lastInterim && voiceStateRef.current === 'Listening') {
           void processTranscript(lastInterim, true);
           return;
@@ -934,17 +745,17 @@ export function useVoiceSession({
         });
       },
     });
-  }, [processTranscript, stopMicIfActive]);
+  }, [processTranscript, stopAllMicAndSpeech]);
 
   const stopListening = useCallback(() => {
-    if (recognitionRef.current) {
+    if (commandRecognitionRef.current) {
       try {
-        recognitionRef.current.stop();
+        commandRecognitionRef.current.stop();
       } catch {
-        stopMicIfActive();
+        stopCommandMicIfActive();
       }
     }
-  }, [stopMicIfActive]);
+  }, [stopCommandMicIfActive]);
 
   const selectCandidateCustomer = useCallback(
     (customer: CustomerOut | CandidateCustomer) => {
@@ -986,11 +797,11 @@ export function useVoiceSession({
         if (d.actionKind === 'DELETE_CUSTOMER') {
           const prompt = `Confirm removing customer ${customer.name} (current balance ${customer.balance_display})?`;
           setAssistantMessage(prompt);
-          if (startedFromMicRef.current) {
-            maybeSpeak(prompt, undefined, () => {
-              scheduleConfirmationListening();
-            });
-          }
+          confirmationControllerRef.current?.begin(
+            prompt,
+            languageRef.current,
+            startedFromMicRef.current,
+          );
         } else if (d.actionKind === 'TRANSACTION' && d.amountRupees.trim()) {
           const prompt = buildLocalizedConfirmPrompt(
             languageRef.current,
@@ -1001,15 +812,15 @@ export function useVoiceSession({
             false,
           );
           setAssistantMessage(prompt);
-          if (startedFromMicRef.current && !d.conflictUnresolved) {
-            maybeSpeak(prompt, undefined, () => {
-              scheduleConfirmationListening();
-            });
-          }
+          confirmationControllerRef.current?.begin(
+            prompt,
+            languageRef.current,
+            startedFromMicRef.current && !d.conflictUnresolved,
+          );
         }
       }
     },
-    [maybeSpeak, scheduleConfirmationListening],
+    [],
   );
 
   const updateDraft = useCallback((patch: Partial<EditableDraft>) => {
@@ -1038,8 +849,7 @@ export function useVoiceSession({
       amountRupees?: string;
       note?: string;
     }) => {
-      stopMicIfActive();
-      stopSpeaking();
+      stopAllMicAndSpeech();
       confirmLockRef.current = false;
       startedFromMicRef.current = false;
       setParseResult(null);
@@ -1048,7 +858,6 @@ export function useVoiceSession({
       setCreatedCustomer(null);
       setDeletedCustomer(null);
       setErrorMessage(null);
-      setConfirmationHint(null);
       const nextDraft: EditableDraft = {
         actionKind: 'TRANSACTION',
         txType: preset.txType ?? 'CREDIT',
@@ -1077,7 +886,7 @@ export function useVoiceSession({
           : 'Fill in the entry details and confirm to save.',
       );
     },
-    [stopMicIfActive],
+    [stopAllMicAndSpeech],
   );
 
   const openManualDraft = useCallback(() => {
@@ -1085,7 +894,7 @@ export function useVoiceSession({
   }, [openPrefilledDraft]);
 
   const resetToIdle = useCallback(() => {
-    stopMicIfActive();
+    stopAllMicAndSpeech();
     confirmLockRef.current = false;
     startedFromMicRef.current = false;
     setDraft(null);
@@ -1096,12 +905,14 @@ export function useVoiceSession({
     setCreatedCustomer(null);
     setDeletedCustomer(null);
     setErrorMessage(null);
-    setConfirmationHint(null);
     setInterimTranscript('');
     setVoiceState('Idle');
     voiceStateRef.current = 'Idle';
     setAssistantMessage(getLocalizedVoiceStrings(languageRef.current).ready);
-  }, [stopMicIfActive]);
+  }, [stopAllMicAndSpeech]);
+
+  const isListeningForConfirmation =
+    confirmationState.stage === 'starting_mic' || confirmationState.stage === 'listening';
 
   return {
     voiceState,
@@ -1117,14 +928,15 @@ export function useVoiceSession({
     isSubmitting,
     ttsEnabled,
     isListeningForConfirmation,
-    confirmationHint,
+    confirmationState,
+    confirmationHint: confirmationState.hint,
     setTtsEnabled,
     startListening,
     stopListening,
     startConfirmationListening,
     stopConfirmationListening,
     processTranscript: (text: string) => processTranscript(text, false),
-    cancelDraft,
+    cancelDraft: () => cancelDraft(false),
     selectCandidateCustomer,
     updateDraft,
     openManualDraft,

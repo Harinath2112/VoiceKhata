@@ -28,7 +28,7 @@ Millions of Indian kirana shops and small merchants extend daily informal credit
   - Uses browser Web Speech API (`SpeechRecognition` + `speechSynthesis`) paired with a deterministic Python parser ([`backend/voice_parser.py`](backend/voice_parser.py)) supporting natural conversational English, Hinglish (Romanized + Devanagari), and Tenglish (Romanized + Telugu script).
   - Handles credit additions (including automatic new-customer creation on confirmation), payments/deductions, customer balance enquiries, read-only voice transaction history (*"Show Suresh's transactions"*), shop summary checks, adding new customers, and removing customers.
   - Safely clarifies or blocks conflicting/ambiguous commands (e.g., *"took 100 and paid 50"*, *"I paid Ramesh 100"*) without committing.
-  - Supports confirming (`Yes`, `Haan`, `Avunu`, `Avuni`, `Sare`) or cancelling (`No`, `Cancel`, `Nahi`, `Vaddu`) either by voice or by large touch buttons.
+  - **Dedicated Spoken Confirmation Workflow**: After TTS finishes speaking + a short audio-settling pause, listens in confirmation mode (`maxAlternatives: 5`) for multilingual affirmations (`Yes`, `Okay`, `Go ahead`, `Haan`, `Haan ji`, `Theek hai`, `Avunu`, `Avuni`, `Sare`) or cancellations (`No`, `Cancel`, `Don't add`, `Nahi`, `Mat karo`, `Vaddu`), performs up to 3 controlled retries on unclear speech with a controlled English fallback option, and keeps **Confirm**, **Cancel**, and manual confirmation buttons available throughout.
 - **Financial Safety & Integrity**:
   - **Explicit confirmation** with live **Current → Amount → Projected Balance** breakdown (both visual and spoken TTS) before any ledger commit, customer creation, or deletion.
   - **Duplicate-name disambiguation** (e.g., prompts the merchant to choose between *Ramesh Kumar* and *Ramesh Reddy*).
@@ -113,7 +113,12 @@ uvicorn backend.main:app --host 127.0.0.1 --port 3000
 
 **3. Run Automated Tests**
 ```bash
+# Backend ledger & parser tests (16 tests):
 pytest backend/tests -v
+
+# Frontend confirmation classifier & mocked Web Speech lifecycle tests (10 tests):
+cd frontend
+npm test
 ```
 
 ---

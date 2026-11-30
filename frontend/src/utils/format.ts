@@ -193,3 +193,13 @@ export function getLocalizedVoiceStrings(lang: SupportedLanguage) {
     retryListen: 'Please speak again.',
   };
 }
+
+export function getConfirmationRetryPrompt(lang: SupportedLanguage): string {
+  if (lang === 'te-IN') {
+    return 'మీ సమాధానం అర్థం కాలేదు. దయచేసి అవును లేదా వద్దు అని చెప్పండి.';
+  }
+  if (lang === 'hi-IN') {
+    return 'आपका जवाब समझ नहीं आया। कृपया हाँ या नहीं कहें।';
+  }
+  return "I couldn't understand your confirmation. Please say Yes or No.";
+}

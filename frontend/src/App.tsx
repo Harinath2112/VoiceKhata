@@ -206,6 +206,7 @@ export default function App() {
             isSubmitting={voice.isSubmitting}
             ttsEnabled={voice.ttsEnabled}
             isListeningForConfirmation={voice.isListeningForConfirmation}
+            confirmationState={voice.confirmationState}
             confirmationHint={voice.confirmationHint}
             onToggleTts={() => voice.setTtsEnabled((prev) => !prev)}
             onReplayPrompt={voice.replayPrompt}

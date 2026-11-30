@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import type { EditableDraft } from '../hooks/useVoiceSession';
 import { isSpeechRecognitionSupported, isSpeechSynthesisSupported } from '../services/speech';
+import type { ConfirmationSnapshot, ConfirmationStage } from '../utils/confirmationLifecycle';
 import type {
   CandidateCustomer,
   CustomerOut,
@@ -58,12 +59,13 @@ interface VoiceAssistantViewProps {
   isSubmitting: boolean;
   ttsEnabled: boolean;
   isListeningForConfirmation: boolean;
+  confirmationState?: ConfirmationSnapshot;
   confirmationHint: string | null;
   onToggleTts: () => void;
   onReplayPrompt: () => void;
   onStartListening: () => void;
   onStopListening: () => void;
-  onStartConfirmationListening: () => void;
+  onStartConfirmationListening: (langOverride?: SupportedLanguage) => void;
   onStopConfirmationListening: () => void;
   onProcessText: (text: string) => Promise<void>;
   onSelectCandidate: (customer: CustomerOut | CandidateCustomer) => void;
@@ -84,6 +86,29 @@ const EXTRA_COMMAND_SAMPLES = [
   'Remove customer Lakshmi',
 ];
 
+function getConfirmationStageLabel(stage?: ConfirmationStage): string {
+  switch (stage) {
+    case 'speaking':
+      return 'Assistant speaking...';
+    case 'starting_mic':
+      return 'Starting microphone...';
+    case 'listening':
+      return 'Listening for confirmation...';
+    case 'processing':
+      return 'Processing confirmation...';
+    case 'recognized':
+      return 'Confirmation recognized';
+    case 'unclear':
+      return 'Confirmation unclear — please retry';
+    case 'saved':
+      return 'Transaction saved';
+    case 'cancelled':
+      return 'Transaction cancelled';
+    default:
+      return 'Confirm by voice or tap buttons below';
+  }
+}
+
 export function VoiceAssistantView({
   language,
   onLanguageChange,
@@ -101,6 +126,7 @@ export function VoiceAssistantView({
   isSubmitting,
   ttsEnabled,
   isListeningForConfirmation,
+  confirmationState,
   confirmationHint,
   onToggleTts,
   onReplayPrompt,
@@ -954,55 +980,110 @@ export function VoiceAssistantView({
               className={`mt-4 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border p-3 ${
                 isListeningForConfirmation
                   ? 'border-rose-300 bg-rose-50 text-rose-950'
-                  : 'border-sky-200 bg-sky-50 text-sky-950'
+                  : confirmationState?.stage === 'unclear'
+                    ? 'border-amber-300 bg-amber-50 text-amber-950'
+                    : confirmationState?.stage === 'recognized'
+                      ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                      : 'border-sky-200 bg-sky-50 text-sky-950'
               }`}
             >
               <div className="flex items-start gap-2 text-xs font-medium">
                 <Mic
                   className={`mt-0.5 h-4 w-4 shrink-0 ${
-                    isListeningForConfirmation ? 'animate-pulse text-rose-600' : 'text-sky-700'
+                    isListeningForConfirmation
+                      ? 'animate-pulse text-rose-600'
+                      : confirmationState?.stage === 'unclear'
+                        ? 'text-amber-700'
+                        : confirmationState?.stage === 'recognized'
+                          ? 'text-emerald-700'
+                          : 'text-sky-700'
                   }`}
                 />
-                <div>
-                  <div className="font-bold">
-                    {isListeningForConfirmation
-                      ? 'Listening for voice confirmation...'
-                      : 'Confirm by voice or tap buttons below'}
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2 font-bold">
+                    <span>{getConfirmationStageLabel(confirmationState?.stage)}</span>
+                    {confirmationState && confirmationState.attempt > 0 && (
+                      <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-bold">
+                        {confirmationState.usingEnglishFallback
+                          ? `English fallback ${confirmationState.attempt}/${confirmationState.maxAttempts}`
+                          : `Attempt ${confirmationState.attempt}/${confirmationState.maxAttempts}`}
+                      </span>
+                    )}
                   </div>
+
+                  {confirmationState?.recognizedTranscript && (
+                    <div className="text-[11px]">
+                      <span className="font-bold">You said:</span>{' '}
+                      <span>&ldquo;{confirmationState.recognizedTranscript}&rdquo;</span>
+                      {confirmationState.decision?.classification === 'CONFIRM' ? (
+                        <span className="ml-2 font-bold text-emerald-800">
+                          • Confirmation understood: Yes
+                        </span>
+                      ) : confirmationState.decision?.classification === 'CANCEL' ? (
+                        <span className="ml-2 font-bold text-rose-800">
+                          • Confirmation understood: Cancel
+                        </span>
+                      ) : (
+                        <span className="ml-2 font-bold text-amber-900">
+                          • Please say Yes, Okay, Avunu or Haan.
+                        </span>
+                      )}
+                    </div>
+                  )}
+
                   <div className="text-[11px] opacity-90">
                     {isListeningForConfirmation && interimTranscript
                       ? `Hearing: “${interimTranscript}”`
-                      : (confirmationHint ??
+                      : (confirmationState?.hint ??
+                        confirmationHint ??
                         'Say "Yes / Haan / Avunu / Sare" to Confirm, or "No / Cancel / Vaddu / Nahi" to Cancel.')}
                   </div>
                 </div>
               </div>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={
-                  isListeningForConfirmation
-                    ? onStopConfirmationListening
-                    : onStartConfirmationListening
-                }
-                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3 text-xs font-bold ${
-                  isListeningForConfirmation
-                    ? 'bg-rose-600 text-white hover:bg-rose-700'
-                    : 'bg-sky-700 text-white hover:bg-sky-800'
-                }`}
-              >
-                {isListeningForConfirmation ? (
-                  <>
-                    <MicOff className="h-3.5 w-3.5" />
-                    <span>Pause Mic</span>
-                  </>
-                ) : (
-                  <>
-                    <Mic className="h-3.5 w-3.5" />
-                    <span>Listen Yes / No</span>
-                  </>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={
+                    isListeningForConfirmation
+                      ? onStopConfirmationListening
+                      : () => onStartConfirmationListening()
+                  }
+                  className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3 text-xs font-bold ${
+                    isListeningForConfirmation
+                      ? 'bg-rose-600 text-white hover:bg-rose-700'
+                      : 'bg-sky-700 text-white hover:bg-sky-800'
+                  }`}
+                >
+                  {isListeningForConfirmation ? (
+                    <>
+                      <MicOff className="h-3.5 w-3.5" />
+                      <span>Pause Mic</span>
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="h-3.5 w-3.5" />
+                      <span>
+                        {confirmationState?.retriesExhausted || confirmationState?.stage === 'unclear'
+                          ? 'Try speaking again'
+                          : 'Listen Yes / No'}
+                      </span>
+                    </>
+                  )}
+                </button>
+
+                {!isListeningForConfirmation && language !== 'en-IN' && (
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => onStartConfirmationListening('en-IN')}
+                    className="inline-flex min-h-[40px] items-center rounded-xl border border-sky-300 bg-white px-3 text-xs font-bold text-sky-900 hover:bg-sky-100"
+                  >
+                    Retry in English
+                  </button>
                 )}
-              </button>
+              </div>
             </div>
           )}
 
