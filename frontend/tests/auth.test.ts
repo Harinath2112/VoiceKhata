@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { authApi, AuthApiError, validateIndianMobileInput } from '../src/services/authApi';
 import { isMatchingShopContext, r3Api } from '../src/services/r3Api';
+import { getVisibleR3Tabs } from '../src/types/r3';
 
 test('validateIndianMobileInput normalizes valid Indian numbers and rejects invalid ones', () => {
   assert.deepEqual(validateIndianMobileInput('9876543210'), {
@@ -274,6 +275,44 @@ test('Phase 5 team, invitation, and join-shop APIs send required endpoints and c
 
     await r3Api.deactivateMember('owner-tok', 9, { shopId: 2, shopContextVersion: 4 });
     assert.equal(calls[3].url, '/api/r3/team/members/9/deactivate');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Phase 6 role-aware navigation hides owner tabs for employees and cancelTransaction propagates server errors', async () => {
+  assert.deepEqual(getVisibleR3Tabs('OWNER'), [
+    'dashboard',
+    'voice',
+    'customers',
+    'reminders',
+    'team',
+    'settings',
+  ]);
+  assert.deepEqual(getVisibleR3Tabs('EMPLOYEE'), [
+    'dashboard',
+    'voice',
+    'customers',
+    'settings',
+  ]);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ detail: 'Transaction already committed' }), {
+      status: 409,
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
+
+  try {
+    await assert.rejects(
+      () =>
+        r3Api.cancelTransaction(
+          'tok',
+          { client_tx_id: 'tx-1', confirmation_token: 'tok.sig' },
+          { shopId: 1, shopContextVersion: 1 },
+        ),
+      (err: unknown) => err instanceof Error && err.message.includes('already committed'),
+    );
   } finally {
     globalThis.fetch = origFetch;
   }

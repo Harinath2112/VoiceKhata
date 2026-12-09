@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, CheckCircle2, Info, Loader2, RefreshCw } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Info, RefreshCw } from 'lucide-react';
 import { authApi, AuthApiError } from '../../services/authApi';
 import type { AuthSessionOut, OtpRequestOut } from '../../types/auth';
+import { Button } from '../ui/Button';
+import { InlineBanner } from '../ui/FeedbackStates';
 
 interface OtpVerifyViewProps {
   mode: 'login' | 'register' | 'join';
@@ -99,35 +101,30 @@ export function OtpVerifyView({
       <button
         type="button"
         onClick={onChangeNumber}
-        className="inline-flex items-center gap-1.5 text-xs font-bold text-stone-600 hover:text-stone-900"
+        className="inline-flex items-center gap-1.5 text-xs font-bold text-[#64748B] hover:text-[#0F172A]"
       >
         <ArrowLeft className="h-3.5 w-3.5" />
         <span>Change mobile number</span>
       </button>
 
-      <h2 className="mt-3 text-2xl font-extrabold text-stone-900">Enter 6-digit OTP</h2>
-      <p className="mt-1 text-sm text-stone-600">
-        Sent to <span className="font-bold text-stone-900">{challenge.masked_phone}</span>
+      <h2 className="mt-3 text-2xl font-semibold tracking-tight text-[#0F172A]">
+        Enter 6-digit OTP
+      </h2>
+      <p className="mt-1 text-sm text-[#64748B]">
+        Sent to <span className="font-bold text-[#0F172A]">{challenge.masked_phone}</span>
       </p>
 
       {challenge.is_simulated && (
-        <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+        <div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
           <div className="flex items-start gap-2">
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
             <div>
               <p className="font-bold">Development Simulation Mode (No Real SMS Sent)</p>
-              {challenge.dev_otp ? (
-                <p className="mt-0.5">
-                  Test OTP:{' '}
-                  <span className="rounded bg-amber-200 px-1.5 py-0.5 font-mono text-sm font-extrabold">
-                    {challenge.dev_otp}
-                  </span>
-                </p>
-              ) : (
-                <p className="mt-0.5">
-                  If an active account exists, check your local development OTP log.
-                </p>
-              )}
+              <p className="mt-0.5">
+                Retrieve the simulated OTP using the local{' '}
+                <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">dev_otp_cli</code>{' '}
+                command.
+              </p>
             </div>
           </div>
         </div>
@@ -135,7 +132,7 @@ export function OtpVerifyView({
 
       <form onSubmit={handleVerify} className="mt-5 space-y-4" noValidate>
         <div>
-          <label htmlFor="otp-code" className="block text-xs font-bold uppercase tracking-wider text-stone-700">
+          <label htmlFor="otp-code" className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
             Verification Code
           </label>
           <input
@@ -154,44 +151,39 @@ export function OtpVerifyView({
                 setOtp(pasted);
               }
             }}
-            className="mt-1.5 min-h-[54px] w-full rounded-xl border border-stone-300 bg-stone-50 px-4 text-center font-mono text-2xl font-extrabold tracking-[0.4em] text-stone-900 focus:border-emerald-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-200"
+            className="mt-1.5 min-h-[54px] w-full rounded-xl border border-slate-300 bg-[#F8FAF9] px-4 text-center font-mono text-2xl font-semibold tracking-[0.4em] text-[#0F172A] focus:border-[#059669] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#D1FAE5]"
           />
         </div>
 
-        {error && (
-          <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-800">
-            {error}
-          </div>
-        )}
+        {error && <InlineBanner tone="error" message={error} />}
 
-        <button
+        <Button
           type="submit"
+          size="lg"
+          loading={verifying}
           disabled={verifying || otp.length !== 6}
-          className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 px-4 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-900 focus:outline-none focus:ring-4 focus:ring-emerald-200 disabled:opacity-55"
+          className="w-full"
         >
-          {verifying ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Verifying...</span>
-            </>
-          ) : (
-            <>
-              <CheckCircle2 className="h-4 w-4" />
-              <span>{mode === 'register' ? 'Verify & Open Shop' : 'Verify & Sign In'}</span>
-            </>
-          )}
-        </button>
+          {!verifying && <CheckCircle2 className="h-4 w-4" />}
+          <span>
+            {verifying
+              ? 'Verifying...'
+              : mode === 'register'
+                ? 'Verify & Open Shop'
+                : 'Verify & Sign In'}
+          </span>
+        </Button>
       </form>
 
-      <div className="mt-5 flex items-center justify-between border-t border-stone-200 pt-4 text-xs">
-        <span className="text-stone-500">
+      <div className="mt-5 flex items-center justify-between border-t border-slate-200 pt-4 text-xs">
+        <span className="text-[#64748B]">
           {cooldown > 0 ? `Resend available in ${cooldown}s` : 'Did not receive the code?'}
         </span>
         <button
           type="button"
           disabled={cooldown > 0 || resending}
           onClick={() => void handleResend()}
-          className="inline-flex items-center gap-1 font-bold text-emerald-800 disabled:text-stone-400"
+          className="inline-flex items-center gap-1 font-bold text-[#064E3B] disabled:text-slate-400"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${resending ? 'animate-spin' : ''}`} />
           <span>Resend OTP</span>

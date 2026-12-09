@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { ArrowRight, Loader2, Smartphone } from 'lucide-react';
+import { ArrowRight, Smartphone, Store, Users } from 'lucide-react';
 import { authApi, AuthApiError, validateIndianMobileInput } from '../../services/authApi';
 import type { OtpRequestOut } from '../../types/auth';
+import { Button } from '../ui/Button';
+import { InlineBanner } from '../ui/FeedbackStates';
 
 interface LoginViewProps {
   onOtpSent: (phone: string, result: OtpRequestOut) => void;
@@ -32,7 +34,7 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
       const res = await authApi.requestLoginOtp(check.normalized);
       onOtpSent(check.normalized, res);
     } catch (err) {
-      setApiError(err instanceof AuthApiError ? err.detail : 'Unable to request OTP. Please retry.');
+      setApiError(err instanceof AuthApiError ? err.detail : 'Unable to send OTP right now.');
     } finally {
       setSubmitting(false);
     }
@@ -40,20 +42,25 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
 
   return (
     <div>
-      <h2 className="text-2xl font-extrabold text-stone-900">Sign in to your khata</h2>
-      <p className="mt-1.5 text-sm text-stone-600">
-        Enter your registered Indian mobile number to receive a 6-digit OTP.
+      <div className="inline-flex items-center gap-1.5 rounded-full bg-[#D1FAE5] px-3 py-1 text-xs font-bold text-[#064E3B]">
+        <Smartphone className="h-3.5 w-3.5" />
+        Mobile OTP Sign In
+      </div>
+      <h2 className="mt-3 text-2xl font-semibold tracking-tight text-[#0F172A]">
+        Welcome back
+      </h2>
+      <p className="mt-1 text-sm text-[#64748B]">
+        Sign in with your 10-digit Indian mobile number to open your shop khata.
       </p>
 
       <form onSubmit={handleSubmit} className="mt-6 space-y-4" noValidate>
         <div>
-          <label htmlFor="login-phone" className="block text-xs font-bold uppercase tracking-wider text-stone-700">
+          <label htmlFor="login-phone" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
             Mobile Number
           </label>
-          <div className="mt-1.5 flex items-center rounded-xl border border-stone-300 bg-stone-50 focus-within:border-emerald-700 focus-within:bg-white focus-within:ring-2 focus-within:ring-emerald-200">
-            <span className="flex items-center gap-1 border-r border-stone-300 px-3 text-sm font-bold text-stone-700">
-              <Smartphone className="h-4 w-4 text-emerald-700" />
-              <span>+91</span>
+          <div className="flex overflow-hidden rounded-xl border border-slate-300 bg-white focus-within:border-[#059669] focus-within:ring-2 focus-within:ring-[#D1FAE5]">
+            <span className="flex items-center border-r border-slate-200 bg-[#F8FAF9] px-3.5 text-sm font-bold text-[#0F172A]">
+              +91
             </span>
             <input
               id="login-phone"
@@ -62,8 +69,12 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
               autoComplete="tel"
               placeholder="98765 43210"
               value={phoneInput}
-              onChange={(e) => setPhoneInput(e.target.value)}
-              className="min-h-[48px] w-full bg-transparent px-3 text-base font-semibold text-stone-900 outline-none"
+              onChange={(e) => {
+                setPhoneInput(e.target.value);
+                if (fieldError) setFieldError(null);
+                if (apiError) setApiError(null);
+              }}
+              className="min-h-[48px] w-full px-3.5 text-base text-[#0F172A] outline-none placeholder:text-slate-400"
             />
           </div>
           {fieldError && (
@@ -73,53 +84,43 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
           )}
         </div>
 
-        {apiError && (
-          <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-800">
-            {apiError}
-          </div>
-        )}
+        {apiError && <InlineBanner tone="error" message={apiError} />}
 
-        <button
-          type="submit"
-          disabled={submitting}
-          className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 px-4 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-900 focus:outline-none focus:ring-4 focus:ring-emerald-200 disabled:opacity-60"
-        >
-          {submitting ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Sending OTP...</span>
-            </>
-          ) : (
-            <>
-              <span>Get Verification OTP</span>
-              <ArrowRight className="h-4 w-4" />
-            </>
-          )}
-        </button>
+        <Button type="submit" size="lg" loading={submitting} className="w-full">
+          <span>{submitting ? 'Sending OTP...' : 'Get Verification OTP'}</span>
+          {!submitting && <ArrowRight className="h-4 w-4" />}
+        </Button>
       </form>
 
-      <div className="mt-6 space-y-2 border-t border-stone-200 pt-5 text-center text-sm text-stone-600">
-        <div>
-          New to VoiceKhata?{' '}
+      <div className="mt-6 grid grid-cols-1 gap-2.5 border-t border-slate-200 pt-5 sm:grid-cols-2">
+        <button
+          type="button"
+          onClick={onSwitchToRegister}
+          className="flex items-center gap-2.5 rounded-2xl border border-slate-200 bg-[#F8FAF9] p-3 text-left transition hover:border-[#059669] hover:bg-[#D1FAE5]/40"
+        >
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#D1FAE5] text-[#064E3B]">
+            <Store className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="text-xs font-semibold text-[#0F172A]">Create a Shop</div>
+            <div className="text-[11px] text-[#64748B]">Register as owner</div>
+          </div>
+        </button>
+
+        {onSwitchToJoin && (
           <button
             type="button"
-            onClick={onSwitchToRegister}
-            className="font-bold text-emerald-800 underline-offset-2 hover:underline"
+            onClick={onSwitchToJoin}
+            className="flex items-center gap-2.5 rounded-2xl border border-slate-200 bg-[#F8FAF9] p-3 text-left transition hover:border-[#059669] hover:bg-[#D1FAE5]/40"
           >
-            Register your shop
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-100 text-sky-800">
+              <Users className="h-4 w-4" />
+            </span>
+            <div>
+              <div className="text-xs font-semibold text-[#0F172A]">Join a Shop</div>
+              <div className="text-[11px] text-[#64748B]">Invited employee</div>
+            </div>
           </button>
-        </div>
-        {onSwitchToJoin && (
-          <div>
-            Invited as an employee?{' '}
-            <button
-              type="button"
-              onClick={onSwitchToJoin}
-              className="font-bold text-emerald-800 underline-offset-2 hover:underline"
-            >
-              Join a shop
-            </button>
-          </div>
         )}
       </div>
     </div>

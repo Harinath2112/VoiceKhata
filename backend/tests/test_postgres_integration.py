@@ -474,6 +474,50 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
 
         assert (rc.status_code, rm.status_code) in ((200, 409), (409, 201))
 
+        # Regression: nullable Customer.phone/address and LedgerTransaction.raw_transcript on PostgreSQL
+        from backend.db.models import Customer, LedgerTransaction
+        from backend.models import normalize_name
+
+        with factory() as session:
+            null_cust = Customer(
+                shop_id=shop_a,
+                name="PG Nullable Customer",
+                normalized_name=normalize_name("PG Nullable Customer"),
+                phone=None,
+                address=None,
+                preferred_language="te-IN",
+            )
+            session.add(null_cust)
+            session.flush()
+            session.add(
+                LedgerTransaction(
+                    shop_id=shop_a,
+                    customer_id=null_cust.id,
+                    client_tx_id="pg-nullable-tx-1",
+                    tx_type="CREDIT",
+                    amount_paise=30000,
+                    note="PG nullable regression",
+                    source="manual",
+                    created_by_user_id=user_a,
+                    raw_transcript=None,
+                )
+            )
+            session.commit()
+            null_cid = null_cust.id
+
+        pg_dash = client_a.get("/api/r3/dashboard", headers=headers_a)
+        assert pg_dash.status_code == 200
+        pg_custs = client_a.get("/api/r3/customers", headers=headers_a)
+        assert pg_custs.status_code == 200
+        matched = [c for c in pg_custs.json() if c["id"] == null_cid]
+        assert len(matched) == 1
+        assert matched[0]["phone"] == ""
+        assert matched[0]["address"] == ""
+        pg_detail = client_a.get(f"/api/r3/customers/{null_cid}", headers=headers_a)
+        assert pg_detail.status_code == 200
+        assert pg_detail.json()["customer"]["address"] == ""
+        assert pg_detail.json()["transactions"][0]["raw_transcript"] == ""
+
 
 @pytest.mark.postgres
 def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> None:

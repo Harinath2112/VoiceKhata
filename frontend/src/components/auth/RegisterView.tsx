@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { ArrowRight, Loader2, MapPin, Smartphone, Store } from 'lucide-react';
+import { ArrowRight, MapPin, Smartphone, Store } from 'lucide-react';
 import { authApi, AuthApiError, validateIndianMobileInput } from '../../services/authApi';
 import { R3_LANGUAGE_OPTIONS, type OtpRequestOut, type R3Language } from '../../types/auth';
+import { Button } from '../ui/Button';
+import { InlineBanner } from '../ui/FeedbackStates';
 
 interface RegisterViewProps {
   onOtpSent: (
@@ -72,53 +74,59 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
 
   return (
     <div>
-      <h2 className="text-2xl font-extrabold text-stone-900">Create your shop account</h2>
-      <p className="mt-1.5 text-sm text-stone-600">
+      <div className="inline-flex items-center gap-1.5 rounded-full bg-[#D1FAE5] px-3 py-1 text-xs font-bold text-[#064E3B]">
+        <Store className="h-3.5 w-3.5" />
+        Shop Registration
+      </div>
+      <h2 className="mt-3 text-2xl font-semibold tracking-tight text-[#0F172A]">
+        Create your shop account
+      </h2>
+      <p className="mt-1 text-sm text-[#64748B]">
         Start a clean digital khata for your store with mobile OTP verification.
       </p>
 
       <form onSubmit={handleSubmit} className="mt-5 space-y-3.5" noValidate>
         <div>
-          <label htmlFor="reg-shop-name" className="block text-xs font-bold uppercase tracking-wider text-stone-700">
+          <label htmlFor="reg-shop-name" className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
             Shop Name
           </label>
-          <div className="mt-1 flex items-center rounded-xl border border-stone-300 bg-stone-50 focus-within:border-emerald-700 focus-within:bg-white focus-within:ring-2 focus-within:ring-emerald-200">
-            <Store className="ml-3 h-4 w-4 text-emerald-700" />
+          <div className="mt-1 flex items-center rounded-xl border border-slate-300 bg-[#F8FAF9] focus-within:border-[#059669] focus-within:bg-white focus-within:ring-2 focus-within:ring-[#D1FAE5]">
+            <Store className="ml-3 h-4 w-4 text-[#059669]" />
             <input
               id="reg-shop-name"
               type="text"
               placeholder="e.g., Balaji Kirana & General Store"
               value={shopName}
               onChange={(e) => setShopName(e.target.value)}
-              className="min-h-[46px] w-full bg-transparent px-3 text-sm font-semibold text-stone-900 outline-none"
+              className="min-h-[46px] w-full bg-transparent px-3 text-sm font-semibold text-[#0F172A] outline-none"
             />
           </div>
         </div>
 
         <div>
-          <label htmlFor="reg-location" className="block text-xs font-bold uppercase tracking-wider text-stone-700">
+          <label htmlFor="reg-location" className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
             Shop Location / City
           </label>
-          <div className="mt-1 flex items-center rounded-xl border border-stone-300 bg-stone-50 focus-within:border-emerald-700 focus-within:bg-white focus-within:ring-2 focus-within:ring-emerald-200">
-            <MapPin className="ml-3 h-4 w-4 text-emerald-700" />
+          <div className="mt-1 flex items-center rounded-xl border border-slate-300 bg-[#F8FAF9] focus-within:border-[#059669] focus-within:bg-white focus-within:ring-2 focus-within:ring-[#D1FAE5]">
+            <MapPin className="ml-3 h-4 w-4 text-[#059669]" />
             <input
               id="reg-location"
               type="text"
               placeholder="e.g., Kukatpally, Hyderabad"
               value={location}
               onChange={(e) => setLocation(e.target.value)}
-              className="min-h-[46px] w-full bg-transparent px-3 text-sm font-semibold text-stone-900 outline-none"
+              className="min-h-[46px] w-full bg-transparent px-3 text-sm font-semibold text-[#0F172A] outline-none"
             />
           </div>
         </div>
 
         <div>
-          <label htmlFor="reg-phone" className="block text-xs font-bold uppercase tracking-wider text-stone-700">
+          <label htmlFor="reg-phone" className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
             Owner Mobile Number
           </label>
-          <div className="mt-1 flex items-center rounded-xl border border-stone-300 bg-stone-50 focus-within:border-emerald-700 focus-within:bg-white focus-within:ring-2 focus-within:ring-emerald-200">
-            <span className="flex items-center gap-1 border-r border-stone-300 px-3 text-sm font-bold text-stone-700">
-              <Smartphone className="h-4 w-4 text-emerald-700" />
+          <div className="mt-1 flex items-center rounded-xl border border-slate-300 bg-[#F8FAF9] focus-within:border-[#059669] focus-within:bg-white focus-within:ring-2 focus-within:ring-[#D1FAE5]">
+            <span className="flex items-center gap-1 border-r border-slate-300 px-3 text-sm font-bold text-[#0F172A]">
+              <Smartphone className="h-4 w-4 text-[#059669]" />
               <span>+91</span>
             </span>
             <input
@@ -129,20 +137,20 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
               placeholder="98765 43210"
               value={phoneInput}
               onChange={(e) => setPhoneInput(e.target.value)}
-              className="min-h-[46px] w-full bg-transparent px-3 text-sm font-semibold text-stone-900 outline-none"
+              className="min-h-[46px] w-full bg-transparent px-3 text-sm font-semibold text-[#0F172A] outline-none"
             />
           </div>
         </div>
 
         <div>
-          <label htmlFor="reg-lang" className="block text-xs font-bold uppercase tracking-wider text-stone-700">
+          <label htmlFor="reg-lang" className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
             Preferred Language
           </label>
           <select
             id="reg-lang"
             value={preferredLanguage}
             onChange={(e) => setPreferredLanguage(e.target.value as R3Language)}
-            className="mt-1 min-h-[46px] w-full rounded-xl border border-stone-300 bg-stone-50 px-3 text-sm font-semibold text-stone-900 focus:border-emerald-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-200"
+            className="mt-1 min-h-[46px] w-full rounded-xl border border-slate-300 bg-[#F8FAF9] px-3 text-sm font-semibold text-[#0F172A] focus:border-[#059669] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#D1FAE5]"
           >
             {R3_LANGUAGE_OPTIONS.map((opt) => (
               <option key={opt.code} value={opt.code}>
@@ -152,12 +160,12 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
           </select>
         </div>
 
-        <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-stone-200 bg-stone-50 p-3 text-xs text-stone-700">
+        <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-[#F8FAF9] p-3 text-xs text-[#0F172A]">
           <input
             type="checkbox"
             checked={termsAccepted}
             onChange={(e) => setTermsAccepted(e.target.checked)}
-            className="mt-0.5 h-4 w-4 rounded border-stone-300 text-emerald-800 focus:ring-emerald-500"
+            className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#064E3B] focus:ring-[#059669]"
           />
           <span>
             I acknowledge the <strong>draft development Terms &amp; Privacy notice</strong> and
@@ -171,37 +179,20 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
           </p>
         )}
 
-        {apiError && (
-          <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-800">
-            {apiError}
-          </div>
-        )}
+        {apiError && <InlineBanner tone="error" message={apiError} />}
 
-        <button
-          type="submit"
-          disabled={submitting}
-          className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 px-4 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-900 focus:outline-none focus:ring-4 focus:ring-emerald-200 disabled:opacity-60"
-        >
-          {submitting ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Sending OTP...</span>
-            </>
-          ) : (
-            <>
-              <span>Verify Mobile &amp; Create Shop</span>
-              <ArrowRight className="h-4 w-4" />
-            </>
-          )}
-        </button>
+        <Button type="submit" size="lg" loading={submitting} className="w-full">
+          <span>{submitting ? 'Sending OTP...' : 'Verify Mobile & Create Shop'}</span>
+          {!submitting && <ArrowRight className="h-4 w-4" />}
+        </Button>
       </form>
 
-      <div className="mt-5 border-t border-stone-200 pt-4 text-center text-sm text-stone-600">
+      <div className="mt-5 border-t border-slate-200 pt-4 text-center text-sm text-[#64748B]">
         Already registered?{' '}
         <button
           type="button"
           onClick={onSwitchToLogin}
-          className="font-bold text-emerald-800 underline-offset-2 hover:underline"
+          className="font-bold text-[#064E3B] underline-offset-2 hover:underline"
         >
           Sign in instead
         </button>

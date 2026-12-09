@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { ArrowLeft, ArrowRight, Loader2, Users } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Users } from 'lucide-react';
 import { authApi, AuthApiError, validateIndianMobileInput } from '../../services/authApi';
 import type { OtpRequestOut } from '../../types/auth';
+import { Button } from '../ui/Button';
+import { InlineBanner } from '../ui/FeedbackStates';
 
 interface JoinShopViewProps {
   onOtpSent: (phone: string, challenge: OtpRequestOut) => void;
@@ -39,19 +41,19 @@ export function JoinShopView({ onOtpSent, onSwitchToLogin }: JoinShopViewProps) 
       <button
         type="button"
         onClick={onSwitchToLogin}
-        className="mb-3 inline-flex items-center gap-1 text-xs font-bold text-stone-600 hover:text-stone-900"
+        className="mb-3 inline-flex items-center gap-1 text-xs font-bold text-[#64748B] hover:text-[#0F172A]"
       >
         <ArrowLeft className="h-3.5 w-3.5" />
         Back to Sign In
       </button>
 
       <div className="mb-6">
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-800">
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-[#D1FAE5] px-3 py-1 text-xs font-bold text-[#064E3B]">
           <Users className="h-3.5 w-3.5" />
           Employee Access
         </span>
-        <h2 className="mt-3 text-2xl font-extrabold text-stone-900">Join a Shop</h2>
-        <p className="mt-1 text-sm text-stone-600">
+        <h2 className="mt-3 text-2xl font-semibold tracking-tight text-[#0F172A]">Join a Shop</h2>
+        <p className="mt-1 text-sm text-[#64748B]">
           Verify the mobile number where your shop owner sent an invitation. No separate shop
           registration needed.
         </p>
@@ -59,11 +61,11 @@ export function JoinShopView({ onOtpSent, onSwitchToLogin }: JoinShopViewProps) 
 
       <form onSubmit={handleSubmit} className="space-y-4" noValidate>
         <div>
-          <label htmlFor="join-phone" className="mb-1.5 block text-sm font-bold text-stone-800">
+          <label htmlFor="join-phone" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
             Invited Mobile Number
           </label>
-          <div className="flex overflow-hidden rounded-xl border border-stone-300 bg-white focus-within:border-emerald-700 focus-within:ring-2 focus-within:ring-emerald-200">
-            <span className="flex items-center border-r border-stone-200 bg-stone-50 px-3.5 text-sm font-bold text-stone-700">
+          <div className="flex overflow-hidden rounded-xl border border-slate-300 bg-white focus-within:border-[#059669] focus-within:ring-2 focus-within:ring-[#D1FAE5]">
+            <span className="flex items-center border-r border-slate-200 bg-[#F8FAF9] px-3.5 text-sm font-bold text-[#0F172A]">
               +91
             </span>
             <input
@@ -78,7 +80,7 @@ export function JoinShopView({ onOtpSent, onSwitchToLogin }: JoinShopViewProps) 
                 if (fieldError) setFieldError(null);
                 if (apiError) setApiError(null);
               }}
-              className="min-h-[48px] w-full px-3.5 text-base text-stone-900 outline-none placeholder:text-stone-400"
+              className="min-h-[48px] w-full px-3.5 text-base text-[#0F172A] outline-none placeholder:text-slate-400"
             />
           </div>
           {fieldError && (
@@ -88,32 +90,12 @@ export function JoinShopView({ onOtpSent, onSwitchToLogin }: JoinShopViewProps) 
           )}
         </div>
 
-        {apiError && (
-          <div
-            role="alert"
-            className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-800"
-          >
-            {apiError}
-          </div>
-        )}
+        {apiError && <InlineBanner tone="error" message={apiError} />}
 
-        <button
-          type="submit"
-          disabled={submitting}
-          className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 px-4 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-900 disabled:opacity-60"
-        >
-          {submitting ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Checking invitation...</span>
-            </>
-          ) : (
-            <>
-              <span>Verify Invited Number</span>
-              <ArrowRight className="h-4 w-4" />
-            </>
-          )}
-        </button>
+        <Button type="submit" size="lg" loading={submitting} className="w-full">
+          <span>{submitting ? 'Checking invitation...' : 'Verify Invited Number'}</span>
+          {!submitting && <ArrowRight className="h-4 w-4" />}
+        </Button>
       </form>
     </div>
   );

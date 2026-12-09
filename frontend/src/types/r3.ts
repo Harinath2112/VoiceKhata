@@ -1,5 +1,12 @@
 export type R3Tab = 'dashboard' | 'voice' | 'customers' | 'reminders' | 'team' | 'settings';
 
+export function getVisibleR3Tabs(role: string): R3Tab[] {
+  if (role === 'OWNER') {
+    return ['dashboard', 'voice', 'customers', 'reminders', 'team', 'settings'];
+  }
+  return ['dashboard', 'voice', 'customers', 'settings'];
+}
+
 export type R3SupportedLang = 'en-IN' | 'hi-IN' | 'te-IN' | 'kn-IN' | 'ta-IN';
 export type R3TxKind = 'CREDIT' | 'PAYMENT';
 export type R3ChannelKind = 'WHATSAPP' | 'SMS';

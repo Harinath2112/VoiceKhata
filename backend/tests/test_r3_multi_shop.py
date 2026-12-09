@@ -860,3 +860,59 @@ def test_missing_context_headers_stale_ab_switch_and_concurrent_shop_switch(
         assert rc.status_code in (201, 409)
         # Never creates anything in shop_b
         assert client.get("/api/r3/customers", headers={"Authorization": f"Bearer {rs.json()['access_token']}"}).json() == []
+
+
+def test_r3_nullable_customer_and_tx_fields_serialize_safely(tmp_path: Path) -> None:
+    """Regression: nullable Customer.phone/address and LedgerTransaction.raw_transcript must not raise 500."""
+    from backend.db.models import Customer, LedgerTransaction
+    from backend.models import normalize_name
+
+    app, factory, provider = _build_app(tmp_path)
+    with TestClient(app) as client:
+        token, user_id, shop_id = _register_shop(client, provider, phone="9876543299", shop_name="Nullable Field Store")
+
+        with factory() as session:
+            cust = Customer(
+                shop_id=shop_id,
+                name="Seetha Devi",
+                normalized_name=normalize_name("Seetha Devi"),
+                phone=None,
+                address=None,
+                preferred_language="te-IN",
+            )
+            session.add(cust)
+            session.flush()
+            tx = LedgerTransaction(
+                shop_id=shop_id,
+                customer_id=cust.id,
+                client_tx_id="reg-nullable-1",
+                tx_type="CREDIT",
+                amount_paise=45000,
+                note="Seeded credit",
+                source="manual",
+                created_by_user_id=user_id,
+                raw_transcript=None,
+            )
+            session.add(tx)
+            session.commit()
+            cust_id = cust.id
+
+        headers = {"Authorization": f"Bearer {token}"}
+        dash = client.get("/api/r3/dashboard", headers=headers)
+        assert dash.status_code == 200
+        dash_body = dash.json()
+        assert dash_body["total_outstanding_paise"] == 45000
+        assert dash_body["top_dues"][0]["address"] == ""
+        assert dash_body["top_dues"][0]["phone"] == ""
+        assert dash_body["recent_transactions"][0]["raw_transcript"] == ""
+
+        customers = client.get("/api/r3/customers", headers=headers)
+        assert customers.status_code == 200
+        assert customers.json()[0]["address"] == ""
+        assert customers.json()[0]["phone"] == ""
+
+        detail = client.get(f"/api/r3/customers/{cust_id}", headers=headers)
+        assert detail.status_code == 200
+        assert detail.json()["customer"]["address"] == ""
+        assert detail.json()["transactions"][0]["raw_transcript"] == ""
+
