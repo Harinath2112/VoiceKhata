@@ -218,7 +218,10 @@ export const en: TranslationDictionary = {
     micStartLabel: 'Start speaking',
     micStopLabel: 'Stop microphone',
     voiceLangLabel: 'Voice recognition language',
-    speechScopeNotice: 'Speech recognition currently supports English, Hindi, and Telugu.',
+    speechScopeNotice: 'Supports English, Hindi, Telugu, Tamil & Kannada. Availability and accuracy depend on your browser and device.',
+    selectCustomerPrompt: 'Multiple matching customers found. Select the intended customer:',
+    retryMic: 'Retry Mic',
+    editTranscriptHint: 'You can edit the transcript above and re-run to get a fresh preview.',
   },
   reminders: {
     title: 'Payment Reminders',

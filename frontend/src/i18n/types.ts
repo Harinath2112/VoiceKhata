@@ -221,6 +221,9 @@ export interface TranslationDictionary {
     micStopLabel: string;
     voiceLangLabel: string;
     speechScopeNotice: string;
+    selectCustomerPrompt: string;
+    retryMic: string;
+    editTranscriptHint: string;
   };
   reminders: {
     title: string;

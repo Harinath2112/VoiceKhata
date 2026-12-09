@@ -518,6 +518,49 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert pg_detail.json()["customer"]["address"] == ""
         assert pg_detail.json()["transactions"][0]["raw_transcript"] == ""
 
+        # Phase 8 PostgreSQL voice parsing isolation: parse in Tamil/Kannada for Shop A customer, verify no write & Shop B cannot see it
+        pg_voice = client_a.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "ரமேஷ் கணக்கில் 500 ரூபாய் கடன் சேர்க்கவும்.", "language": "ta-IN"},
+        )
+        assert pg_voice.status_code == 200
+        pv_body = pg_voice.json()
+        assert pv_body["intent"] == "CREDIT"
+        assert pv_body["parsed"]["amount_paise"] == 50000
+        assert pv_body["parsed"]["matched_customer_id"] == cid_a
+        assert pv_body["can_commit"] is True
+        # Parsing alone must NOT create a ledger transaction
+        assert len(client_a.get(f"/api/r3/customers/{cid_a}", headers=headers_a).json()["transactions"]) == 1
+        # Cancelling the voice preview prevents subsequent execution on PostgreSQL
+        pg_v_cancel = client_a.post(
+            "/api/r3/transactions/cancel",
+            headers=headers_a,
+            json={"client_tx_id": pv_body["client_tx_id"], "confirmation_token": pv_body["confirmation_token"]},
+        )
+        assert pg_v_cancel.status_code == 200
+        pg_v_replay = client_a.post(
+            "/api/r3/transactions",
+            headers=headers_a,
+            json={
+                "customer_id": cid_a,
+                "tx_type": "CREDIT",
+                "amount_paise": 50000,
+                "source": "VOICE",
+                "client_tx_id": pv_body["client_tx_id"],
+                "confirmation_token": pv_body["confirmation_token"],
+            },
+        )
+        assert pg_v_replay.status_code == 409
+        # Shop B cannot match Shop A's customer via voice parse
+        pg_voice_b = client_b.post(
+            "/api/r3/voice/parse",
+            headers={"Authorization": f"Bearer {v2.json()['access_token']}"},
+            json={"transcript": "ರಮೇಶ್ ಖಾತೆಗೆ 500 ರೂಪಾಯಿ ಸಾಲ ಸೇರಿಸಿ.", "language": "kn-IN"},
+        )
+        assert pg_voice_b.status_code == 200
+        assert pg_voice_b.json()["can_commit"] is False
+
 
 @pytest.mark.postgres
 def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> None:

@@ -888,3 +888,24 @@ test('speakText falls back to local backend Telugu audio when browser lacks Telu
   stopSpeaking();
   assert.equal(stoppable.pauseCount >= 1, true);
 });
+
+test('Phase 8 supports Tamil and Kannada positive, negative, and conflicting confirmations', () => {
+  assert.equal(classifySingleTranscript('ஆம்'), 'CONFIRM');
+  assert.equal(classifySingleTranscript('சரி'), 'CONFIRM');
+  assert.equal(classifySingleTranscript('ಹೌದು'), 'CONFIRM');
+  assert.equal(classifySingleTranscript('ಸರಿ'), 'CONFIRM');
+  assert.equal(classifySingleTranscript('aam'), 'CONFIRM');
+  assert.equal(classifySingleTranscript('howdu'), 'CONFIRM');
+
+  assert.equal(classifySingleTranscript('வேண்டாம்'), 'CANCEL');
+  assert.equal(classifySingleTranscript('ரத்து செய்'), 'CANCEL');
+  assert.equal(classifySingleTranscript('ಬೇಡ'), 'CANCEL');
+  assert.equal(classifySingleTranscript('ರದ್ದು ಮಾಡಿ'), 'CANCEL');
+  assert.equal(classifySingleTranscript('vendaam'), 'CANCEL');
+  assert.equal(classifySingleTranscript('beda'), 'CANCEL');
+
+  assert.equal(classifySingleTranscript('ஆம் வேண்டாம்'), 'AMBIGUOUS');
+  assert.equal(classifySingleTranscript('ಹೌದು ಬೇಡ'), 'AMBIGUOUS');
+  assert.equal(classifySingleTranscript('ஆம் ரத்து செய்'), 'CANCEL');
+  assert.equal(classifySingleTranscript('ಹೌದು ರದ್ದು ಮಾಡಿ'), 'CANCEL');
+});

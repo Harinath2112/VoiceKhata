@@ -24,8 +24,11 @@ from .schemas import CandidateCustomer, ParsedDraft, VoiceParseResponse
 if TYPE_CHECKING:
     from .schemas import DashboardSummary
 
-# Indic digit translation (Devanagari & Telugu -> ASCII)
-_INDIC_DIGITS = str.maketrans("०१२३४५६७८९౦౧౨౩౪౫౬౭౮౯", "01234567890123456789")
+# Indic digit translation (Devanagari, Telugu, Tamil, Kannada -> ASCII)
+_INDIC_DIGITS = str.maketrans(
+    "०१२३४५६७८९౦౧౨౩౪౫౬౭౮౯௦௧௨௩௪௫௬௭௮௯೦೧೨೩೪೫೬೭೮೯",
+    "0123456789012345678901234567890123456789",
+)
 
 # Direct script keyword replacements before phonetic transliteration
 _SCRIPT_PHRASE_MAP: dict[str, str] = {
@@ -38,6 +41,9 @@ _SCRIPT_PHRASE_MAP: dict[str, str] = {
     "रु": "rupees",
     "पैसे": "paise",
     "पैसा": "paisa",
+    "लाख": "lakh",
+    "पाँच": "panch",
+    "पांच": "panch",
     "सौ": "sau",
     "हजार": "hazaar",
     "हज़ार": "hazaar",
@@ -148,6 +154,77 @@ _SCRIPT_PHRASE_MAP: dict[str, str] = {
     "కొత్త": "new",
     "వద్దు": "vaddu",
     "ఆపు": "aapu",
+    "అప్పుగా": "appu",
+    "అప్పు": "appu",
+    "నమోదు": "add",
+    "చెల్లించాడు": "kattadu",
+    "చెల్లించింది": "kattindi",
+    "ఉన్నాడు": "hai",
+    "ఐదు": "aidu",
+    "వందలు": "vandalu",
+    "లక్ష": "lakh",
+    # Tamil script
+    "கடன்": "kadan",
+    "ரூபாய்": "rupees",
+    "ரூ": "rupees",
+    "கணக்கில்": "account",
+    "கணக்கு": "account",
+    "சேர்க்கவும்": "add",
+    "சேர்": "add",
+    "செலுத்தினார்": "paid",
+    "செலுத்தியது": "paid",
+    "கொடுத்தார்": "paid",
+    "கொடுத்தது": "paid",
+    "எவ்வளவு": "evalavu",
+    "பாக்கி": "baki",
+    "வைத்துள்ளார்": "hai",
+    "உள்ளது": "hai",
+    "மொத்த": "total",
+    "மொத்தம்": "total",
+    "வரவு": "jama",
+    "ஐந்நூறு": "ainooru",
+    "நூறு": "nooru",
+    "ஆயிரம்": "aayiram",
+    "லட்சம்": "lakh",
+    "இரண்டு": "irandu",
+    "மூன்று": "moondru",
+    "நான்கு": "naanku",
+    "ஐந்து": "aindhu",
+    "பத்து": "pathu",
+    "இருபது": "irubathu",
+    "ஐம்பது": "aimbathu",
+    "ரத்து": "cancel",
+    "வேண்டாம்": "cancel",
+    # Kannada script
+    "ಸಾಲ": "saala",
+    "ರೂಪಾಯಿ": "rupees",
+    "ರೂ": "rupees",
+    "ಖಾತೆಗೆ": "khata",
+    "ಖಾತೆ": "khata",
+    "ಸೇರಿಸಿ": "add",
+    "ಸೇರಿಸು": "add",
+    "ಪಾವತಿಸಿದ್ದಾರೆ": "paid",
+    "ಪಾವತಿಸಿದರು": "paid",
+    "ಕೊಟ್ಟರು": "paid",
+    "ಎಷ್ಟು": "eshtu",
+    "ಬಾಕಿ": "baki",
+    "ಉಳಿಸಿಕೊಂಡಿದ್ದಾರೆ": "hai",
+    "ಇದೆ": "hai",
+    "ಒಟ್ಟು": "total",
+    "ಜಮಾ": "jama",
+    "ಐನೂರು": "ainooru",
+    "ನೂರು": "nooru",
+    "ಸಾವಿರ": "saavira",
+    "ಲಕ್ಷ": "lakh",
+    "ಎರಡು": "eradu",
+    "ಮೂರು": "mooru",
+    "ನಾಲ್ಕು": "naalku",
+    "ಐದು": "aidu",
+    "ಹತ್ತು": "hattu",
+    "ಇಪ್ಪತ್ತು": "ippattu",
+    "ಐವತ್ತು": "aivattu",
+    "ರದ್ದು": "cancel",
+    "ಬೇಡ": "cancel",
 }
 
 # Lightweight phonetic maps for remaining Indic script words (e.g. customer names)
@@ -190,6 +267,23 @@ _TELUGU_CONSONANTS = {
     "శ": "sh", "ష": "sh", "స": "s", "హ": "h",
 }
 
+_TAMIL_VOWELS = {"அ": "a", "ஆ": "aa", "இ": "i", "ஈ": "ee", "உ": "u", "ஊ": "oo", "எ": "e", "ஏ": "e", "ஐ": "ai", "ஒ": "o", "ஓ": "o"}
+_TAMIL_MATRAS = {"ா": "a", "ி": "i", "ீ": "ee", "ு": "u", "ூ": "oo", "ெ": "e", "ே": "e", "ை": "ai", "ொ": "o", "ோ": "o", "்": ""}
+_TAMIL_CONSONANTS = {
+    "க": "k", "ங": "ng", "ச": "ch", "ஜ": "j", "ஞ": "ny", "ட": "t", "ண": "n", "த": "th",
+    "ந": "n", "ன": "n", "ப": "p", "ம": "m", "ய": "y", "ர": "r", "ற": "r", "ல": "l",
+    "ள": "l", "ழ": "zh", "வ": "v", "ஶ": "sh", "ஷ": "sh", "ஸ": "s", "ஹ": "h",
+}
+
+_KANNADA_VOWELS = {"ಅ": "a", "ಆ": "aa", "ಇ": "i", "ಈ": "ee", "ಉ": "u", "ಊ": "oo", "ಎ": "e", "ಏ": "e", "ಐ": "ai", "ಒ": "o", "ಓ": "o"}
+_KANNADA_MATRAS = {"ಾ": "a", "ಿ": "i", "ೀ": "ee", "ು": "u", "ೂ": "oo", "ೆ": "e", "ೇ": "e", "ೈ": "ai", "ೊ": "o", "ೋ": "o", "್": ""}
+_KANNADA_CONSONANTS = {
+    "ಕ": "k", "ಖ": "kh", "ಗ": "g", "ಘ": "gh", "ಚ": "ch", "ಛ": "chh", "ಜ": "j", "ಝ": "jh",
+    "ಟ": "t", "ಠ": "th", "ಡ": "d", "ಢ": "dh", "ಣ": "n", "ತ": "t", "ಥ": "th", "ದ": "d",
+    "ಧ": "dh", "ನ": "n", "ಪ": "p", "ಫ": "ph", "ಬ": "b", "ಭ": "bh", "ಮ": "m", "ಯ": "y",
+    "ರ": "r", "ಲ": "l", "ಳ": "l", "ವ": "v", "ಶ": "sh", "ಷ": "sh", "ಸ": "s", "ಹ": "h",
+}
+
 _CANCEL_WORDS = {
     "cancel", "stop", "abort", "nevermind", "discard",
     "ruko", "chhodo", "vaddu", "aapu", "apeyyi",
@@ -212,9 +306,9 @@ _SUMMARY_WORDS = {
 }
 
 _BALANCE_WORDS = {
-    "balance", "balances", "status", "check", "kitna", "kitne", "kitni", "baaki", "baki",
-    "entha", "enta", "batao", "cheppu", "cheppandi", "show", "dues", "pending",
-    "owe", "owes", "owed", "remaining", "details",
+    "balance", "balances", "status", "check", "kitna", "kitne", "kitni", "baaki", "baki", "baakki",
+    "entha", "enta", "evalavu", "eshtu", "batao", "cheppu", "cheppandi", "show", "dues", "pending",
+    "owe", "owes", "owed", "owns", "remaining", "details",
 }
 
 _HISTORY_WORDS = {
@@ -222,14 +316,16 @@ _HISTORY_WORDS = {
 }
 
 _CREDIT_WORDS = {
-    "add", "added", "credit", "udhar", "udhaar", "due", "debit", "charge",
+    "add", "added", "credit", "udhar", "udhaar", "appu", "kadan", "saala",
+    "due", "debit", "charge",
     "lend", "lent", "bought", "buy", "purchased", "purchase",
     "jodo", "jod", "likho", "likh", "daalo", "dalo",
     "cheyyi", "chey", "veyyi", "eyyi", "raayi", "rayi", "kottu",
 }
 
 _STRONG_CREDIT_WORDS = {
-    "credit", "udhar", "udhaar", "due", "debit", "charge",
+    "credit", "udhar", "udhaar", "appu", "kadan", "saala",
+    "due", "debit", "charge",
     "lend", "lent", "bought", "buy", "purchased", "purchase",
     "jodo", "jod", "likho", "likh",
 }
@@ -238,7 +334,8 @@ _PAYMENT_WORDS = {
     "paid", "pay", "payment", "received", "receive", "collect", "collected",
     "deduct", "deducted", "minus", "subtract", "reduce", "less", "settle", "settled",
     "jama", "diye", "diya", "mile", "mila", "wapas", "kam", "ghatao",
-    "icchadu", "ichadu", "icchindi", "ichindi", "kattadu", "kattindi",
+    "icchadu", "ichadu", "icchindi", "ichindi", "kattadu", "kattindi", "kattaru",
+    "kottaru", "kottindi", "chelinchadu", "seluthinar", "kuduthar", "pavatisi", "pavati",
     "vachindi", "chesadu", "chesindi", "tagginchu", "teeyyi", "vasool",
 }
 
@@ -262,6 +359,13 @@ _HI_MARKERS = {
     "wapas", "kam", "ghatao", "rupaye", "khate", "udhar", "udhaar", "kitna",
     "kitne", "kitni", "batao", "ruko", "baaki", "liye", "liya", "liye", "hatao",
     "nikalo", "banao", "sabka", "kiye", "kiya", "hain", "samaan", "saman",
+}
+
+_TA_MARKERS = {
+    "pannunga", "evalavu", "kadan", "seluthinar", "kuduthar", "la", "accountla",
+}
+_KN_MARKERS = {
+    "maadi", "eshtu", "saala", "pavatisi", "pavati", "kottaru", "ge", "accountge",
 }
 
 _STOPWORDS = (
@@ -293,6 +397,7 @@ _STOPWORDS = (
         "bro", "bhai", "bhaiya", "ji", "garu", "anna", "akka", "sir", "madam",
         "gave", "give", "take", "took", "taken", "put", "entry", "record", "note",
         "mat", "kosam", "khatalo", "gurinchi", "voicekhata", "grahak",
+        "la", "ge", "ku", "il", "pannunga", "maadi", "accountla", "accountge",
     }
 )
 
@@ -303,13 +408,19 @@ _NUMBER_WORDS: dict[str, int] = {
     "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
     "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
     "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
-    "hundred": 100, "thousand": 1000,
+    "hundred": 100, "thousand": 1000, "lakh": 100000, "lakhs": 100000, "lac": 100000,
     # Hindi common spoken numbers
     "ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5, "panch": 5,
     "das": 10, "bees": 20, "pachas": 50, "sau": 100, "hazaar": 1000, "hazar": 1000,
     # Telugu common spoken numbers (note: veyyi is handled carefully only with prefix)
     "oka": 1, "rendu": 2, "moodu": 3, "nalugu": 4, "aidu": 5,
     "padi": 10, "iravai": 20, "yaabhai": 50, "vanda": 100, "vandalu": 100,
+    # Tamil common spoken numbers
+    "irandu": 2, "moondru": 3, "naanku": 4, "aindhu": 5, "pathu": 10,
+    "irubathu": 20, "aimbathu": 50, "nooru": 100, "ainooru": 500, "aayiram": 1000,
+    # Kannada common spoken numbers
+    "eradu": 2, "mooru": 3, "naalku": 4, "hattu": 10,
+    "ippattu": 20, "aivattu": 50, "nooru_kn": 100, "ainooru": 500, "saavira": 1000,
 }
 
 
@@ -324,8 +435,14 @@ class _CustomerRecord:
 
 
 def _transliterate_indic_token(token: str) -> str:
-    """Convert Devanagari or Telugu script word into approximate Latin characters."""
-    if not any("\u0900" <= ch <= "\u097f" or "\u0c00" <= ch <= "\u0c7f" for ch in token):
+    """Convert Devanagari, Telugu, Tamil, or Kannada script word into approximate Latin characters."""
+    if not any(
+        "\u0900" <= ch <= "\u097f"
+        or "\u0c00" <= ch <= "\u0c7f"
+        or "\u0b80" <= ch <= "\u0bff"
+        or "\u0c80" <= ch <= "\u0cff"
+        for ch in token
+    ):
         return token
 
     out: list[str] = []
@@ -351,6 +468,22 @@ def _transliterate_indic_token(token: str) -> str:
                 out.append("a")
         elif ch in _TELUGU_MATRAS:
             out.append(_TELUGU_MATRAS[ch])
+        elif ch in _TAMIL_VOWELS:
+            out.append(_TAMIL_VOWELS[ch])
+        elif ch in _TAMIL_CONSONANTS:
+            out.append(_TAMIL_CONSONANTS[ch])
+            if nxt not in _TAMIL_MATRAS and i < len(chars) - 1:
+                out.append("a")
+        elif ch in _TAMIL_MATRAS:
+            out.append(_TAMIL_MATRAS[ch])
+        elif ch in _KANNADA_VOWELS:
+            out.append(_KANNADA_VOWELS[ch])
+        elif ch in _KANNADA_CONSONANTS:
+            out.append(_KANNADA_CONSONANTS[ch])
+            if nxt not in _KANNADA_MATRAS and i < len(chars) - 1:
+                out.append("a")
+        elif ch in _KANNADA_MATRAS:
+            out.append(_KANNADA_MATRAS[ch])
         else:
             out.append(ch)
         i += 1
@@ -366,6 +499,10 @@ def _normalize_transcript(raw: str) -> tuple[str, str]:
     script_hint = ""
     if any("\u0c00" <= ch <= "\u0c7f" for ch in text):
         script_hint = "te-IN"
+    elif any("\u0b80" <= ch <= "\u0bff" for ch in text):
+        script_hint = "ta-IN"
+    elif any("\u0c80" <= ch <= "\u0cff" for ch in text):
+        script_hint = "kn-IN"
     elif any("\u0900" <= ch <= "\u097f" for ch in text):
         script_hint = "hi-IN"
 
@@ -375,6 +512,7 @@ def _normalize_transcript(raw: str) -> tuple[str, str]:
     text = re.sub(r"[₹]", " rs ", text)
     text = re.sub(r"(?<!\d)\.|(?<!\d)\.(?!\d)|\.(?!\d)", " ", text)
     text = re.sub(r"[,!?;:()\[\]{}\"'/\\।॥]+", " ", text)
+    text = re.sub(r"\baccount[-]+(la|ge)\b", r"account \1", text, flags=re.IGNORECASE)
 
     mapped_tokens: list[str] = []
     for tok in text.split():
@@ -385,23 +523,31 @@ def _normalize_transcript(raw: str) -> tuple[str, str]:
 
     joined = " ".join(mapped_tokens)
     joined = re.sub(r"\bkhatalo\b", "khata lo", joined, flags=re.IGNORECASE)
-    joined = re.sub(r"[^\w\s.]", " ", joined)
+    joined = re.sub(r"(?<!\s)-(?!\d)|-(?!\d)", " ", joined)
+    joined = re.sub(r"[^\w\s.-]", " ", joined)
     normalized = " ".join(tok for tok in joined.split() if tok)
     return normalized, script_hint
 
 
 def _detect_language(tokens: list[str], default_lang: str, script_hint: str) -> str:
-    """Infer whether transcript is en-IN, hi-IN, or te-IN."""
+    """Infer whether transcript is en-IN, hi-IN, te-IN, ta-IN, or kn-IN."""
     if script_hint:
         return script_hint
     token_set = set(tokens)
-    te_hits = len(token_set & _TE_MARKERS)
-    hi_hits = len(token_set & _HI_MARKERS)
-    if te_hits > hi_hits and te_hits > 0:
-        return "te-IN"
-    if hi_hits > te_hits and hi_hits > 0:
-        return "hi-IN"
-    return default_lang if default_lang in {"en-IN", "hi-IN", "te-IN"} else "en-IN"
+    scores = {
+        "te-IN": len(token_set & _TE_MARKERS),
+        "hi-IN": len(token_set & _HI_MARKERS),
+        "ta-IN": len(token_set & _TA_MARKERS),
+        "kn-IN": len(token_set & _KN_MARKERS),
+    }
+    best_lang, best_hits = max(scores.items(), key=lambda kv: kv[1])
+    if best_hits > 0:
+        return best_lang
+    return (
+        default_lang
+        if default_lang in {"en-IN", "hi-IN", "te-IN", "ta-IN", "kn-IN"}
+        else "en-IN"
+    )
 
 
 def _extract_phone(normalized: str) -> tuple[Optional[str], str]:
@@ -414,8 +560,29 @@ def _extract_phone(normalized: str) -> tuple[Optional[str], str]:
     return f"+91 {digits[:5]} {digits[5:]}", " ".join(cleaned.split())
 
 
+_AMOUNT_MULTIPLIERS: dict[str, int] = {
+    "hundred": 100,
+    "sau": 100,
+    "vanda": 100,
+    "vandalu": 100,
+    "nooru": 100,
+    "thousand": 1000,
+    "hazaar": 1000,
+    "hazar": 1000,
+    "aayiram": 1000,
+    "saavira": 1000,
+    "lakh": 100000,
+    "lakhs": 100000,
+    "lac": 100000,
+}
+
+
 def _extract_amount_paise(normalized: str) -> tuple[Optional[int], bool, str]:
     """Extract numeric amount in paise, flag multiple amounts, and strip matched amount."""
+    # Reject unsupported sub-paise decimal precision (e.g. 10.123) or negative numbers (-100)
+    if re.search(r"\b\d+\.\d{3,}\b", normalized) or re.search(r"(?<!\w)-\d+(?:\.\d+)?\b", normalized):
+        return None, False, normalized
+
     matches = list(re.finditer(r"\b(\d+(?:\.\d{1,2})?)\b", normalized))
     if matches:
         valid_paise: list[int] = []
@@ -426,8 +593,19 @@ def _extract_amount_paise(normalized: str) -> tuple[Optional[int], bool, str]:
         if len(valid_paise) > 1:
             return None, True, normalized
         match = matches[0]
-        paise = rupees_to_paise(Decimal(match.group(1)))
-        cleaned = (normalized[: match.start()] + " " + normalized[match.end() :]).strip()
+        base_dec = Decimal(match.group(1))
+        end_pos = match.end()
+        tail = normalized[end_pos:].lstrip()
+        first_word = tail.split(" ", 1)[0].lower() if tail else ""
+        if first_word in _AMOUNT_MULTIPLIERS:
+            mult = _AMOUNT_MULTIPLIERS[first_word]
+            paise = rupees_to_paise(base_dec * Decimal(mult))
+            # Strip both the number and the multiplier word
+            mult_offset = normalized.find(first_word, end_pos) + len(first_word)
+            cleaned = (normalized[: match.start()] + " " + normalized[mult_offset:]).strip()
+        else:
+            paise = rupees_to_paise(base_dec)
+            cleaned = (normalized[: match.start()] + " " + normalized[end_pos:]).strip()
         cleaned = " ".join(cleaned.split())
         return (paise if paise > 0 else None), False, cleaned
 
@@ -590,7 +768,7 @@ def _classify_intent(
     if history_hits > 0 and payment_hits == 0 and credit_hits == 0 and amount_paise is None:
         return VoiceIntent.TRANSACTION_HISTORY, None
 
-    if balance_hits > 0 and payment_hits == 0 and credit_hits == 0 and amount_paise is None:
+    if balance_hits > 0 and amount_paise is None and payment_hits == 0:
         if summary_hits > 0:
             return VoiceIntent.SHOP_SUMMARY, None
         return VoiceIntent.BALANCE_QUERY, None

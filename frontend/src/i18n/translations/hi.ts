@@ -218,7 +218,10 @@ export const hi: TranslationDictionary = {
     micStartLabel: 'बोलना शुरू करें',
     micStopLabel: 'माइक बंद करें',
     voiceLangLabel: 'वॉइस पहचान भाषा',
-    speechScopeNotice: 'वॉइस पहचान अभी अंग्रेज़ी, हिन्दी और तेलुगु में उपलब्ध है।',
+    speechScopeNotice: 'अंग्रेज़ी, हिन्दी, तेलुगु, तमिल और कन्नड़ समर्थित हैं। उपलब्धता और सटीकता ब्राउज़र और डिवाइस पर निर्भर करती है।',
+    selectCustomerPrompt: 'एक से अधिक मिलते-जुलते ग्राहक मिले। सही ग्राहक चुनें:',
+    retryMic: 'फिर से बोलें',
+    editTranscriptHint: 'आप ऊपर टेक्स्ट बदलकर नया प्रीव्यू प्राप्त कर सकते हैं।',
   },
   reminders: {
     title: 'भुगतान रिमाइंडर',

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from backend.database import Database
 from backend.models import TransactionType, VoiceIntent
 from backend.voice_parser import parse_voice_transcript
@@ -311,3 +313,114 @@ def test_hindi_hinglish_devanagari_credit_repayment_and_balance():
     assert dev_ramesh.intent == VoiceIntent.CREDIT
     assert dev_ramesh.needs_disambiguation is True
     assert dev_ramesh.can_commit is False
+
+
+@pytest.mark.parametrize(
+    ("transcript", "lang", "expected_intent", "expected_paise", "expected_cid"),
+    [
+        # English
+        ("Add 500 rupees credit to Ramesh.", "en-IN", VoiceIntent.CREDIT, 50000, 1),
+        ("Ramesh took goods worth 500.", "en-IN", VoiceIntent.CREDIT, 50000, 1),
+        ("Ramesh paid 200 rupees.", "en-IN", VoiceIntent.PAYMENT, 20000, 1),
+        # Hindi (Devanagari) & Hinglish
+        ("रमेश के खाते में 500 रुपये उधार जोड़ो।", "hi-IN", VoiceIntent.CREDIT, 50000, 1),
+        ("रमेश ने 200 रुपये दिए।", "hi-IN", VoiceIntent.PAYMENT, 20000, 1),
+        ("Ramesh ke account mein 500 rupees udhaar add karo.", "hi-IN", VoiceIntent.CREDIT, 50000, 1),
+        # Telugu & Tenglish
+        ("రమేష్ కి 500 రూపాయలు అప్పుగా నమోదు చేయి.", "te-IN", VoiceIntent.CREDIT, 50000, 1),
+        ("రమేష్ 200 రూపాయలు చెల్లించాడు.", "te-IN", VoiceIntent.PAYMENT, 20000, 1),
+        ("Ramesh ki 500 rupees credit add cheyi.", "te-IN", VoiceIntent.CREDIT, 50000, 1),
+        ("Ramesh 200 pay chesadu.", "te-IN", VoiceIntent.PAYMENT, 20000, 1),
+        # Tamil & Tamil-English
+        ("ரமேஷ் கணக்கில் 500 ரூபாய் கடன் சேர்க்கவும்.", "ta-IN", VoiceIntent.CREDIT, 50000, 1),
+        ("ரமேஷ் 200 ரூபாய் செலுத்தினார்.", "ta-IN", VoiceIntent.PAYMENT, 20000, 1),
+        ("Ramesh account-la 500 rupees credit add pannunga.", "ta-IN", VoiceIntent.CREDIT, 50000, 1),
+        # Kannada & Kannada-English
+        ("ರಮೇಶ್ ಖಾತೆಗೆ 500 ರೂಪಾಯಿ ಸಾಲ ಸೇರಿಸಿ.", "kn-IN", VoiceIntent.CREDIT, 50000, 1),
+        ("ರಮೇಶ್ 200 ರೂಪಾಯಿ ಪಾವತಿಸಿದ್ದಾರೆ.", "kn-IN", VoiceIntent.PAYMENT, 20000, 1),
+        ("Ramesh account ge 500 rupees credit add maadi.", "kn-IN", VoiceIntent.CREDIT, 50000, 1),
+    ],
+)
+def test_phase8_five_language_and_mixed_credit_repayment(
+    transcript: str,
+    lang: str,
+    expected_intent: VoiceIntent,
+    expected_paise: int,
+    expected_cid: int,
+) -> None:
+    rows = [
+        {"id": 1, "name": "Ramesh", "normalized_name": "ramesh", "phone": None, "preferred_language": lang, "balance_paise": 80000},
+    ]
+    res = parse_voice_transcript(transcript, lang, rows)
+    assert res.intent == expected_intent, transcript
+    assert res.parsed.amount_paise == expected_paise, transcript
+    assert res.parsed.matched_customer_id == expected_cid, transcript
+    assert res.can_commit is True, transcript
+
+
+@pytest.mark.parametrize(
+    ("transcript", "lang"),
+    [
+        ("How much does Suresh Sharma owe me?", "en-IN"),
+        ("How much does Suresh Sharma owns me?", "en-IN"),  # DEF-P0-01 regression
+        ("सुरेश शर्मा का कितना उधार बाकी है?", "hi-IN"),
+        ("సురేష్ శర్మ ఎంత బాకీ ఉన్నాడు?", "te-IN"),
+        ("சுரேஷ் சர்மா எவ்வளவு பாக்கி வைத்துள்ளார்?", "ta-IN"),
+        ("ಸುರೇಶ್ ಶರ್ಮಾ ಎಷ್ಟು ಬಾಕಿ ಉಳಿಸಿಕೊಂಡಿದ್ದಾರೆ?", "kn-IN"),
+    ],
+)
+def test_phase8_five_language_balance_queries_and_def_p0_01(transcript: str, lang: str) -> None:
+    rows = [
+        {"id": 3, "name": "Suresh Sharma", "normalized_name": "suresh sharma", "phone": None, "preferred_language": lang, "balance_paise": 80000},
+    ]
+    res = parse_voice_transcript(transcript, lang, rows)
+    assert res.intent == VoiceIntent.BALANCE_QUERY, transcript
+    assert res.parsed.matched_customer_id == 3, transcript
+    assert res.can_commit is False, transcript
+
+
+@pytest.mark.parametrize(
+    ("transcript", "lang", "expected_paise"),
+    [
+        ("Add ₹1,250 credit to Ramesh", "en-IN", 125000),
+        ("Add five hundred credit to Ramesh", "en-IN", 50000),
+        ("Add 2 thousand credit to Ramesh", "en-IN", 200000),
+        ("Add 1 lakh credit to Ramesh", "en-IN", 10000000),
+        ("Add 150.50 credit to Ramesh", "en-IN", 15050),
+        ("रमेश के खाते में पाँच सौ रुपये जोड़ो", "hi-IN", 50000),
+        ("రమేష్ ఖాతాలో ఐదు వందలు అప్పు వేయి", "te-IN", 50000),
+        ("ரமேஷ் கணக்கில் ஐந்நூறு ரூபாய் கடன் சேர்", "ta-IN", 50000),
+        ("ರಮೇಶ್ ಖಾತೆಗೆ ಐನೂರು ರೂಪಾಯಿ ಸಾಲ ಸೇರಿಸಿ", "kn-IN", 50000),
+        ("ரமேஷ் ௫௦௦ ரூபாய் கடன் சேர்", "ta-IN", 50000),
+        ("ರಮೇಶ್ ೫೦೦ ರೂಪಾಯಿ ಸಾಲ ಸೇರಿಸಿ", "kn-IN", 50000),
+    ],
+)
+def test_phase8_indian_amount_recognition_formats(transcript: str, lang: str, expected_paise: int) -> None:
+    rows = [
+        {"id": 1, "name": "Ramesh", "normalized_name": "ramesh", "phone": None, "preferred_language": lang, "balance_paise": 0},
+    ]
+    res = parse_voice_transcript(transcript, lang, rows)
+    assert res.intent == VoiceIntent.CREDIT, transcript
+    assert res.parsed.amount_paise == expected_paise, transcript
+
+
+@pytest.mark.parametrize(
+    "transcript",
+    [
+        "Add 0 rupees credit to Ramesh",
+        "Add -200 rupees credit to Ramesh",
+        "Add 10.123 rupees credit to Ramesh",
+        "Add 100 or 200 credit to Ramesh",
+        "Ramesh 500",  # No transaction direction -> never infer CREDIT or PAYMENT
+        "Add 500 credit to UnknownPerson",
+    ],
+)
+def test_phase8_rejects_invalid_ambiguous_and_unknown_safely(transcript: str) -> None:
+    rows = [
+        {"id": 1, "name": "Ramesh", "normalized_name": "ramesh", "phone": None, "preferred_language": "en-IN", "balance_paise": 50000},
+    ]
+    res = parse_voice_transcript(transcript, "en-IN", rows)
+    if "UnknownPerson" in transcript:
+        assert res.parsed.matched_customer_id is None
+    else:
+        assert res.can_commit is False, transcript

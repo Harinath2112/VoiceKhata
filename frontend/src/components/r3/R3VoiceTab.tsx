@@ -12,7 +12,9 @@ import {
   X,
 } from 'lucide-react';
 import { R3ApiError, r3Api } from '../../services/r3Api';
+import { useAuth } from '../../contexts/AuthContext';
 import { useTranslation } from '../../hooks/useTranslation';
+import { R3_LANGUAGE_OPTIONS, type R3Language } from '../../types/auth';
 import {
   isSpeechRecognitionSupported,
   speakText,
@@ -67,11 +69,35 @@ export function R3VoiceTab({
   defaultLanguage,
   onDataChanged,
 }: Props) {
+  const { user } = useAuth();
   const { t, formatCurrency, formatDate, mapError } = useTranslation();
   const speechAvailable = isSpeechRecognitionSupported();
-  const [language, setLanguage] = useState<'en-IN' | 'hi-IN' | 'te-IN'>(
-    defaultLanguage === 'hi-IN' || defaultLanguage === 'te-IN' ? defaultLanguage : 'en-IN',
-  );
+  const voiceStorageKey = user?.id != null ? `vk_voice_lang:user:${user.id}` : 'vk_voice_lang:anon';
+
+  const [language, setLanguageState] = useState<R3Language>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem(voiceStorageKey) : null;
+      if (saved && R3_LANGUAGE_OPTIONS.some((o) => o.code === saved)) {
+        return saved as R3Language;
+      }
+    } catch {
+      // ignore
+    }
+    return R3_LANGUAGE_OPTIONS.some((o) => o.code === defaultLanguage)
+      ? (defaultLanguage as R3Language)
+      : 'en-IN';
+  });
+
+  const setLanguage = (next: R3Language) => {
+    setLanguageState(next);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(voiceStorageKey, next);
+      }
+    } catch {
+      // ignore
+    }
+  };
   const [transcript, setTranscript] = useState('');
   const [listening, setListening] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -84,10 +110,39 @@ export function R3VoiceTab({
   const [mobileCommandsOpen, setMobileCommandsOpen] = useState(false);
 
   const micRef = useRef<{ stop: () => void; abort: () => void } | null>(null);
+  const micEpochRef = useRef<number>(0);
   const parseAbortRef = useRef<AbortController | null>(null);
+
+  const invalidatePendingConfirmation = async (pending: R3VoiceParseResult | null) => {
+    if (
+      !pending ||
+      !pending.can_commit ||
+      !pending.confirmation_token ||
+      !pending.client_tx_id ||
+      pending.shop_id !== shopId
+    ) {
+      return;
+    }
+    try {
+      await r3Api.cancelTransaction(
+        accessToken,
+        {
+          client_tx_id: pending.client_tx_id,
+          confirmation_token: pending.confirmation_token,
+        },
+        { shopId, shopContextVersion },
+      );
+    } catch (err) {
+      // Non-fatal if already expired/cancelled (409); never keep stale token executable
+      if (err instanceof R3ApiError && err.status !== 409) {
+        setError(mapError(err.status, err.detail));
+      }
+    }
+  };
 
   // Clear all voice state and stop mic/speech whenever shopId changes
   useEffect(() => {
+    micEpochRef.current += 1;
     micRef.current?.abort();
     micRef.current = null;
     parseAbortRef.current?.abort();
@@ -103,6 +158,7 @@ export function R3VoiceTab({
 
   useEffect(() => {
     return () => {
+      micEpochRef.current += 1;
       micRef.current?.abort();
       parseAbortRef.current?.abort();
       stopSpeaking();
@@ -115,6 +171,12 @@ export function R3VoiceTab({
     parseAbortRef.current?.abort();
     const controller = new AbortController();
     parseAbortRef.current = controller;
+
+    if (result?.confirmation_token) {
+      const stale = result;
+      setResult(null);
+      await invalidatePendingConfirmation(stale);
+    }
 
     setBusy(true);
     setUiState('Processing');
@@ -130,7 +192,7 @@ export function R3VoiceTab({
       if (controller.signal.aborted || res.shop_id !== shopId) return;
       setResult(res);
       setUiState(res.can_commit && res.confirmation_token ? 'Awaiting confirmation' : 'Ready');
-      if (res.spoken_reply) {
+      if (res.spoken_reply && (language === 'en-IN' || language === 'hi-IN' || language === 'te-IN')) {
         void speakText(res.spoken_reply, language);
       }
     } catch (err) {
@@ -144,34 +206,50 @@ export function R3VoiceTab({
 
   const handleToggleMic = () => {
     if (listening) {
+      micEpochRef.current += 1;
       micRef.current?.stop();
+      micRef.current = null;
       setListening(false);
       setUiState('Ready');
       return;
     }
     if (!isSpeechRecognitionSupported()) {
       setUiState('Microphone unavailable');
-      setError('Browser speech recognition is unavailable here. Type a command below.');
+      setError(t('voice.typedOnlyPrompt'));
       return;
     }
+    micRef.current?.abort();
+    const myEpoch = ++micEpochRef.current;
+    if (result?.confirmation_token) {
+      const stale = result;
+      setResult(null);
+      void invalidatePendingConfirmation(stale);
+    }
     setError(null);
+    setResult(null);
     setListening(true);
     setUiState('Listening');
     micRef.current = startSpeechRecognition({
       mode: 'command',
       language,
-      onInterim: (interim) => setTranscript(interim),
+      onInterim: (interim) => {
+        if (micEpochRef.current !== myEpoch) return;
+        setTranscript(interim);
+      },
       onFinal: (finalRes) => {
+        if (micEpochRef.current !== myEpoch) return;
         setListening(false);
         setTranscript(finalRes.primaryTranscript);
         void runParse(finalRes.primaryTranscript);
       },
       onError: (msg) => {
+        if (micEpochRef.current !== myEpoch) return;
         setListening(false);
         setUiState('Recognition error');
         setError(msg);
       },
       onEnd: () => {
+        if (micEpochRef.current !== myEpoch) return;
         setListening(false);
         setUiState((prev) => (prev === 'Listening' ? 'Ready' : prev));
       },
@@ -302,12 +380,14 @@ export function R3VoiceTab({
               id="voice-lang-select"
               aria-label={t('voice.voiceLangLabel')}
               value={language}
-              onChange={(e) => setLanguage(e.target.value as 'en-IN' | 'hi-IN' | 'te-IN')}
+              onChange={(e) => setLanguage(e.target.value as R3Language)}
               className="min-h-[38px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A]"
             >
-              <option value="en-IN">English (India)</option>
-              <option value="hi-IN">हिन्दी (Hindi)</option>
-              <option value="te-IN">తెలుగు (Telugu)</option>
+              {R3_LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt.code} value={opt.code}>
+                  {opt.nativeLabel} — {opt.label}
+                </option>
+              ))}
             </select>
           </div>
         }
@@ -475,6 +555,43 @@ export function R3VoiceTab({
                     </div>
                   )}
 
+                  {!result.can_commit &&
+                    Array.isArray((result.parsed as { candidate_customers?: unknown }).candidate_customers) &&
+                    ((result.parsed as { candidate_customers: Array<{ id: number; name: string }> })
+                      .candidate_customers.length > 1) && (
+                      <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4">
+                        <div className="text-xs font-semibold text-sky-950">
+                          {t('voice.selectCustomerPrompt')}
+                        </div>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {(
+                            result.parsed as {
+                              candidate_customers: Array<{ id: number; name: string }>;
+                            }
+                          ).candidate_customers.map((cand) => (
+                            <Button
+                              key={cand.id}
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                const rawName = String(
+                                  (result.parsed as { customer_name?: string }).customer_name ?? '',
+                                ).trim();
+                                const updated = rawName
+                                  ? result.transcript.replace(new RegExp(rawName, 'i'), cand.name)
+                                  : `${cand.name} ${result.transcript}`;
+                                setTranscript(updated);
+                                void runParse(updated);
+                              }}
+                            >
+                              {cand.name}
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                   {result.history_transactions.length > 0 && (
                     <div className="rounded-xl border border-slate-200 bg-white p-3.5">
                       <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-[#475569]">
@@ -514,7 +631,15 @@ export function R3VoiceTab({
                   id="voice-command-input"
                   type="text"
                   value={transcript}
-                  onChange={(e) => setTranscript(e.target.value)}
+                  onChange={(e) => {
+                    setTranscript(e.target.value);
+                    if (result?.confirmation_token) {
+                      const stale = result;
+                      setResult(null);
+                      setUiState('Ready');
+                      void invalidatePendingConfirmation(stale);
+                    }
+                  }}
                   placeholder={t('voice.commandPlaceholder')}
                   className="min-h-[46px] flex-1 rounded-xl border border-slate-300 bg-[#F8FAF9] px-3.5 text-sm text-[#0F172A] placeholder:text-slate-400 focus:bg-white"
                 />
@@ -522,8 +647,16 @@ export function R3VoiceTab({
                   <Send className="h-4 w-4" />
                   {t('voice.runCommand')}
                 </Button>
+                {speechAvailable && uiState === 'Recognition error' && (
+                  <Button type="button" variant="outline" onClick={handleToggleMic}>
+                    <Mic className="h-4 w-4" />
+                    {t('voice.retryMic')}
+                  </Button>
+                )}
               </div>
-              <p className="mt-2 text-[11px] text-[#475569]">{t('voice.speechScopeNotice')}</p>
+              <p className="mt-2 text-[11px] text-[#475569]">
+                {result ? t('voice.editTranscriptHint') : t('voice.speechScopeNotice')}
+              </p>
             </form>
           </Card>
 

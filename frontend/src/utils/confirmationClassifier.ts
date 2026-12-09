@@ -60,6 +60,16 @@ const CONFIRM_WORDS = new Set<string>([
   'ओके',
   'यस',
   'येस',
+  // Tamil & Tamil-English
+  'aam',
+  'seri',
+  'ஆம்',
+  'சரி',
+  // Kannada & Kannada-English
+  'howdu',
+  'haudu',
+  'ಹೌದು',
+  'ಸರಿ',
 ]);
 
 const CONFIRM_PHRASES: readonly string[][] = [
@@ -94,6 +104,10 @@ const CONFIRM_PHRASES: readonly string[][] = [
   ['जी', 'हाँ'],
   ['जी', 'हां'],
   ['ठीक', 'है'],
+  // Tamil
+  ['ஆம்', 'சரி'],
+  // Kannada
+  ['ಹೌದು', 'ಸರಿ'],
 ];
 
 const STRONG_CANCEL_PHRASES: readonly string[][] = [
@@ -108,6 +122,11 @@ const STRONG_CANCEL_PHRASES: readonly string[][] = [
   ['cancel', 'please'],
   ['मत', 'करो'],
   ['कैंसल', 'करो'],
+  ['ரத்து', 'செய்'],
+  ['ரத்து', 'செய்யவும்'],
+  ['ರದ್ದು', 'ಮಾಡಿ'],
+  ['raddu', 'maadi'],
+  ['raddu', 'sei'],
 ];
 
 const STRONG_CANCEL_WORDS = new Set<string>([
@@ -122,6 +141,8 @@ const STRONG_CANCEL_WORDS = new Set<string>([
   'క్యాన్సిల్',
   'कैंसल',
   'रद्द',
+  'ரத்து',
+  'ರದ್ದು',
 ]);
 
 const CANCEL_WORDS = new Set<string>([
@@ -149,6 +170,15 @@ const CANCEL_WORDS = new Set<string>([
   'नहीं',
   'नही',
   'मत',
+  // Tamil & Tamil-English
+  'vendaam',
+  'vendam',
+  'வேண்டாம்',
+  'இல்லை',
+  // Kannada & Kannada-English
+  'beda',
+  'ಬೇಡ',
+  'ಇಲ್ಲ',
 ]);
 
 // Polite/action modifiers permitted alongside an explicit CONFIRM word/phrase (never standalone).
@@ -171,6 +201,9 @@ const SAFE_CONFIRM_MODIFIERS = new Set<string>([
   'ప్లీజ్',
   'చెయ్యి',
   'సర్',
+  'pannunga',
+  'maadi',
+  'ಮಾಡಿ',
 ]);
 
 export function normalizeConfirmationText(raw: string): string {

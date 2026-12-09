@@ -1,4 +1,4 @@
-export type SupportedLanguage = 'en-IN' | 'hi-IN' | 'te-IN';
+export type SupportedLanguage = 'en-IN' | 'hi-IN' | 'te-IN' | 'ta-IN' | 'kn-IN';
 
 export type TransactionType = 'CREDIT' | 'PAYMENT';
 

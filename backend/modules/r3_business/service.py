@@ -1175,6 +1175,9 @@ class R3BusinessService:
             history_txs: list[R3TransactionOut] = []
 
             matched_id = resp.parsed.matched_customer_id
+            if matched_id is None and resp.intent in (VoiceIntent.CREDIT, VoiceIntent.PAYMENT):
+                can_commit = False
+                confirmation_prompt = None
             if matched_id is not None:
                 current_bal = balances.get(matched_id, 0)
 
