@@ -230,6 +230,9 @@ export interface TranslationDictionary {
     replayResponse: string;
     stopSpeaking: string;
     spokenUnavailable: string;
+    listeningForConfirm: string;
+    speakConfirmation: string;
+    confirmUnclear: string;
   };
   reminders: {
     title: string;

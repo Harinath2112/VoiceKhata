@@ -228,6 +228,9 @@ export const kn: TranslationDictionary = {
     replayResponse: 'ಮತ್ತೆ ಕೇಳಿ',
     stopSpeaking: 'ಆಡಿಯೋ ನಿಲ್ಲಿಸಿ',
     spokenUnavailable: 'ಈ ಸಾಧನದಲ್ಲಿ ಧ್ವನಿ ಲಭ್ಯವಿಲ್ಲ; ಪಠ್ಯ ಉತ್ತರ ತೋರಿಸಲಾಗಿದೆ.',
+    listeningForConfirm: 'ಹೌದು ಅಥವಾ ಬೇಡ ಎಂದು ಕೇಳಲಾಗುತ್ತಿದೆ…',
+    speakConfirmation: 'ದೃಢೀಕರಣವನ್ನು ಮಾತನಾಡಿ',
+    confirmUnclear: 'ಸ್ಪಷ್ಟವಾಗಿ ಕೇಳಿಸಲಿಲ್ಲ. ಹೌದು ಅಥವಾ ಬೇಡ ಎಂದು ಹೇಳಿ, ಅಥವಾ Confirm/Cancel ಒತ್ತಿರಿ.',
   },
   reminders: {
     title: 'ಪಾವತಿ ಜ್ಞಾಪನೆಗಳು',

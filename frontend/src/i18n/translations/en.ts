@@ -228,6 +228,9 @@ export const en: TranslationDictionary = {
     replayResponse: 'Replay',
     stopSpeaking: 'Stop Audio',
     spokenUnavailable: 'Spoken audio unavailable on this device; text response shown.',
+    listeningForConfirm: 'Listening for Yes or No…',
+    speakConfirmation: 'Speak Confirmation',
+    confirmUnclear: 'Could not hear clearly. Say Yes or No, or tap Confirm/Cancel.',
   },
   reminders: {
     title: 'Payment Reminders',

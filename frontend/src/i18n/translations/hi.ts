@@ -228,6 +228,9 @@ export const hi: TranslationDictionary = {
     replayResponse: 'फिर से सुनें',
     stopSpeaking: 'आवाज़ रोकें',
     spokenUnavailable: 'इस डिवाइस पर आवाज़ उपलब्ध नहीं है; टेक्स्ट उत्तर दिखाया गया है।',
+    listeningForConfirm: 'हाँ या नहीं बोलने के लिए सुन रहे हैं…',
+    speakConfirmation: 'पुष्टि बोलें',
+    confirmUnclear: 'साफ़ सुनाई नहीं दिया। हाँ या नहीं बोलें, या Confirm/Cancel दबाएँ।',
   },
   reminders: {
     title: 'भुगतान रिमाइंडर',

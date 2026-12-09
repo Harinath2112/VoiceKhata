@@ -1054,3 +1054,138 @@ test('Phase 9 bidirectional speech-mic coordination blocks mic while playing and
   assert.ok(okHandle !== null);
   okHandle?.abort();
 });
+
+test('Phase 9 live confirmation vocabulary across all 5 languages and delayed/locked lifecycle safety', async () => {
+  // All 5-language affirmative & negative phrases from Phase 9 confirmation spec
+  const confirms = [
+    'Yes',
+    'Yeah',
+    'Yep',
+    'Okay',
+    'OK',
+    'Sure',
+    'Confirm',
+    'Yes please',
+    'Go ahead',
+    'Haan',
+    'Haan ji',
+    'Han',
+    'Theek hai',
+    'Kar do',
+    'हाँ',
+    'हाँ जी',
+    'ठीक है',
+    'Avunu',
+    'Avuni',
+    'Sare',
+    'Sari',
+    'అవును',
+    'సరే',
+    'Aam',
+    'Aama',
+    'Aamaa',
+    'Seri',
+    'ஆம்',
+    'ஆமாம்',
+    'சரி',
+    'Haudu',
+    'Howdu',
+    'Houdu',
+    'ಹೌದು',
+    'ಸರಿ',
+  ];
+  for (const phrase of confirms) {
+    assert.equal(classifySingleTranscript(phrase), 'CONFIRM', `Expected CONFIRM for ${phrase}`);
+  }
+
+  const cancels = [
+    'No',
+    'Nope',
+    'Cancel',
+    'Stop',
+    "Don't add it",
+    'Yes, cancel it',
+    'Nahi',
+    'Nahin',
+    'Mat karo',
+    'Radd karo',
+    'नहीं',
+    'मत करो',
+    'Vaddu',
+    'Vaddhu',
+    'Cancel cheyi',
+    'వద్దు',
+    'రద్దు చేయి',
+    'Vendaam',
+    'Vendam',
+    'Venaam',
+    'Raththu sei',
+    'வேண்டாம்',
+    'ரத்து செய்',
+    'Beda',
+    'Bedaa',
+    'Raddu maadi',
+    'ಬೇಡ',
+    'ರದ್ದು ಮಾಡಿ',
+  ];
+  for (const phrase of cancels) {
+    assert.equal(classifySingleTranscript(phrase), 'CANCEL', `Expected CANCEL for ${phrase}`);
+  }
+
+  // Unrelated sentence containing an affirmative word must never auto-confirm
+  assert.equal(classifySingleTranscript('Yes I was talking to someone else'), 'UNKNOWN');
+
+  // Lifecycle: duplicate confirmation callbacks and stale/cancelled preview never double-commit
+  let commits = 0;
+  let acceptPreview = true;
+  const confirmLockRef = { current: false };
+  let activeCallbacks: RecognitionCallbacks | null = null;
+  const ctrl = new ConfirmationLifecycleController({
+    speak: (_text, _lang, onComplete) => {
+      setTimeout(() => onComplete?.(), 5);
+    },
+    stopSpeak: () => {},
+    startMic: (cb) => {
+      activeCallbacks = cb;
+      return { stop: () => {}, abort: () => {} };
+    },
+    canUseMic: () => true,
+    confirmLockRef,
+    getSessionState: () => 'Awaiting confirmation',
+    canAcceptConfirmation: () => acceptPreview,
+    onCommit: () => {
+      commits += 1;
+    },
+    onCancel: () => {},
+    onChange: () => {},
+    settleDelayMs: 5,
+  });
+
+  ctrl.begin('Add 500 rupees credit to Ramesh?', 'en-IN', true);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(activeCallbacks !== null);
+
+  // Delayed final result with duplicate callback invocation commits exactly once
+  activeCallbacks!.onFinal({
+    primaryTranscript: 'Okay',
+    alternatives: [{ transcript: 'Okay', confidence: 0.9 }],
+  });
+  activeCallbacks!.onFinal({
+    primaryTranscript: 'Yes',
+    alternatives: [{ transcript: 'Yes', confidence: 0.9 }],
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(commits, 1);
+
+  // Stale/cancelled preview refuses commit
+  acceptPreview = false;
+  confirmLockRef.current = false;
+  ctrl.begin('Stale preview?', 'en-IN', true);
+  await new Promise((r) => setTimeout(r, 30));
+  activeCallbacks!.onFinal({
+    primaryTranscript: 'Yes',
+    alternatives: [{ transcript: 'Yes', confidence: 0.9 }],
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(commits, 1);
+});

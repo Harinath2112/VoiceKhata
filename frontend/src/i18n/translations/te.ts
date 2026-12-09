@@ -228,6 +228,9 @@ export const te: TranslationDictionary = {
     replayResponse: 'మళ్లీ వినండి',
     stopSpeaking: 'ఆడియో ఆపండి',
     spokenUnavailable: 'ఈ పరికరంలో ఆడియో అందుబాటులో లేదు; టెక్స్ట్ సమాధానం చూపబడింది.',
+    listeningForConfirm: 'అవును లేదా వద్దు అని వింటున్నాము…',
+    speakConfirmation: 'నిర్ధారణ చెప్పండి',
+    confirmUnclear: 'స్పష్టంగా వినిపించలేదు. అవును లేదా వద్దు చెప్పండి, లేదా Confirm/Cancel నొక్కండి.',
   },
   reminders: {
     title: 'చెల్లింపు రిమైండర్లు',

@@ -29,6 +29,7 @@ const CONFIRM_WORDS = new Set<string>([
   'yup',
   'okay',
   'ok',
+  'sure',
   'confirm',
   'confirmed',
   // Telugu & Tenglish (Romanized + Telugu script)
@@ -53,6 +54,7 @@ const CONFIRM_WORDS = new Set<string>([
   'haa',
   'haanji',
   'hanji',
+  'kardo',
   'हाँ',
   'हां',
   'हाँजी',
@@ -62,12 +64,17 @@ const CONFIRM_WORDS = new Set<string>([
   'येस',
   // Tamil & Tamil-English
   'aam',
+  'aama',
+  'aamaa',
+  'sari',
   'seri',
   'ஆம்',
+  'ஆமாம்',
   'சரி',
   // Kannada & Kannada-English
   'howdu',
   'haudu',
+  'houdu',
   'ಹೌದು',
   'ಸರಿ',
 ]);
@@ -95,6 +102,8 @@ const CONFIRM_PHRASES: readonly string[][] = [
   ['ji', 'haan'],
   ['ji', 'han'],
   ['haan', 'karo'],
+  ['kar', 'do'],
+  ['कर', 'दो'],
   ['okay', 'karo'],
   ['ok', 'karo'],
   ['theek', 'hai'],
@@ -112,21 +121,31 @@ const CONFIRM_PHRASES: readonly string[][] = [
 
 const STRONG_CANCEL_PHRASES: readonly string[][] = [
   ['dont', 'add'],
+  ['dont', 'add', 'it'],
   ['do', 'not', 'add'],
+  ['do', 'not', 'add', 'it'],
   ['do', 'not', 'confirm'],
   ['dont', 'confirm'],
   ['not', 'now'],
   ['mat', 'karo'],
+  ['radd', 'karo'],
   ['cancel', 'karo'],
+  ['cancel', 'cheyi'],
+  ['cancel', 'cheyyi'],
   ['cancel', 'it'],
   ['cancel', 'please'],
   ['मत', 'करो'],
+  ['रद्द', 'करो'],
   ['कैंसल', 'करो'],
   ['ரத்து', 'செய்'],
   ['ரத்து', 'செய்யவும்'],
   ['ರದ್ದು', 'ಮಾಡಿ'],
+  ['ரத்து', 'செய்'],
+  ['ರದ್ದು', 'ಮಾಡಿ'],
   ['raddu', 'maadi'],
   ['raddu', 'sei'],
+  ['raththu', 'sei'],
+  ['రద్దు', 'చేయి'],
 ];
 
 const STRONG_CANCEL_WORDS = new Set<string>([
@@ -134,6 +153,7 @@ const STRONG_CANCEL_WORDS = new Set<string>([
   'stop',
   'dont',
   'cheyyaku',
+  'radd',
   'raddhu',
   'raddu',
   'చేయకు',
@@ -173,10 +193,12 @@ const CANCEL_WORDS = new Set<string>([
   // Tamil & Tamil-English
   'vendaam',
   'vendam',
+  'venaam',
   'வேண்டாம்',
   'இல்லை',
   // Kannada & Kannada-English
   'beda',
+  'bedaa',
   'ಬೇಡ',
   'ಇಲ್ಲ',
 ]);

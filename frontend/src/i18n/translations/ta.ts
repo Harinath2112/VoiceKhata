@@ -228,6 +228,9 @@ export const ta: TranslationDictionary = {
     replayResponse: 'மீண்டும் கேள்',
     stopSpeaking: 'ஒலி நிறுத்து',
     spokenUnavailable: 'இந்த சாதனத்தில் குரல் வெளியீடு இல்லை; உரை பதில் காட்டப்படுகிறது.',
+    listeningForConfirm: 'ஆம் அல்லது வேண்டாம் எனக் கேட்கிறது…',
+    speakConfirmation: 'உறுதிப்படுத்தலைப் பேசுங்கள்',
+    confirmUnclear: 'தெளிவாகக் கேட்கவில்லை. ஆம் அல்லது வேண்டாம் எனச் சொல்லுங்கள், அல்லது Confirm/Cancel அழுத்தவும்.',
   },
   reminders: {
     title: 'கட்டண நினைவூட்டல்கள்',

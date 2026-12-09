@@ -271,7 +271,7 @@ export function startSpeechRecognition(
 
   const armTimeout = () => {
     clearTimer();
-    const limit = callbacks.timeoutMs ?? (isConfirmation ? 10000 : 12000);
+    const limit = callbacks.timeoutMs ?? (isConfirmation ? 12000 : 12000);
     timeoutTimer = globalThis.setTimeout(() => {
       if (disposed || deliveredFinal) return;
       disposed = true;

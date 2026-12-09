@@ -24,6 +24,11 @@ import {
   hasExecutablePending,
 } from '../../utils/pendingConfirmationGuard';
 import {
+  ConfirmationLifecycleController,
+  formatConfirmationDiagnostic,
+  type ConfirmationSnapshot,
+} from '../../utils/confirmationLifecycle';
+import {
   isSpeechPlaying,
   isSpeechRecognitionSupported,
   speakText,
@@ -147,6 +152,7 @@ export function R3VoiceTab({
   const [committedTx, setCommittedTx] = useState<R3Transaction | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [mobileCommandsOpen, setMobileCommandsOpen] = useState(false);
+  const [confirmSnapshot, setConfirmSnapshot] = useState<ConfirmationSnapshot | null>(null);
 
   const micRef = useRef<{ stop: () => void; abort: () => void } | null>(null);
   const micEpochRef = useRef<number>(0);
@@ -155,6 +161,14 @@ export function R3VoiceTab({
   const unmountedRef = useRef<boolean>(false);
   const parseAbortRef = useRef<AbortController | null>(null);
   const invalidationRef = useRef(new PendingInvalidationController());
+  const confirmLockRef = useRef<boolean>(false);
+  const confirmLifecycleRef = useRef<ConfirmationLifecycleController | null>(null);
+  const resultRef = useRef<R3VoiceParseResult | null>(null);
+  resultRef.current = result;
+  const uiStateRef = useRef<VoiceUiState>(uiState);
+  uiStateRef.current = uiState;
+  const invalidationBlockedRef = useRef<boolean>(invalidationBlocked);
+  invalidationBlockedRef.current = invalidationBlocked;
 
   const ensurePendingCancelled = async (): Promise<boolean> => {
     if (!hasExecutablePending(result)) {
@@ -199,12 +213,21 @@ export function R3VoiceTab({
     }
   };
 
-  const speakAssistantResponse = (text: string, lang: R3Language, force = false) => {
+  const speakAssistantResponse = (
+    text: string,
+    lang: R3Language,
+    force = false,
+    onCompleteCb?: () => void,
+  ) => {
     const clean = text.trim();
-    if (!clean) return;
+    if (!clean) {
+      onCompleteCb?.();
+      return;
+    }
     setLastSpoken({ text: clean, lang });
     setSpokenNotice(null);
     if (!spokenEnabled && !force) {
+      onCompleteCb?.();
       return;
     }
     // Self-confirmation prevention: abort any active mic recognition before playback
@@ -233,12 +256,62 @@ export function R3VoiceTab({
           return;
         }
         setSpeaking(false);
+        onCompleteCb?.();
       },
     });
   };
 
+  const getConfirmLifecycle = (): ConfirmationLifecycleController => {
+    if (confirmLifecycleRef.current) {
+      return confirmLifecycleRef.current;
+    }
+    const isDev = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
+    const controller = new ConfirmationLifecycleController({
+      speak: (text, lang, onComplete) => {
+        speakAssistantResponse(text, lang as R3Language, false, onComplete);
+      },
+      stopSpeak: () => {
+        stopSpeaking();
+        setSpeaking(false);
+      },
+      startMic: (callbacks) => startSpeechRecognition(callbacks),
+      canUseMic: () =>
+        isSpeechRecognitionSupported() &&
+        !unmountedRef.current &&
+        !invalidationBlockedRef.current &&
+        !invalidationRef.current.isCancelling(),
+      confirmLockRef,
+      getSessionState: () => uiStateRef.current,
+      canAcceptConfirmation: () =>
+        !unmountedRef.current &&
+        !invalidationBlockedRef.current &&
+        !invalidationRef.current.isCancelling() &&
+        hasExecutablePending(resultRef.current),
+      onCommit: () => handleConfirm(resultRef.current),
+      onCancel: () => {
+        void handleCancel(resultRef.current);
+      },
+      onChange: (snap) => {
+        if (!unmountedRef.current) {
+          setConfirmSnapshot(snap);
+        }
+      },
+      isDev,
+      onDiagnosticLog: (payload) => {
+        if (isDev) {
+          console.info(formatConfirmationDiagnostic(payload));
+        }
+      },
+    });
+    confirmLifecycleRef.current = controller;
+    return controller;
+  };
+
   // Clear all voice state and stop mic/speech whenever shopId changes
   useEffect(() => {
+    confirmLifecycleRef.current?.reset();
+    confirmLockRef.current = false;
+    setConfirmSnapshot(null);
     micEpochRef.current += 1;
     micRef.current?.abort();
     micRef.current = null;
@@ -262,6 +335,8 @@ export function R3VoiceTab({
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      confirmLifecycleRef.current?.reset();
+      confirmLockRef.current = false;
       micEpochRef.current += 1;
       micRef.current?.abort();
       parseAbortRef.current?.abort();
@@ -269,9 +344,13 @@ export function R3VoiceTab({
     };
   }, []);
 
-  const runParse = async (text: string) => {
+  const runParse = async (text: string, fromVoice = false) => {
     const clean = text.trim();
     if (!clean || cancelling || invalidationRef.current.isCancelling()) return;
+
+    confirmLifecycleRef.current?.reset();
+    confirmLockRef.current = false;
+    setConfirmSnapshot(null);
 
     if (hasExecutablePending(result)) {
       const cancelled = await ensurePendingCancelled();
@@ -299,7 +378,13 @@ export function R3VoiceTab({
       if (controller.signal.aborted || res.shop_id !== shopId) return;
       setResult(res);
       setUiState(res.can_commit && res.confirmation_token ? 'Awaiting confirmation' : 'Ready');
-      if (res.spoken_reply) {
+      if (res.can_commit && res.confirmation_token && fromVoice && speechAvailable && spokenEnabled) {
+        getConfirmLifecycle().begin(
+          res.spoken_reply || res.confirmation_prompt || res.assistant_reply,
+          interactionLang,
+          true,
+        );
+      } else if (res.spoken_reply) {
         speakAssistantResponse(res.spoken_reply, interactionLang);
       }
     } catch (err) {
@@ -329,6 +414,9 @@ export function R3VoiceTab({
       return;
     }
     if (hasExecutablePending(result)) {
+      confirmLifecycleRef.current?.reset();
+      confirmLockRef.current = false;
+      setConfirmSnapshot(null);
       const cancelled = await ensurePendingCancelled();
       if (!cancelled) {
         return;
@@ -338,6 +426,8 @@ export function R3VoiceTab({
       setSpokenNotice(t('voice.speaking'));
       return;
     }
+    confirmLifecycleRef.current?.reset();
+    setConfirmSnapshot(null);
     micRef.current?.abort();
     const myEpoch = ++micEpochRef.current;
     setError(null);
@@ -355,7 +445,7 @@ export function R3VoiceTab({
         if (micEpochRef.current !== myEpoch || invalidationRef.current.isCancelling()) return;
         setListening(false);
         setTranscript(finalRes.primaryTranscript);
-        void runParse(finalRes.primaryTranscript);
+        void runParse(finalRes.primaryTranscript, true);
       },
       onError: (msg) => {
         if (micEpochRef.current !== myEpoch) return;
@@ -371,26 +461,28 @@ export function R3VoiceTab({
     });
   };
 
-  const handleConfirm = async () => {
+  const handleConfirm = async (targetResult: R3VoiceParseResult | null = result) => {
     if (
       busy ||
       cancelling ||
       invalidationBlocked ||
-      !result ||
-      !result.can_commit ||
-      !result.confirmation_token ||
-      !result.client_tx_id ||
-      !result.parsed.matched_customer_id ||
-      !result.parsed.amount_paise
+      !targetResult ||
+      !targetResult.can_commit ||
+      !targetResult.confirmation_token ||
+      !targetResult.client_tx_id ||
+      !targetResult.parsed.matched_customer_id ||
+      !targetResult.parsed.amount_paise
     ) {
       return;
     }
-    if (result.shop_id !== shopId) {
+    if (targetResult.shop_id !== shopId) {
       setError('Shop changed. Please speak or submit your command again.');
       setResult(null);
       setUiState('Ready');
       return;
     }
+    confirmLifecycleRef.current?.reset();
+    setConfirmSnapshot(null);
     setBusy(true);
     setUiState('Processing');
     setError(null);
@@ -398,14 +490,14 @@ export function R3VoiceTab({
       const tx = await r3Api.commitTransaction(
         accessToken,
         {
-          customer_id: result.parsed.matched_customer_id,
-          tx_type: result.intent as R3TxKind,
-          amount_paise: result.parsed.amount_paise,
-          note: result.parsed.note ?? '',
+          customer_id: targetResult.parsed.matched_customer_id,
+          tx_type: targetResult.intent as R3TxKind,
+          amount_paise: targetResult.parsed.amount_paise,
+          note: targetResult.parsed.note ?? '',
           source: 'VOICE',
-          raw_transcript: result.transcript,
-          client_tx_id: result.client_tx_id,
-          confirmation_token: result.confirmation_token,
+          raw_transcript: targetResult.transcript,
+          client_tx_id: targetResult.client_tx_id,
+          confirmation_token: targetResult.confirmation_token,
         },
         { shopId, shopContextVersion },
       );
@@ -424,13 +516,17 @@ export function R3VoiceTab({
       setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
       setUiState('Recognition error');
     } finally {
+      confirmLockRef.current = false;
       setBusy(false);
     }
   };
 
-  const handleCancel = async () => {
+  const handleCancel = async (targetResult: R3VoiceParseResult | null = result) => {
     if (busy) return;
-    if (!result?.client_tx_id || !result.confirmation_token) {
+    confirmLifecycleRef.current?.markCancelled();
+    confirmLockRef.current = false;
+    setConfirmSnapshot(null);
+    if (!targetResult?.client_tx_id || !targetResult.confirmation_token) {
       setResult(null);
       setUiState('Cancelled');
       return;
@@ -441,15 +537,15 @@ export function R3VoiceTab({
       const res = await r3Api.cancelTransaction(
         accessToken,
         {
-          client_tx_id: result.client_tx_id,
-          confirmation_token: result.confirmation_token,
+          client_tx_id: targetResult.client_tx_id,
+          confirmation_token: targetResult.confirmation_token,
         },
         { shopId, shopContextVersion },
       );
       if (res.cancelled) {
         setInvalidationBlocked(false);
         setResult({
-          ...result,
+          ...targetResult,
           can_commit: false,
           confirmation_token: null,
           confirmation_prompt: null,
@@ -703,6 +799,35 @@ export function R3VoiceTab({
                         )}
                       </div>
 
+                      {confirmSnapshot &&
+                        (confirmSnapshot.stage === 'speaking' ||
+                          confirmSnapshot.stage === 'starting_mic' ||
+                          confirmSnapshot.stage === 'listening' ||
+                          confirmSnapshot.stage === 'unclear') && (
+                          <div className="mt-3 rounded-xl border border-amber-300 bg-white/90 px-3 py-2 text-xs text-amber-950">
+                            <div className="flex items-center justify-between gap-2 font-semibold">
+                              <span>
+                                {confirmSnapshot.stage === 'speaking'
+                                  ? t('voice.speaking')
+                                  : confirmSnapshot.stage === 'starting_mic' ||
+                                      confirmSnapshot.stage === 'listening'
+                                    ? t('voice.listeningForConfirm')
+                                    : confirmSnapshot.hint || t('voice.confirmUnclear')}
+                              </span>
+                              {confirmSnapshot.attempt > 0 && (
+                                <span className="tabular-nums text-[11px] text-amber-700">
+                                  {confirmSnapshot.attempt}/{confirmSnapshot.maxAttempts}
+                                </span>
+                              )}
+                            </div>
+                            {confirmSnapshot.lastError && (
+                              <div className="mt-1 text-[11px] text-rose-700">
+                                {confirmSnapshot.lastError}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                       <div className="mt-3.5 flex flex-wrap gap-2">
                         <Button
                           type="button"
@@ -714,6 +839,28 @@ export function R3VoiceTab({
                           <Check className="h-4 w-4" />
                           {t('voice.confirmAndSave')}
                         </Button>
+                        {speechAvailable && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={
+                              busy ||
+                              cancelling ||
+                              invalidationBlocked ||
+                              speaking ||
+                              confirmSnapshot?.stage === 'listening' ||
+                              confirmSnapshot?.stage === 'starting_mic'
+                            }
+                            onClick={() => {
+                              if (!result) return;
+                              getConfirmLifecycle().startManualListen(language);
+                            }}
+                          >
+                            <Mic className="h-4 w-4 text-[#059669]" />
+                            {t('voice.speakConfirmation')}
+                          </Button>
+                        )}
                         <Button
                           type="button"
                           variant="outline"
