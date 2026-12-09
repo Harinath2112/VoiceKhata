@@ -21,6 +21,9 @@ import {
   resolveInitialLocale,
   writePersistedLocale,
 } from '../src/contexts/LanguageContext';
+import { R3ApiError } from '../src/services/r3Api';
+import { PendingInvalidationController } from '../src/utils/pendingConfirmationGuard';
+import type { R3VoiceParseResult } from '../src/types/r3';
 
 test('validateIndianMobileInput normalizes valid Indian numbers and rejects invalid ones', () => {
   assert.deepEqual(validateIndianMobileInput('9876543210'), {
@@ -428,4 +431,100 @@ test('Phase 7 language preference isolation, precedence, and safe backend error 
   assert.ok(!srvMsg.includes('psycopg2') && srvMsg === translate('ta-IN', 'errors.serverError'));
 
   assert.equal(translateActivityAction('hi-IN', 'LOGIN_SUCCESS'), 'सफल साइन-इन');
+});
+
+test('Phase 8 PendingInvalidationController deduplicates rapid edits and fails closed on 409/network errors', async () => {
+  const makePending = (txId: string): R3VoiceParseResult => ({
+    shop_id: 10,
+    shop_context_version: 2,
+    intent: 'CREDIT',
+    confidence: 0.9,
+    language_detected: 'en-IN',
+    transcript: 'Add 500 credit to Ramesh',
+    parsed: { matched_customer_id: 1, matched_customer_name: 'Ramesh', amount_paise: 50000 },
+    assistant_reply: 'Confirm ₹500',
+    spoken_reply: 'Confirm ₹500',
+    can_commit: true,
+    confirmation_token: 'tok.sig',
+    client_tx_id: txId,
+    history_transactions: [],
+  });
+
+  const mapErr = (status: number | undefined, detail?: string) =>
+    mapBackendErrorToMessage('en-IN', status, detail);
+
+  // 1. Delayed cancellation + rapid duplicate edits deduplicate to 1 call
+  const ctrl = new PendingInvalidationController();
+  let calls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+
+  const p1 = ctrl.cancelPending(
+    makePending('tx-delay-1'),
+    10,
+    async () => {
+      calls += 1;
+      await gate;
+      return { cancelled: true, client_tx_id: 'tx-delay-1', message: 'Cancelled' };
+    },
+    mapErr,
+  );
+  assert.equal(ctrl.isCancelling(), true);
+
+  const p2 = ctrl.cancelPending(
+    makePending('tx-delay-1'),
+    10,
+    async () => {
+      calls += 1;
+      return { cancelled: true, client_tx_id: 'tx-delay-1', message: 'Cancelled' };
+    },
+    mapErr,
+  );
+  release();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(calls, 1);
+  assert.deepEqual(r1, { ok: true, error: null });
+  assert.deepEqual(r2, { ok: true, error: null });
+  assert.equal(ctrl.isCancelling(), false);
+
+  // 2. HTTP 409 (already committed or stale shop context) must NOT be treated as cancelled
+  const r409 = await ctrl.cancelPending(
+    makePending('tx-409'),
+    10,
+    async () => {
+      throw new R3ApiError(409, 'Transaction has already been committed and cannot be cancelled.');
+    },
+    mapErr,
+  );
+  assert.equal(r409.ok, false);
+  assert.ok(r409.error && r409.error.length > 0);
+
+  // 3. Non-R3ApiError / network failure fails closed
+  const rNet = await ctrl.cancelPending(
+    makePending('tx-net'),
+    10,
+    async () => {
+      throw new TypeError('Failed to fetch');
+    },
+    mapErr,
+  );
+  assert.equal(rNet.ok, false);
+  assert.equal(rNet.error, mapErr(undefined, 'Failed to fetch'));
+
+  // 4. Shop mismatch during cancellation fails closed without calling backend
+  let mismatchCalls = 0;
+  const rMismatch = await ctrl.cancelPending(
+    makePending('tx-mismatch'),
+    999, // current shop switched away from 10
+    async () => {
+      mismatchCalls += 1;
+      return { cancelled: true, client_tx_id: 'tx-mismatch', message: 'Cancelled' };
+    },
+    mapErr,
+  );
+  assert.equal(mismatchCalls, 0);
+  assert.equal(rMismatch.ok, false);
+  assert.equal(rMismatch.error, mapErr(409, 'Active shop context switched'));
 });

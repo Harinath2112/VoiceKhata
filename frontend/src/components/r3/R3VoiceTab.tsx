@@ -106,6 +106,7 @@ export function R3VoiceTab({
   const [listening, setListening] = useState(false);
   const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [invalidationBlocked, setInvalidationBlocked] = useState(false);
   const [uiState, setUiState] = useState<VoiceUiState>(
     speechAvailable ? 'Ready' : 'Microphone unavailable',
   );
@@ -116,27 +117,42 @@ export function R3VoiceTab({
 
   const micRef = useRef<{ stop: () => void; abort: () => void } | null>(null);
   const micEpochRef = useRef<number>(0);
+  const shopIdRef = useRef<number>(shopId);
+  shopIdRef.current = shopId;
+  const unmountedRef = useRef<boolean>(false);
   const parseAbortRef = useRef<AbortController | null>(null);
   const invalidationRef = useRef(new PendingInvalidationController());
 
   const ensurePendingCancelled = async (): Promise<boolean> => {
     if (!hasExecutablePending(result)) {
+      setInvalidationBlocked(false);
       return true;
     }
+    const startShopId = shopIdRef.current;
+    const startEpoch = micEpochRef.current;
+    setInvalidationBlocked(true);
     setCancelling(true);
     try {
       const outcome = await invalidationRef.current.cancelPending(
         result,
-        shopId,
+        startShopId,
         (clientTxId, confirmationToken) =>
           r3Api.cancelTransaction(
             accessToken,
             { client_tx_id: clientTxId, confirmation_token: confirmationToken },
-            { shopId, shopContextVersion },
+            { shopId: startShopId, shopContextVersion },
           ),
         mapError,
       );
+      if (
+        unmountedRef.current ||
+        shopIdRef.current !== startShopId ||
+        micEpochRef.current !== startEpoch
+      ) {
+        return false;
+      }
       if (outcome.ok) {
+        setInvalidationBlocked(false);
         setResult(null);
         setUiState('Ready');
         return true;
@@ -144,7 +160,9 @@ export function R3VoiceTab({
       setError(outcome.error ?? mapError(undefined));
       return false;
     } finally {
-      setCancelling(false);
+      if (!unmountedRef.current && shopIdRef.current === startShopId) {
+        setCancelling(false);
+      }
     }
   };
 
@@ -157,6 +175,8 @@ export function R3VoiceTab({
     parseAbortRef.current = null;
     stopSpeaking();
     setListening(false);
+    setCancelling(false);
+    setInvalidationBlocked(false);
     setTranscript('');
     setResult(null);
     setCommittedTx(null);
@@ -165,7 +185,9 @@ export function R3VoiceTab({
   }, [shopId]);
 
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
       micEpochRef.current += 1;
       micRef.current?.abort();
       parseAbortRef.current?.abort();
@@ -273,6 +295,8 @@ export function R3VoiceTab({
   const handleConfirm = async () => {
     if (
       busy ||
+      cancelling ||
+      invalidationBlocked ||
       !result ||
       !result.can_commit ||
       !result.confirmation_token ||
@@ -555,7 +579,7 @@ export function R3VoiceTab({
                           type="button"
                           size="sm"
                           loading={busy}
-                          disabled={busy || cancelling}
+                          disabled={busy || cancelling || invalidationBlocked}
                           onClick={() => void handleConfirm()}
                         >
                           <Check className="h-4 w-4" />
