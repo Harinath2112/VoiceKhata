@@ -16,7 +16,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .auth import (
+    AuthConfig,
+    AuthService,
+    OtpDeliveryProvider,
+    SimulatedDevOtpProvider,
+    UnconfiguredProductionOtpProvider,
+    create_auth_router,
+    create_r3_shop_router,
+    get_auth_config,
+)
 from .database import Database
+from .db.config import DatabaseConfig, get_database_config
+from .db.session import create_db_engine, create_session_factory
 from .ledger_service import DuplicateCustomerError, LedgerService, NotFoundError
 from .models import VoiceIntent, paise_to_rupees_str
 from .reminder_service import ReminderService
@@ -55,8 +67,52 @@ def create_app(
     db_path: Optional[str] = None,
     shop_name: Optional[str] = None,
     seed_demo: Optional[bool] = None,
+    r3_sqlite_path: Optional[str] = None,
+    auth_config: Optional[AuthConfig] = None,
+    otp_provider: Optional[OtpDeliveryProvider] = None,
 ) -> FastAPI:
     """Build and configure the FastAPI app (factory supports isolated testing)."""
+    resolved_auth = auth_config or get_auth_config()
+    resolved_r3_db = get_database_config(
+        env=resolved_auth.env,
+        sqlite_path=r3_sqlite_path,
+        seed_demo=False,
+    )
+    r3_engine = create_db_engine(resolved_r3_db)
+    r3_session_factory = create_session_factory(r3_engine)
+
+    if resolved_r3_db.is_sqlite:
+        from alembic import command as alembic_command
+        from alembic.config import Config as AlembicConfig
+        from sqlalchemy import inspect
+
+        if "alembic_version" not in inspect(r3_engine).get_table_names():
+            alembic_cfg = AlembicConfig(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+            alembic_cfg.set_main_option("sqlalchemy.url", resolved_r3_db.database_url)
+            alembic_command.upgrade(alembic_cfg, "head")
+
+    resolved_otp_provider: OtpDeliveryProvider
+    if otp_provider is not None:
+        resolved_otp_provider = otp_provider
+    elif resolved_auth.env == "production" or not resolved_auth.allow_simulated_otp:
+        resolved_otp_provider = UnconfiguredProductionOtpProvider()
+    else:
+        inbox_path = (
+            resolved_auth.dev_otp_inbox_path
+            if resolved_auth.env == "development" and resolved_auth.dev_otp_inbox_enabled
+            else None
+        )
+        resolved_otp_provider = SimulatedDevOtpProvider(
+            expose_preview=False,
+            inbox_path=inbox_path,
+        )
+
+    auth_service = AuthService(
+        config=resolved_auth,
+        session_factory=r3_session_factory,
+        otp_provider=resolved_otp_provider,
+    )
+
     resolved_shop_name = shop_name or os.getenv("VOICEKHATA_SHOP_NAME", "Sri Lakshmi Kirana Store")
     resolved_seed = (
         seed_demo
@@ -64,11 +120,14 @@ def create_app(
         else os.getenv("VOICEKHATA_SEED_DEMO", "true").lower() in {"1", "true", "yes"}
     )
 
-    db = Database(db_path=db_path)
-    ledger = LedgerService(db=db)
-    reminders = ReminderService(db=db, shop_name=resolved_shop_name)
+    legacy_enabled = resolved_auth.legacy_routes_enabled and resolved_auth.env != "production"
+    db = Database(db_path=db_path) if legacy_enabled else None
+    ledger = LedgerService(db=db) if db is not None else None
+    reminders = ReminderService(db=db, shop_name=resolved_shop_name) if db is not None else None
 
     def _initialize_db() -> None:
+        if db is None:
+            return
         db.init_schema()
         if resolved_seed:
             db.seed_demo_data_if_empty()
@@ -81,7 +140,7 @@ def create_app(
     app = FastAPI(
         title="VoiceKhata API",
         description="Voice-first digital credit ledger for Indian kirana shops.",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
 
@@ -90,150 +149,173 @@ def create_app(
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=list(resolved_auth.allowed_origins),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
+    app.include_router(
+        create_auth_router(
+            auth_service=auth_service,
+            config=resolved_auth,
+            session_factory=r3_session_factory,
+        )
+    )
+    app.include_router(
+        create_r3_shop_router(
+            config=resolved_auth,
+            session_factory=r3_session_factory,
+        )
+    )
+
     @app.get("/api/health", response_model=HealthOut)
     def health() -> HealthOut:
-        customers_count, tx_count = ledger.get_counts()
+        if ledger is not None and db is not None:
+            customers_count, tx_count = ledger.get_counts()
+            return HealthOut(
+                status="ok",
+                shop_name=resolved_shop_name,
+                db_path=db.db_path if resolved_auth.env != "production" else "redacted",
+                customers_count=customers_count,
+                transactions_count=tx_count,
+            )
         return HealthOut(
             status="ok",
-            shop_name=resolved_shop_name,
-            db_path=db.db_path,
-            customers_count=customers_count,
-            transactions_count=tx_count,
+            shop_name="VoiceKhata",
+            db_path="redacted",
+            customers_count=0,
+            transactions_count=0,
         )
 
-    @app.get("/api/dashboard", response_model=DashboardSummary)
-    def get_dashboard() -> DashboardSummary:
-        return ledger.get_dashboard_summary(shop_name=resolved_shop_name)
+    if legacy_enabled and ledger is not None and reminders is not None:
+        @app.get("/api/dashboard", response_model=DashboardSummary)
+        def get_dashboard() -> DashboardSummary:
+            return ledger.get_dashboard_summary(shop_name=resolved_shop_name)
 
-    @app.patch("/api/settings", response_model=ShopSettingsOut)
-    def update_settings(payload: ShopSettingsUpdate) -> ShopSettingsOut:
-        saved = ledger.set_shop_name(payload.shop_name)
-        return ShopSettingsOut(shop_name=saved)
+        @app.patch("/api/settings", response_model=ShopSettingsOut)
+        def update_settings(payload: ShopSettingsUpdate) -> ShopSettingsOut:
+            saved = ledger.set_shop_name(payload.shop_name)
+            return ShopSettingsOut(shop_name=saved)
 
-    @app.get("/api/customers", response_model=list[CustomerOut])
-    def list_customers(
-        q: Optional[str] = Query(default=None, description="Search by name or phone"),
-        due_only: bool = Query(default=False, description="Only customers with balance > 0"),
-    ) -> list[CustomerOut]:
-        return ledger.list_customers(query=q, due_only=due_only)
+        @app.get("/api/customers", response_model=list[CustomerOut])
+        def list_customers(
+            q: Optional[str] = Query(default=None, description="Search by name or phone"),
+            due_only: bool = Query(default=False, description="Only customers with balance > 0"),
+        ) -> list[CustomerOut]:
+            return ledger.list_customers(query=q, due_only=due_only)
 
-    @app.post(
-        "/api/customers",
-        response_model=CustomerOut,
-        status_code=status.HTTP_201_CREATED,
-    )
-    def create_customer(payload: CustomerCreate) -> CustomerOut:
-        try:
-            return ledger.create_customer(payload)
-        except DuplicateCustomerError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    @app.get("/api/customers/{customer_id}", response_model=CustomerDetailOut)
-    def get_customer_detail(customer_id: int) -> CustomerDetailOut:
-        try:
-            return ledger.get_customer_detail(customer_id)
-        except NotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.patch("/api/customers/{customer_id}", response_model=CustomerOut)
-    def update_customer(customer_id: int, payload: CustomerUpdate) -> CustomerOut:
-        try:
-            return ledger.update_customer(customer_id, payload)
-        except NotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.delete("/api/customers/{customer_id}", response_model=DeleteCustomerOut)
-    def delete_customer(customer_id: int) -> DeleteCustomerOut:
-        try:
-            return ledger.delete_customer(customer_id)
-        except NotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.get("/api/transactions", response_model=list[TransactionOut])
-    def list_transactions(
-        limit: int = Query(default=50, ge=1, le=200),
-        customer_id: Optional[int] = Query(default=None, ge=1),
-    ) -> list[TransactionOut]:
-        return ledger.list_transactions(limit=limit, customer_id=customer_id)
-
-    @app.post(
-        "/api/transactions",
-        response_model=TransactionOut,
-        status_code=status.HTTP_201_CREATED,
-    )
-    def create_transaction(payload: TransactionCreate) -> JSONResponse | TransactionOut:
-        try:
-            result = ledger.commit_transaction(payload)
-        except NotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        if result.duplicate_prevented:
-            return JSONResponse(status_code=status.HTTP_200_OK, content=result.model_dump(mode="json"))
-        return result
-
-    @app.post("/api/voice/parse", response_model=VoiceParseResponse)
-    def parse_voice(payload: VoiceParseRequest) -> VoiceParseResponse:
-        rows = ledger.get_all_customer_rows()
-        summary = ledger.get_dashboard_summary(shop_name=resolved_shop_name)
-        resp = parse_voice_transcript(
-            transcript=payload.transcript,
-            language=payload.language,
-            customer_rows=rows,
-            dashboard_summary=summary,
+        @app.post(
+            "/api/customers",
+            response_model=CustomerOut,
+            status_code=status.HTTP_201_CREATED,
         )
-        if (
-            resp.intent == VoiceIntent.TRANSACTION_HISTORY
-            and resp.parsed.matched_customer_id is not None
-        ):
-            txs = ledger.list_transactions(
-                limit=5, customer_id=resp.parsed.matched_customer_id
+        def create_customer(payload: CustomerCreate) -> CustomerOut:
+            try:
+                return ledger.create_customer(payload)
+            except DuplicateCustomerError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        @app.get("/api/customers/{customer_id}", response_model=CustomerDetailOut)
+        def get_customer_detail(customer_id: int) -> CustomerDetailOut:
+            try:
+                return ledger.get_customer_detail(customer_id)
+            except NotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        @app.patch("/api/customers/{customer_id}", response_model=CustomerOut)
+        def update_customer(customer_id: int, payload: CustomerUpdate) -> CustomerOut:
+            try:
+                return ledger.update_customer(customer_id, payload)
+            except NotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        @app.delete("/api/customers/{customer_id}", response_model=DeleteCustomerOut)
+        def delete_customer(customer_id: int) -> DeleteCustomerOut:
+            try:
+                return ledger.delete_customer(customer_id)
+            except NotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        @app.get("/api/transactions", response_model=list[TransactionOut])
+        def list_transactions(
+            limit: int = Query(default=50, ge=1, le=200),
+            customer_id: Optional[int] = Query(default=None, ge=1),
+        ) -> list[TransactionOut]:
+            return ledger.list_transactions(limit=limit, customer_id=customer_id)
+
+        @app.post(
+            "/api/transactions",
+            response_model=TransactionOut,
+            status_code=status.HTTP_201_CREATED,
+        )
+        def create_transaction(payload: TransactionCreate) -> JSONResponse | TransactionOut:
+            try:
+                result = ledger.commit_transaction(payload)
+            except NotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            if result.duplicate_prevented:
+                return JSONResponse(status_code=status.HTTP_200_OK, content=result.model_dump(mode="json"))
+            return result
+
+        @app.post("/api/voice/parse", response_model=VoiceParseResponse)
+        def parse_voice(payload: VoiceParseRequest) -> VoiceParseResponse:
+            rows = ledger.get_all_customer_rows()
+            summary = ledger.get_dashboard_summary(shop_name=resolved_shop_name)
+            resp = parse_voice_transcript(
+                transcript=payload.transcript,
+                language=payload.language,
+                customer_rows=rows,
+                dashboard_summary=summary,
             )
-            resp.recent_transactions = txs
-            cust = resp.parsed.customer_name or "Customer"
-            bal = resp.parsed.current_balance_display or "₹0"
-            if txs:
-                latest = txs[0]
-                if payload.language == "hi-IN":
-                    resp.tts_prompt = (
-                        f"{cust} के {len(txs)} हालिया लेनदेन: अंतिम {latest.tx_type.lower()} "
-                        f"{paise_to_rupees_str(latest.amount_paise)} रुपये। वर्तमान बकाया {paise_to_rupees_str(resp.parsed.current_balance_paise or 0)} रुपये।"
-                    )
-                elif payload.language == "te-IN":
-                    resp.tts_prompt = (
-                        f"{cust} చివరి {len(txs)} లావాదేవీలు: తాజా {latest.tx_type.lower()} "
-                        f"{paise_to_rupees_str(latest.amount_paise)} రూపాయలు. ప్రస్తుత బాకీ {paise_to_rupees_str(resp.parsed.current_balance_paise or 0)} రూపాయలు."
-                    )
+            if (
+                resp.intent == VoiceIntent.TRANSACTION_HISTORY
+                and resp.parsed.matched_customer_id is not None
+            ):
+                txs = ledger.list_transactions(
+                    limit=5, customer_id=resp.parsed.matched_customer_id
+                )
+                resp.recent_transactions = txs
+                cust = resp.parsed.customer_name or "Customer"
+                bal = resp.parsed.current_balance_display or "₹0"
+                if txs:
+                    latest = txs[0]
+                    if payload.language == "hi-IN":
+                        resp.tts_prompt = (
+                            f"{cust} के {len(txs)} हालिया लेनदेन: अंतिम {latest.tx_type.lower()} "
+                            f"{paise_to_rupees_str(latest.amount_paise)} रुपये। वर्तमान बकाया {paise_to_rupees_str(resp.parsed.current_balance_paise or 0)} रुपये।"
+                        )
+                    elif payload.language == "te-IN":
+                        resp.tts_prompt = (
+                            f"{cust} చివరి {len(txs)} లావాదేవీలు: తాజా {latest.tx_type.lower()} "
+                            f"{paise_to_rupees_str(latest.amount_paise)} రూపాయలు. ప్రస్తుత బాకీ {paise_to_rupees_str(resp.parsed.current_balance_paise or 0)} రూపాయలు."
+                        )
+                    else:
+                        resp.tts_prompt = (
+                            f"{cust} has {len(txs)} recent transaction{'s' if len(txs) != 1 else ''}. "
+                            f"Latest: {latest.tx_type.lower()} {latest.amount_display}. "
+                            f"Current balance is {bal}."
+                        )
                 else:
-                    resp.tts_prompt = (
-                        f"{cust} has {len(txs)} recent transaction{'s' if len(txs) != 1 else ''}. "
-                        f"Latest: {latest.tx_type.lower()} {latest.amount_display}. "
-                        f"Current balance is {bal}."
-                    )
-            else:
-                resp.tts_prompt = f"{cust} has no transactions recorded yet. Balance is {bal}."
-        return resp
+                    resp.tts_prompt = f"{cust} has no transactions recorded yet. Balance is {bal}."
+            return resp
 
-    @app.post("/api/reminders/preview", response_model=ReminderBatchOut)
-    def preview_reminders(payload: ReminderPreviewRequest) -> ReminderBatchOut:
-        return reminders.generate_previews(payload)
+        @app.post("/api/reminders/preview", response_model=ReminderBatchOut)
+        def preview_reminders(payload: ReminderPreviewRequest) -> ReminderBatchOut:
+            return reminders.generate_previews(payload)
 
-    @app.post("/api/reminders/simulate-send", response_model=ReminderBatchOut)
-    def simulate_send_reminders(payload: ReminderPreviewRequest) -> ReminderBatchOut:
-        return reminders.log_simulated_dispatch(payload)
+        @app.post("/api/reminders/simulate-send", response_model=ReminderBatchOut)
+        def simulate_send_reminders(payload: ReminderPreviewRequest) -> ReminderBatchOut:
+            return reminders.log_simulated_dispatch(payload)
 
-    @app.get("/api/reminders/logs", response_model=list[ReminderLogOut])
-    def list_reminder_logs(limit: int = Query(default=25, ge=1, le=100)) -> list[ReminderLogOut]:
-        return reminders.list_logs(limit=limit)
+        @app.get("/api/reminders/logs", response_model=list[ReminderLogOut])
+        def list_reminder_logs(limit: int = Query(default=25, ge=1, le=100)) -> list[ReminderLogOut]:
+            return reminders.list_logs(limit=limit)
 
     @app.get("/api/tts/status", response_model=TtsStatusOut)
     def tts_status() -> TtsStatusOut:

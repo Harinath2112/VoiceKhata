@@ -1,0 +1,218 @@
+"""Live PostgreSQL integration & concurrency test suite for VoiceKhata Round 3.
+
+Executed when `VOICEKHATA_RUN_PG_TESTS=1` and `DATABASE_URL` points to PostgreSQL.
+Never silently falls back to SQLite.
+"""
+
+from __future__ import annotations
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+from sqlalchemy import inspect, select, text
+from sqlalchemy.exc import IntegrityError
+
+from backend.auth.config import get_auth_config
+from backend.auth.otp_provider import SimulatedDevOtpProvider
+from backend.database import Database as LegacyDatabase
+from backend.db.config import get_database_config
+from backend.db.legacy_migration import migrate_legacy_database
+from backend.db.models import (
+    AuthSession,
+    Customer,
+    LedgerTransaction,
+    OtpChallenge,
+    Shop,
+    ShopMembership,
+    User,
+)
+from backend.db.session import create_db_engine, create_session_factory, session_scope
+from backend.main import create_app
+
+RUN_PG = os.getenv("VOICEKHATA_RUN_PG_TESTS", "0") == "1"
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.skipif(not RUN_PG, reason="Set VOICEKHATA_RUN_PG_TESTS=1 with PostgreSQL DATABASE_URL"),
+]
+
+
+def _pg_config():
+    cfg = get_database_config(env="test", database_url=os.getenv("DATABASE_URL", ""))
+    assert cfg.is_postgresql, "PostgreSQL integration tests require a PostgreSQL DATABASE_URL."
+    assert not cfg.is_sqlite
+    return cfg
+
+
+def test_postgres_connection_dialect_and_alembic_cycle():
+    import psycopg  # noqa: F401
+
+    cfg = _pg_config()
+    engine = create_db_engine(cfg)
+    assert engine.dialect.name == "postgresql"
+
+    with engine.connect() as conn:
+        ver = conn.execute(text("SELECT version()")).scalar_one()
+        assert "PostgreSQL" in ver
+
+    acfg = Config("alembic.ini")
+    acfg.set_main_option("sqlalchemy.url", cfg.database_url)
+    command.downgrade(acfg, "base")
+    command.upgrade(acfg, "head")
+    command.upgrade(acfg, "head")  # idempotent repeat
+
+    tables = set(inspect(engine).get_table_names())
+    assert {
+        "users",
+        "otp_challenges",
+        "auth_sessions",
+        "shops",
+        "shop_memberships",
+        "customers",
+        "customer_consents",
+        "transactions",
+        "reminder_jobs",
+        "reminder_delivery_logs",
+        "audit_events",
+    }.issubset(tables)
+
+
+def test_postgres_constraints_composite_fks_and_rollback():
+    cfg = _pg_config()
+    engine = create_db_engine(cfg)
+    factory = create_session_factory(engine)
+
+    with session_scope(factory) as s:
+        s1 = Shop(name="PG Shop 1")
+        s2 = Shop(name="PG Shop 2")
+        s.add_all([s1, s2])
+        s.flush()
+        c1 = Customer(shop_id=s1.id, name="Cust A", normalized_name="cust a")
+        c2 = Customer(shop_id=s2.id, name="Cust B", normalized_name="cust b")
+        s.add_all([c1, c2])
+        s.flush()
+        s1_id, c1_id, c2_id = s1.id, c1.id, c2.id
+
+    # Cross-shop customer FK rejected by PostgreSQL
+    with pytest.raises(IntegrityError):
+        with session_scope(factory) as s:
+            s.add(
+                LedgerTransaction(
+                    shop_id=s1_id,
+                    customer_id=c2_id,
+                    client_tx_id="pg-cross-1",
+                    tx_type="CREDIT",
+                    amount_paise=1000,
+                    source="manual",
+                )
+            )
+
+    # Transaction rollback leaves no rows
+    with pytest.raises(RuntimeError):
+        with session_scope(factory) as s:
+            s.add(
+                LedgerTransaction(
+                    shop_id=s1_id,
+                    customer_id=c1_id,
+                    client_tx_id="pg-rollback-1",
+                    tx_type="CREDIT",
+                    amount_paise=1000,
+                    source="manual",
+                )
+            )
+            raise RuntimeError("force rollback")
+
+    with session_scope(factory) as s:
+        assert s.scalar(select(LedgerTransaction).where(LedgerTransaction.client_tx_id == "pg-rollback-1")) is None
+
+
+def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
+    cfg = _pg_config()
+    engine = create_db_engine(cfg)
+    factory = create_session_factory(engine)
+    auth_cfg = get_auth_config(
+        env="test",
+        auth_secret="pg-test-auth-secret-with-at-least-32-chars-1234",
+        otp_secret="pg-test-otp-secret-with-at-least-32-chars-5678",
+        refresh_secret="pg-test-refresh-secret-with-at-least-32-chars-9",
+        allow_simulated_otp=True,
+        legacy_routes_enabled=False,
+    )
+    provider = SimulatedDevOtpProvider(expose_preview=False)
+    app = create_app(seed_demo=False, auth_config=auth_cfg, otp_provider=provider)
+    client = TestClient(app)
+
+    req = client.post(
+        "/api/auth/register/request-otp",
+        json={
+            "shop_name": "PG Kirana",
+            "location": "Hyderabad",
+            "phone": "9849012345",
+            "preferred_language": "te-IN",
+            "terms_accepted": True,
+        },
+    )
+    assert req.status_code == 200
+    cid = req.json()["challenge_id"]
+    otp = provider.get_latest_for_test("+919849012345", "REGISTER")
+    assert otp is not None
+
+    # Concurrent OTP registration on PostgreSQL
+    def _verify():
+        with TestClient(app) as c:
+            return c.post(
+                "/api/auth/register/verify-otp",
+                json={"challenge_id": cid, "phone": "+919849012345", "otp": otp},
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        resps = list(pool.map(lambda _: _verify(), range(2)))
+
+    assert sorted(r.status_code for r in resps) == [201, 400]
+    winner = next(r for r in resps if r.status_code == 201)
+    old_refresh = winner.cookies.get(auth_cfg.refresh_cookie_name)
+    assert old_refresh is not None
+    shop_id = winner.json()["active_shop_id"]
+
+    # Concurrent refresh on PostgreSQL
+    def _refresh():
+        with TestClient(app) as c:
+            return c.post(
+                "/api/auth/refresh",
+                cookies={auth_cfg.refresh_cookie_name: old_refresh},
+                headers={"Origin": "http://127.0.0.1:3000"},
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ref_resps = list(pool.map(lambda _: _refresh(), range(2)))
+    assert sorted(r.status_code for r in ref_resps) in ([200, 401], [200, 409])
+    winner_ref = next(r for r in ref_resps if r.status_code == 200)
+    winner_access = winner_ref.json()["access_token"]
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {winner_access}"}).status_code == 200
+
+    # Replay detection on PostgreSQL revokes the family
+    replay = client.post(
+        "/api/auth/refresh",
+        cookies={auth_cfg.refresh_cookie_name: old_refresh},
+        headers={"Origin": "http://127.0.0.1:3000"},
+    )
+    assert replay.status_code == 401
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {winner_access}"}).status_code == 401
+
+    # Legacy SQLite -> PostgreSQL migration & reconciliation
+    legacy_path = tmp_path / "pg_legacy.db"
+    ldb = LegacyDatabase(str(legacy_path))
+    ldb.init_schema()
+    ldb.seed_demo_data_if_empty()
+    summary = migrate_legacy_database(
+        source_db_path=legacy_path,
+        session_factory=factory,
+        target_shop_id=shop_id,
+    )
+    assert summary.reconciled is True
+    assert summary.imported_customers == 5
+    assert summary.imported_transactions == 8

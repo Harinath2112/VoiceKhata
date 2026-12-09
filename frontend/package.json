@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "node tests/run-confirmation-tests.mjs"
+    "test": "node tests/run-confirmation-tests.mjs && node tests/run-auth-tests.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.460.0",

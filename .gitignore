@@ -23,6 +23,11 @@ frontend/dist/
 .env
 .env.local
 
+# Local audit, dev tools & dev OTP inbox
+/.audit/
+/.tools/
+.audit/dev_otp_inbox.json
+
 # OS / IDE
 .DS_Store
 Thumbs.db
