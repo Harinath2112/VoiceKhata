@@ -222,6 +222,12 @@ export const en: TranslationDictionary = {
     selectCustomerPrompt: 'Multiple matching customers found. Select the intended customer:',
     retryMic: 'Retry Mic',
     editTranscriptHint: 'You can edit the transcript above and re-run to get a fresh preview.',
+    speaking: 'Speaking',
+    muteSpoken: 'Mute Voice',
+    unmuteSpoken: 'Voice Replies On',
+    replayResponse: 'Replay',
+    stopSpeaking: 'Stop Audio',
+    spokenUnavailable: 'Spoken audio unavailable on this device; text response shown.',
   },
   reminders: {
     title: 'Payment Reminders',

@@ -584,6 +584,8 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert pg_voice_fresh.status_code == 200
         pv_fresh = pg_voice_fresh.json()
         assert pv_fresh["can_commit"] is True
+        assert "ரூபாய்" in pv_fresh["spoken_reply"]
+        assert "₹" not in pv_fresh["spoken_reply"]
         pg_v_commit = client_a.post(
             "/api/r3/transactions",
             headers=headers_a,

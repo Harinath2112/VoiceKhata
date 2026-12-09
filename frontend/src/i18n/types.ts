@@ -224,6 +224,12 @@ export interface TranslationDictionary {
     selectCustomerPrompt: string;
     retryMic: string;
     editTranscriptHint: string;
+    speaking: string;
+    muteSpoken: string;
+    unmuteSpoken: string;
+    replayResponse: string;
+    stopSpeaking: string;
+    spokenUnavailable: string;
   };
   reminders: {
     title: string;

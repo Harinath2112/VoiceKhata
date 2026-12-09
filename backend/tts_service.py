@@ -12,6 +12,7 @@ import re
 import shutil
 import struct
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -21,6 +22,10 @@ _LANGUAGE_VOICE_MAP = {
     "te": "te",
     "hi-in": "hi",
     "hi": "hi",
+    "ta-in": "ta",
+    "ta": "ta",
+    "kn-in": "kn",
+    "kn": "kn",
     "en-in": "en",
     "en-us": "en",
     "en-gb": "en",
@@ -30,15 +35,23 @@ _LANGUAGE_VOICE_MAP = {
 _RUPEE_WORD_MAP = {
     "te": "రూపాయలు",
     "hi": "रुपये",
+    "ta": "ரூபாய்",
+    "kn": "ರೂಪಾಯಿ",
     "en": "rupees",
 }
 
 _MAX_TTS_CHARS = 600
 _TTS_TIMEOUT_SECONDS = 8
+_TTS_MAX_CONCURRENT = 4
+_TTS_SEMAPHORE = threading.BoundedSemaphore(_TTS_MAX_CONCURRENT)
 
 
 class TtsUnavailableError(RuntimeError):
     """Raised when eSpeak NG binary or voice data is not installed."""
+
+
+class TtsBusyError(RuntimeError):
+    """Raised when concurrent TTS synthesis capacity is temporarily saturated."""
 
 
 class TtsSynthesisError(RuntimeError):
@@ -98,12 +111,11 @@ def resolve_espeak_installation() -> Optional[EspeakInstallation]:
 
 
 def map_language_to_voice(language: Optional[str]) -> str:
-    """Normalize BCP-47 language code to an eSpeak NG voice identifier."""
-    normalized = (language or "te-IN").strip().lower()
+    """Normalize BCP-47 language code to an explicit eSpeak NG voice identifier."""
+    normalized = (language or "en-IN").strip().lower().replace("_", "-")
     if normalized in _LANGUAGE_VOICE_MAP:
         return _LANGUAGE_VOICE_MAP[normalized]
-    prefix = normalized.split("-")[0]
-    return _LANGUAGE_VOICE_MAP.get(prefix, "en")
+    raise ValueError(f"Unsupported TTS language: {language!r}")
 
 
 def prepare_tts_text(text: str, voice: str) -> str:
@@ -151,16 +163,12 @@ def get_tts_status() -> dict[str, object]:
     return {
         "available": True,
         "engine": "espeak-ng",
-        "voices": ["te", "hi", "en"],
+        "voices": ["te", "hi", "ta", "kn", "en"],
     }
 
 
 def synthesize_wav(text: str, language: str = "te-IN") -> tuple[bytes, str]:
     """Synthesize UTF-8 text into valid PCM WAV bytes using local eSpeak NG."""
-    installation = resolve_espeak_installation()
-    if installation is None:
-        raise TtsUnavailableError("Local eSpeak NG speech engine is not available.")
-
     voice = map_language_to_voice(language)
     prepared = prepare_tts_text(text, voice)
     if not prepared:
@@ -168,25 +176,35 @@ def synthesize_wav(text: str, language: str = "te-IN") -> tuple[bytes, str]:
     if len(prepared) > _MAX_TTS_CHARS:
         prepared = prepared[:_MAX_TTS_CHARS]
 
+    installation = resolve_espeak_installation()
+    if installation is None:
+        raise TtsUnavailableError("Local eSpeak NG speech engine is not available.")
+
     cmd = [installation.executable]
     if installation.data_root:
         cmd.append(f"--path={installation.data_root}")
     cmd.extend(["-v", voice, "-s", "150", "--stdout", "--stdin"])
 
+    if not _TTS_SEMAPHORE.acquire(timeout=2.0):
+        raise TtsBusyError("Speech synthesis service is busy. Please try again.")
     try:
-        proc = subprocess.run(
-            cmd,
-            input=prepared.encode("utf-8"),
-            capture_output=True,
-            timeout=_TTS_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise TtsSynthesisError(f"Failed to execute eSpeak NG: {exc}") from exc
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=prepared.encode("utf-8"),
+                capture_output=True,
+                timeout=_TTS_TIMEOUT_SECONDS,
+                check=False,
+                shell=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise TtsSynthesisError(f"Failed to execute eSpeak NG: {exc}") from exc
 
-    if proc.returncode != 0:
-        err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise TtsSynthesisError(f"eSpeak NG exited with code {proc.returncode}: {err_msg}")
+        if proc.returncode != 0:
+            err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise TtsSynthesisError(f"eSpeak NG exited with code {proc.returncode}: {err_msg}")
 
-    wav_bytes = _patch_streaming_wav_sizes(proc.stdout)
-    return wav_bytes, voice
+        wav_bytes = _patch_streaming_wav_sizes(proc.stdout)
+        return wav_bytes, voice
+    finally:
+        _TTS_SEMAPHORE.release()

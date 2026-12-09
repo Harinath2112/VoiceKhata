@@ -58,6 +58,7 @@ from .confirmation import (
     verify_confirmation_token,
     verify_confirmation_token_for_cancel,
 )
+from .speech_responses import build_spoken_response
 from .schemas import (
     R3ConsentUpdate,
     R3CustomerCreate,
@@ -1175,6 +1176,8 @@ class R3BusinessService:
             history_txs: list[R3TransactionOut] = []
 
             matched_id = resp.parsed.matched_customer_id
+            reply_lang = payload.language
+            matched_name = resp.parsed.customer_name or "Customer"
             if matched_id is None and resp.intent in (VoiceIntent.CREDIT, VoiceIntent.PAYMENT):
                 can_commit = False
                 confirmation_prompt = None
@@ -1194,10 +1197,12 @@ class R3BusinessService:
                 if tx_kind == "PAYMENT" and amount_paise > bal:
                     can_commit = False
                     confirmation_prompt = None
-                    matched_name = resp.parsed.customer_name or "Customer"
-                    assistant_reply = (
-                        f"Repayment {format_inr(amount_paise)} exceeds {matched_name}'s "
-                        f"outstanding balance of {format_inr(bal)}."
+                    assistant_reply = build_spoken_response(
+                        "overpayment",
+                        reply_lang,
+                        customer_name=matched_name,
+                        amount_paise=amount_paise,
+                        balance_paise=bal,
                     )
                     spoken_reply = assistant_reply
                 else:
@@ -1216,8 +1221,33 @@ class R3BusinessService:
                         expected_balance_paise=bal,
                         ttl_seconds=self.confirmation_ttl_seconds,
                     )
-
-            if resp.intent == VoiceIntent.TRANSACTION_HISTORY and matched_id is not None:
+                    preview_event = "credit_preview" if tx_kind == "CREDIT" else "payment_preview"
+                    spoken_reply = build_spoken_response(
+                        preview_event,
+                        reply_lang,
+                        customer_name=matched_name,
+                        amount_paise=amount_paise,
+                        balance_paise=bal,
+                    )
+                    assistant_reply = spoken_reply
+                    confirmation_prompt = spoken_reply
+            elif resp.intent == VoiceIntent.BALANCE_QUERY and matched_id is not None:
+                spoken_reply = build_spoken_response(
+                    "customer_balance",
+                    reply_lang,
+                    customer_name=matched_name,
+                    balance_paise=current_bal or 0,
+                )
+                assistant_reply = spoken_reply
+            elif resp.intent == VoiceIntent.SHOP_SUMMARY:
+                spoken_reply = build_spoken_response(
+                    "shop_summary",
+                    reply_lang,
+                    balance_paise=summary.total_outstanding_paise,
+                    count=summary.customers_with_dues_count,
+                )
+                assistant_reply = spoken_reply
+            elif resp.intent == VoiceIntent.TRANSACTION_HISTORY and matched_id is not None:
                 txs = session.scalars(
                     select(LedgerTransaction)
                     .where(
@@ -1227,8 +1257,41 @@ class R3BusinessService:
                     .order_by(desc(LedgerTransaction.created_at), desc(LedgerTransaction.id))
                     .limit(5)
                 ).all()
-                matched_name = resp.parsed.customer_name or "Customer"
                 history_txs = [self._to_tx_out(t, customer_name=matched_name) for t in txs]
+                spoken_reply = build_spoken_response(
+                    "transaction_history",
+                    reply_lang,
+                    customer_name=matched_name,
+                    balance_paise=current_bal or 0,
+                    count=len(history_txs),
+                )
+                assistant_reply = spoken_reply
+            elif resp.needs_disambiguation:
+                spoken_reply = build_spoken_response(
+                    "multiple_customers",
+                    reply_lang,
+                    customer_name=matched_name,
+                )
+                assistant_reply = spoken_reply
+            elif resp.intent in (VoiceIntent.CREDIT, VoiceIntent.PAYMENT) and matched_id is None:
+                if resp.parsed.amount_paise is None:
+                    spoken_reply = build_spoken_response("missing_amount", reply_lang)
+                else:
+                    spoken_reply = build_spoken_response(
+                        "unknown_customer",
+                        reply_lang,
+                        customer_name=matched_name,
+                    )
+                assistant_reply = spoken_reply
+            elif resp.intent in (VoiceIntent.CREDIT, VoiceIntent.PAYMENT) and (resp.parsed.amount_paise is None or resp.parsed.amount_paise <= 0):
+                spoken_reply = build_spoken_response("missing_amount", reply_lang)
+                assistant_reply = spoken_reply
+            elif resp.intent == VoiceIntent.CANCEL:
+                spoken_reply = build_spoken_response("cancelled", reply_lang)
+                assistant_reply = spoken_reply
+            elif resp.intent == VoiceIntent.UNKNOWN:
+                spoken_reply = build_spoken_response("ambiguous_command", reply_lang)
+                assistant_reply = spoken_reply
 
             return R3VoiceParseOut(
                 shop_id=ctx.shop_id,

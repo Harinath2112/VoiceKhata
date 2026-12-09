@@ -222,6 +222,12 @@ export const kn: TranslationDictionary = {
     selectCustomerPrompt: 'ಹೊಂದಾಣಿಕೆಯಾಗುವ ಒಂದಕ್ಕಿಂತ ಹೆಚ್ಚು ಗ್ರಾಹಕರು ಕಂಡುಬಂದಿದ್ದಾರೆ. ಸರಿಯಾದ ಗ್ರಾಹಕರನ್ನು ಆಯ್ಕೆಮಾಡಿ:',
     retryMic: 'ಮತ್ತೆ ಮಾತನಾಡಿ',
     editTranscriptHint: 'ನೀವು ಮೇಲಿನ ಪಠ್ಯವನ್ನು ತಿದ್ದಿ ಹೊಸ ಪೂರ್ವವೀಕ್ಷಣೆ ಪಡೆಯಬಹುದು.',
+    speaking: 'ಮಾತನಾಡುತ್ತಿದೆ',
+    muteSpoken: 'ಧ್ವನಿ ಮ್ಯೂಟ್',
+    unmuteSpoken: 'ಧ್ವನಿ ಉತ್ತರ ಆನ್',
+    replayResponse: 'ಮತ್ತೆ ಕೇಳಿ',
+    stopSpeaking: 'ಆಡಿಯೋ ನಿಲ್ಲಿಸಿ',
+    spokenUnavailable: 'ಈ ಸಾಧನದಲ್ಲಿ ಧ್ವನಿ ಲಭ್ಯವಿಲ್ಲ; ಪಠ್ಯ ಉತ್ತರ ತೋರಿಸಲಾಗಿದೆ.',
   },
   reminders: {
     title: 'ಪಾವತಿ ಜ್ಞಾಪನೆಗಳು',

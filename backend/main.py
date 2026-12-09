@@ -56,6 +56,7 @@ from .schemas import (
     VoiceParseResponse,
 )
 from .tts_service import (
+    TtsBusyError,
     TtsSynthesisError,
     TtsUnavailableError,
     get_tts_status,
@@ -353,28 +354,30 @@ def create_app(
         def list_reminder_logs(limit: int = Query(default=25, ge=1, le=100)) -> list[ReminderLogOut]:
             return reminders.list_logs(limit=limit)
 
-    @app.get("/api/tts/status", response_model=TtsStatusOut)
-    def tts_status() -> TtsStatusOut:
-        return TtsStatusOut(**get_tts_status())
+        @app.get("/api/tts/status", response_model=TtsStatusOut)
+        def tts_status() -> TtsStatusOut:
+            return TtsStatusOut(**get_tts_status())
 
-    @app.post("/api/tts")
-    def synthesize_tts_audio(payload: TtsSynthesisRequest) -> Response:
-        try:
-            wav_bytes, voice = synthesize_wav(payload.text, payload.language)
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-        except TtsUnavailableError as exc:
-            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-        except TtsSynthesisError as exc:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
-        return Response(
-            content=wav_bytes,
-            media_type="audio/wav",
-            headers={
-                "Cache-Control": "no-store",
-                "X-VoiceKhata-TTS-Voice": voice,
-            },
-        )
+        @app.post("/api/tts")
+        def synthesize_tts_audio(payload: TtsSynthesisRequest) -> Response:
+            try:
+                wav_bytes, voice = synthesize_wav(payload.text, payload.language)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            except TtsBusyError as exc:
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+            except TtsUnavailableError as exc:
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+            except TtsSynthesisError as exc:
+                raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+            return Response(
+                content=wav_bytes,
+                media_type="audio/wav",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-VoiceKhata-TTS-Voice": voice,
+                },
+            )
 
     # Serve compiled Vite static assets and SPA fallback when frontend/dist exists
     if FRONTEND_DIST_DIR.is_dir():

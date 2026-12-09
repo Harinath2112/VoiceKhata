@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse
 
 from backend.auth.dependencies import ShopContext
+from backend.schemas import TtsStatusOut, TtsSynthesisRequest
+from backend.tts_service import (
+    TtsBusyError,
+    TtsSynthesisError,
+    TtsUnavailableError,
+    get_tts_status,
+    synthesize_wav,
+)
 
 from .schemas import (
     R3ConsentUpdate,
@@ -223,5 +231,51 @@ def create_r3_business_router(
             return service.update_settings(ctx, payload)
         except R3BusinessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.get("/tts/status", response_model=TtsStatusOut)
+    def r3_tts_status(_ctx: ShopContext = Depends(get_current_shop)) -> TtsStatusOut:
+        return TtsStatusOut(**get_tts_status())
+
+    import threading
+    import time
+    from collections import deque
+
+    _tts_rate_lock = threading.Lock()
+    _tts_user_windows: dict[int, deque[float]] = {}
+    _TTS_RATE_LIMIT_COUNT = 30
+    _TTS_RATE_LIMIT_WINDOW_S = 60.0
+
+    @router.post("/tts")
+    def r3_synthesize_tts(
+        payload: TtsSynthesisRequest,
+        ctx: ShopContext = Depends(get_current_shop),
+    ) -> Response:
+        now = time.monotonic()
+        with _tts_rate_lock:
+            q = _tts_user_windows.setdefault(ctx.user_id, deque())
+            while q and (now - q[0]) > _TTS_RATE_LIMIT_WINDOW_S:
+                q.popleft()
+            if len(q) >= _TTS_RATE_LIMIT_COUNT:
+                raise HTTPException(status_code=429, detail="Too many speech synthesis requests. Please wait.")
+            q.append(now)
+
+        try:
+            wav_bytes, voice = synthesize_wav(payload.text, payload.language)
+        except TtsBusyError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except TtsUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except TtsSynthesisError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "Cache-Control": "no-store",
+                "X-VoiceKhata-TTS-Voice": voice,
+            },
+        )
 
     return router

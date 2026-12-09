@@ -7,8 +7,12 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  RotateCcw,
   Send,
   Sparkles,
+  Square,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { R3ApiError, r3Api } from '../../services/r3Api';
@@ -20,6 +24,7 @@ import {
   hasExecutablePending,
 } from '../../utils/pendingConfirmationGuard';
 import {
+  isSpeechPlaying,
   isSpeechRecognitionSupported,
   speakText,
   startSpeechRecognition,
@@ -77,6 +82,31 @@ export function R3VoiceTab({
   const { t, formatCurrency, formatDate, mapError } = useTranslation();
   const speechAvailable = isSpeechRecognitionSupported();
   const voiceStorageKey = user?.id != null ? `vk_voice_lang:user:${user.id}` : 'vk_voice_lang:anon';
+  const spokenStorageKey = user?.id != null ? `vk_voice_spoken:user:${user.id}` : 'vk_voice_spoken:anon';
+
+  const [spokenEnabled, setSpokenEnabledState] = useState<boolean>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem(spokenStorageKey) : null;
+      return saved === 'false' ? false : true;
+    } catch {
+      return true;
+    }
+  });
+
+  const setSpokenEnabled = (next: boolean) => {
+    setSpokenEnabledState(next);
+    if (!next) {
+      stopSpeaking();
+      setSpeaking(false);
+    }
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(spokenStorageKey, String(next));
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   const [language, setLanguageState] = useState<R3Language>(() => {
     try {
@@ -107,6 +137,9 @@ export function R3VoiceTab({
   const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [invalidationBlocked, setInvalidationBlocked] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [lastSpoken, setLastSpoken] = useState<{ text: string; lang: R3Language } | null>(null);
+  const [spokenNotice, setSpokenNotice] = useState<string | null>(null);
   const [uiState, setUiState] = useState<VoiceUiState>(
     speechAvailable ? 'Ready' : 'Microphone unavailable',
   );
@@ -166,6 +199,44 @@ export function R3VoiceTab({
     }
   };
 
+  const speakAssistantResponse = (text: string, lang: R3Language, force = false) => {
+    const clean = text.trim();
+    if (!clean) return;
+    setLastSpoken({ text: clean, lang });
+    setSpokenNotice(null);
+    if (!spokenEnabled && !force) {
+      return;
+    }
+    // Self-confirmation prevention: abort any active mic recognition before playback
+    micEpochRef.current += 1;
+    micRef.current?.abort();
+    micRef.current = null;
+    setListening(false);
+
+    const startShopId = shopIdRef.current;
+    const startEpoch = micEpochRef.current;
+    setSpeaking(true);
+    speakText(clean, lang, {
+      authToken: accessToken,
+      onDiagnostic: (diag) => {
+        if (unmountedRef.current || shopIdRef.current !== startShopId) return;
+        if (diag.status === 'no_compatible_voice' || diag.status === 'unsupported') {
+          setSpokenNotice(t('voice.spokenUnavailable'));
+        }
+      },
+      onComplete: () => {
+        if (
+          unmountedRef.current ||
+          shopIdRef.current !== startShopId ||
+          micEpochRef.current !== startEpoch
+        ) {
+          return;
+        }
+        setSpeaking(false);
+      },
+    });
+  };
+
   // Clear all voice state and stop mic/speech whenever shopId changes
   useEffect(() => {
     micEpochRef.current += 1;
@@ -174,6 +245,9 @@ export function R3VoiceTab({
     parseAbortRef.current?.abort();
     parseAbortRef.current = null;
     stopSpeaking();
+    setSpeaking(false);
+    setLastSpoken(null);
+    setSpokenNotice(null);
     setListening(false);
     setCancelling(false);
     setInvalidationBlocked(false);
@@ -210,6 +284,7 @@ export function R3VoiceTab({
     const controller = new AbortController();
     parseAbortRef.current = controller;
 
+    const interactionLang = language;
     setBusy(true);
     setUiState('Processing');
     setError(null);
@@ -217,15 +292,15 @@ export function R3VoiceTab({
     try {
       const res = await r3Api.parseVoice(
         accessToken,
-        { transcript: clean, language },
+        { transcript: clean, language: interactionLang },
         controller.signal,
         { shopId, shopContextVersion },
       );
       if (controller.signal.aborted || res.shop_id !== shopId) return;
       setResult(res);
       setUiState(res.can_commit && res.confirmation_token ? 'Awaiting confirmation' : 'Ready');
-      if (res.spoken_reply && (language === 'en-IN' || language === 'hi-IN' || language === 'te-IN')) {
-        void speakText(res.spoken_reply, language);
+      if (res.spoken_reply) {
+        speakAssistantResponse(res.spoken_reply, interactionLang);
       }
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -258,6 +333,10 @@ export function R3VoiceTab({
       if (!cancelled) {
         return;
       }
+    }
+    if (speaking || isSpeechPlaying()) {
+      setSpokenNotice(t('voice.speaking'));
+      return;
     }
     micRef.current?.abort();
     const myEpoch = ++micEpochRef.current;
@@ -332,8 +411,15 @@ export function R3VoiceTab({
       );
       setCommittedTx(tx);
       setResult(null);
+      setInvalidationBlocked(false);
       setUiState('Transaction saved');
       onDataChanged();
+      const savedText = t('customers.txSaved', {
+        type: tx.tx_type === 'PAYMENT' ? t('tx.payment') : t('tx.credit'),
+        amount: formatCurrency(tx.amount_paise).replace('₹', ''),
+        name: tx.customer_name,
+      });
+      speakAssistantResponse(savedText, language);
     } catch (err) {
       setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
       setUiState('Recognition error');
@@ -361,14 +447,16 @@ export function R3VoiceTab({
         { shopId, shopContextVersion },
       );
       if (res.cancelled) {
+        setInvalidationBlocked(false);
         setResult({
           ...result,
           can_commit: false,
           confirmation_token: null,
           confirmation_prompt: null,
-          assistant_reply: 'Pending voice transaction cancelled.',
+          assistant_reply: t('customers.txCancelled'),
         });
         setUiState('Cancelled');
+        speakAssistantResponse(t('customers.txCancelled'), language);
       }
     } catch (err) {
       setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
@@ -410,7 +498,47 @@ export function R3VoiceTab({
         subtitle={t('voice.subtitle', { shopName })}
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {speaking && <StatusBadge label={t('voice.speaking')} tone="emerald" />}
             <StatusBadge label={stateLabelMap[uiState]} tone={stateTone} />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setSpokenEnabled(!spokenEnabled)}
+              aria-pressed={spokenEnabled}
+            >
+              {spokenEnabled ? (
+                <Volume2 className="h-3.5 w-3.5 text-[#059669]" />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5 text-[#475569]" />
+              )}
+              {spokenEnabled ? t('voice.unmuteSpoken') : t('voice.muteSpoken')}
+            </Button>
+            {speaking && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  stopSpeaking();
+                  setSpeaking(false);
+                }}
+              >
+                <Square className="h-3.5 w-3.5 text-rose-600" />
+                {t('voice.stopSpeaking')}
+              </Button>
+            )}
+            {!speaking && lastSpoken && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => speakAssistantResponse(lastSpoken.text, lastSpoken.lang, true)}
+              >
+                <RotateCcw className="h-3.5 w-3.5 text-[#059669]" />
+                {t('voice.replayResponse')}
+              </Button>
+            )}
             <label htmlFor="voice-lang-select" className="sr-only">
               {t('voice.voiceLangLabel')}
             </label>
@@ -486,6 +614,7 @@ export function R3VoiceTab({
 
             {/* Conversation Stream */}
             <div className="space-y-4 bg-[#F8FAF9] p-5">
+              {spokenNotice && <InlineBanner tone="info" message={spokenNotice} />}
               {error && <InlineBanner tone="error" message={error} />}
 
               {committedTx && (

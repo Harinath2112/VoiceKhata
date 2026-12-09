@@ -222,6 +222,12 @@ export const hi: TranslationDictionary = {
     selectCustomerPrompt: 'एक से अधिक मिलते-जुलते ग्राहक मिले। सही ग्राहक चुनें:',
     retryMic: 'फिर से बोलें',
     editTranscriptHint: 'आप ऊपर टेक्स्ट बदलकर नया प्रीव्यू प्राप्त कर सकते हैं।',
+    speaking: 'बोल रहा है',
+    muteSpoken: 'आवाज़ बंद करें',
+    unmuteSpoken: 'आवाज़ चालू है',
+    replayResponse: 'फिर से सुनें',
+    stopSpeaking: 'आवाज़ रोकें',
+    spokenUnavailable: 'इस डिवाइस पर आवाज़ उपलब्ध नहीं है; टेक्स्ट उत्तर दिखाया गया है।',
   },
   reminders: {
     title: 'भुगतान रिमाइंडर',

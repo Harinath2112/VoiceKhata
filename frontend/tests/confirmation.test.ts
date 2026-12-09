@@ -12,6 +12,7 @@ import {
   type DiagnosticLogPayload,
 } from '../src/utils/confirmationLifecycle';
 import {
+  isSpeechPlaying,
   selectCompatibleSpeechVoice,
   speakText,
   startSpeechRecognition,
@@ -908,4 +909,148 @@ test('Phase 8 supports Tamil and Kannada positive, negative, and conflicting con
   assert.equal(classifySingleTranscript('ಹೌದು ಬೇಡ'), 'AMBIGUOUS');
   assert.equal(classifySingleTranscript('ஆம் ரத்து செய்'), 'CANCEL');
   assert.equal(classifySingleTranscript('ಹೌದು ರದ್ದು ಮಾಡಿ'), 'CANCEL');
+});
+
+test('Phase 9 regional voice selection and authenticated backend TTS fallback for Tamil and Kannada', async () => {
+  const taPick = selectCompatibleSpeechVoice(
+    [
+      { name: 'Microsoft Heera', lang: 'en-IN' },
+      { name: 'Google தமிழ்', lang: 'ta-IN' },
+    ],
+    'ta-IN',
+  );
+  assert.equal(taPick.selected?.lang, 'ta-IN');
+
+  const knNoVoice = selectCompatibleSpeechVoice(
+    [{ name: 'Microsoft Heera', lang: 'en-IN' }],
+    'kn-IN',
+  );
+  assert.equal(knNoVoice.selected, null);
+
+  let seenAuthToken: string | undefined;
+  let diagStatus = '';
+  let completed = false;
+  speakText('ರಮೇಶ್ ಖಾತೆಗೆ 500 ರೂಪಾಯಿ ಸಾಲ ಸೇರಿಸಬೇಕೇ?', 'kn-IN', {
+    authToken: 'r3-secret-jwt',
+    synthOverride: {
+      getVoices: () => [{ name: 'Microsoft Heera', lang: 'en-IN' }],
+      speak: () => {},
+      cancel: () => {},
+    },
+    fetchAudioOverride: async (_text, _lang, _sig, authToken) => {
+      seenAuthToken = authToken;
+      return new Blob(['RIFF'], { type: 'audio/wav' });
+    },
+    createAudioOverride: () => ({
+      src: '',
+      onended: null,
+      onerror: null,
+      play: async () => {},
+      pause: () => {},
+    }),
+    onDiagnostic: (d) => {
+      diagStatus = d.status;
+    },
+    onComplete: () => {
+      completed = true;
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(seenAuthToken, 'r3-secret-jwt');
+  assert.equal(diagStatus, 'speaking');
+  stopSpeaking();
+  assert.equal(completed, false);
+});
+
+test('Phase 9 bidirectional speech-mic coordination blocks mic while playing and invalidates callbacks on stop', async () => {
+  let heldEnd: (() => void) | null = null;
+
+  class StubRecognition {
+    lang = 'ta-IN';
+    continuous = false;
+    interimResults = false;
+    maxAlternatives = 1;
+    onstart: (() => void) | null = null;
+    onaudiostart: (() => void) | null = null;
+    onresult: ((ev: unknown) => void) | null = null;
+    onerror: ((ev: unknown) => void) | null = null;
+    onend: (() => void) | null = null;
+    start() {
+      this.onstart?.();
+    }
+    stop() {
+      this.onend?.();
+    }
+    abort() {
+      this.onend?.();
+    }
+  }
+
+  let completedCount = 0;
+  speakText('ரமேஷ் கணக்கில் 500 ரூபாய் கடன் பதிவு செய்யவா?', 'ta-IN', {
+    authToken: 'token-1',
+    synthOverride: {
+      speaking: false,
+      pending: false,
+      getVoices: () => [{ name: 'Microsoft Heera', lang: 'en-IN' }],
+      cancel: () => {},
+      speak: () => {},
+    },
+    fetchAudioOverride: async () => new Blob(['RIFF'], { type: 'audio/wav' }),
+    createAudioOverride: () => {
+      const el = {
+        src: '',
+        onended: null as (() => void) | null,
+        onerror: null as (() => void) | null,
+        play: async () => {
+          heldEnd = () => {
+            el.onended?.();
+          };
+        },
+        pause: () => {},
+      };
+      return el;
+    },
+    onComplete: () => {
+      completedCount += 1;
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(isSpeechPlaying(), true);
+
+  let micBlockedCode = '';
+  const blockedHandle = startSpeechRecognition(
+    {
+      mode: 'confirmation',
+      language: 'ta-IN',
+      onFinal: () => {},
+      onError: (_msg, code) => {
+        micBlockedCode = code ?? '';
+      },
+    },
+    StubRecognition as unknown as SpeechRecognitionConstructor,
+  );
+  assert.equal(blockedHandle, null);
+  assert.equal(micBlockedCode, 'speech-playing');
+
+  // Calling stopSpeaking() stops playback and invalidates obsolete onended callback
+  stopSpeaking();
+  assert.equal(isSpeechPlaying(), false);
+  heldEnd?.();
+  assert.equal(completedCount, 0);
+
+  // Now mic can start cleanly
+  const okHandle = startSpeechRecognition(
+    {
+      mode: 'command',
+      language: 'ta-IN',
+      onFinal: () => {},
+      onError: () => {},
+    },
+    StubRecognition as unknown as SpeechRecognitionConstructor,
+  );
+  assert.ok(okHandle !== null);
+  okHandle?.abort();
 });

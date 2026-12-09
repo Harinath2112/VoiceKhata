@@ -222,6 +222,12 @@ export const te: TranslationDictionary = {
     selectCustomerPrompt: 'సరిపోలిన కస్టమర్లు ఒకరి కంటే ఎక్కువ మంది ఉన్నారు. సరైన కస్టమర్‌ను ఎంచుకోండి:',
     retryMic: 'మళ్లీ మాట్లాడండి',
     editTranscriptHint: 'మీరు పై టెక్స్ట్‌ను సవరించి కొత్త ప్రివ్యూ పొందవచ్చు.',
+    speaking: 'మాట్లాడుతోంది',
+    muteSpoken: 'మాట ఆపు',
+    unmuteSpoken: 'మాట ఆన్',
+    replayResponse: 'మళ్లీ వినండి',
+    stopSpeaking: 'ఆడియో ఆపండి',
+    spokenUnavailable: 'ఈ పరికరంలో ఆడియో అందుబాటులో లేదు; టెక్స్ట్ సమాధానం చూపబడింది.',
   },
   reminders: {
     title: 'చెల్లింపు రిమైండర్లు',

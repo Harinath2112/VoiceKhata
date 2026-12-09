@@ -222,6 +222,12 @@ export const ta: TranslationDictionary = {
     selectCustomerPrompt: 'பல பொருந்தும் வாடிக்கையாளர்கள் உள்ளனர். சரியான வாடிக்கையாளரைத் தேர்ந்தெடுக்கவும்:',
     retryMic: 'மீண்டும் பேசவும்',
     editTranscriptHint: 'மேலே உள்ள உரையைத் திருத்தி புதிய முன்னோட்டத்தைப் பெறலாம்.',
+    speaking: 'பேசுகிறது',
+    muteSpoken: 'ஒலி முடக்கு',
+    unmuteSpoken: 'குரல் பதில் இயக்கம்',
+    replayResponse: 'மீண்டும் கேள்',
+    stopSpeaking: 'ஒலி நிறுத்து',
+    spokenUnavailable: 'இந்த சாதனத்தில் குரல் வெளியீடு இல்லை; உரை பதில் காட்டப்படுகிறது.',
   },
   reminders: {
     title: 'கட்டண நினைவூட்டல்கள்',

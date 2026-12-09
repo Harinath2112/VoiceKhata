@@ -98,6 +98,7 @@ export type FetchTtsAudioFn = (
   text: string,
   language: SupportedLanguage,
   signal?: AbortSignal,
+  authToken?: string,
 ) => Promise<Blob>;
 
 export type CreateAudioPlayerFn = (url: string) => AudioElementLike;
@@ -223,6 +224,13 @@ export function startSpeechRecognition(
   callbacks: RecognitionCallbacks,
   ctorOverride?: SpeechRecognitionConstructor | null,
 ): RecognitionHandle | null {
+  if (isSpeechPlaying()) {
+    callbacks.onError(
+      'Assistant audio is currently playing. Wait or stop audio before speaking.',
+      'speech-playing',
+    );
+    return null;
+  }
   const Ctor = ctorOverride !== undefined ? ctorOverride : getSpeechRecognitionConstructor();
   if (!Ctor) {
     callbacks.onError(
@@ -454,14 +462,35 @@ function clearActiveSpeechUtterance(): void {
   }
 }
 
+export function isSpeechPlaying(): boolean {
+  if (
+    activeAudioPlayer !== null ||
+    activeAudioAbortController !== null ||
+    activeUtterance !== null
+  ) {
+    return true;
+  }
+  if (isSpeechSynthesisSupported()) {
+    return Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
+  }
+  return false;
+}
+
 async function defaultFetchTtsAudio(
   text: string,
   language: SupportedLanguage,
   signal?: AbortSignal,
+  authToken?: string,
 ): Promise<Blob> {
-  const response = await fetch('/api/tts', {
+  const endpoint = authToken ? '/api/r3/tts' : '/api/tts';
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
+  }
+  const response = await fetch(endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
+    credentials: 'include',
     body: JSON.stringify({ text, language }),
     signal,
   });
@@ -476,6 +505,7 @@ function defaultCreateAudioPlayer(url: string): AudioElementLike {
 }
 
 export interface SpeakTextOptions {
+  authToken?: string;
   onComplete?: () => void;
   onDiagnostic?: (diag: SpeechDiagnosticInfo) => void;
   enableBackendFallback?: boolean;
@@ -592,7 +622,7 @@ export function speakText(
       });
     }, audioSafetyMs);
 
-    void fetchFn(text, language, controller?.signal)
+    void fetchFn(text, language, controller?.signal, opts.authToken)
       .then((blob) => {
         if (finished || currentEpoch !== speechSessionEpoch) return;
         const objectUrl =
