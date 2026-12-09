@@ -277,9 +277,9 @@ def test_scoped_refresh_replay_and_concurrent_refresh_preserves_other_sessions(t
     # Concurrent refresh on Device 1 using the same refresh token
     def _do_refresh():
         with TestClient(app) as c:
+            c.cookies.set(cfg.refresh_cookie_name, family1_old_refresh)
             return c.post(
                 "/api/auth/refresh",
-                cookies={cfg.refresh_cookie_name: family1_old_refresh},
                 headers={"Origin": "http://127.0.0.1:3000"},
             )
 
@@ -301,11 +301,12 @@ def test_scoped_refresh_replay_and_concurrent_refresh_preserves_other_sessions(t
     assert client1.get("/api/auth/me", headers={"Authorization": f"Bearer {winner_access}"}).status_code == 200
 
     # Replay of family1_old_refresh revokes ONLY Family 1 (including winner); Device 2 stays active!
-    replay = client1.post(
-        "/api/auth/refresh",
-        cookies={cfg.refresh_cookie_name: family1_old_refresh},
-        headers={"Origin": "http://127.0.0.1:3000"},
-    )
+    with TestClient(app) as replay_client:
+        replay_client.cookies.set(cfg.refresh_cookie_name, family1_old_refresh)
+        replay = replay_client.post(
+            "/api/auth/refresh",
+            headers={"Origin": "http://127.0.0.1:3000"},
+        )
     assert replay.status_code == 401
     assert client1.get("/api/auth/me", headers={"Authorization": f"Bearer {winner_access}"}).status_code == 401
     assert client2.get("/api/auth/me", headers={"Authorization": f"Bearer {family2_token}"}).status_code == 200
@@ -316,17 +317,17 @@ def test_scoped_refresh_replay_and_concurrent_refresh_preserves_other_sessions(t
 
     def _logout_f2():
         with TestClient(app) as c:
+            c.cookies.set(cfg.refresh_cookie_name, f2_refresh)
             return c.post(
                 "/api/auth/logout",
-                cookies={cfg.refresh_cookie_name: f2_refresh},
                 headers={"Origin": "http://127.0.0.1:3000"},
             ).status_code
 
     def _refresh_f2():
         with TestClient(app) as c:
+            c.cookies.set(cfg.refresh_cookie_name, f2_refresh)
             return c.post(
                 "/api/auth/refresh",
-                cookies={cfg.refresh_cookie_name: f2_refresh},
                 headers={"Origin": "http://127.0.0.1:3000"},
             ).status_code
 
@@ -336,14 +337,15 @@ def test_scoped_refresh_replay_and_concurrent_refresh_preserves_other_sessions(t
         assert f_out.result() == 200
         _ = f_ref.result()
     # After logout + race, old refresh token cannot succeed
-    assert (
-        client2.post(
-            "/api/auth/refresh",
-            cookies={cfg.refresh_cookie_name: f2_refresh},
-            headers={"Origin": "http://127.0.0.1:3000"},
-        ).status_code
-        == 401
-    )
+    with TestClient(app) as post_logout_client:
+        post_logout_client.cookies.set(cfg.refresh_cookie_name, f2_refresh)
+        assert (
+            post_logout_client.post(
+                "/api/auth/refresh",
+                headers={"Origin": "http://127.0.0.1:3000"},
+            ).status_code
+            == 401
+        )
 
 
 def test_http_dev_otp_endpoint_removed_and_local_inbox_cli(tmp_path: Path, monkeypatch):
@@ -465,3 +467,43 @@ def test_otp_attempts_expiry_cooldown_csrf_logout_and_shop_selection(tmp_path: P
     # Valid logout revokes session
     assert client.post("/api/auth/logout", headers={"Origin": "http://127.0.0.1:3000"}).status_code == 200
     assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+def test_session_user_mismatch_rejected(tmp_path: Path):
+    _, client, provider, cfg, session_factory = _make_auth_client(tmp_path, cooldown=0)
+    # Register User 1
+    r1 = client.post(
+        "/api/auth/register/request-otp",
+        json={
+            "shop_name": "User1 Shop",
+            "location": "Hyd",
+            "phone": "9800011111",
+            "preferred_language": "en-IN",
+            "terms_accepted": True,
+        },
+    )
+    otp1 = provider.get_latest_for_test("+919800011111", "REGISTER")
+    assert otp1 is not None
+    v1 = client.post(
+        "/api/auth/register/verify-otp",
+        json={"challenge_id": r1.json()["challenge_id"], "phone": "+919800011111", "otp": otp1},
+    )
+    assert v1.status_code == 201
+
+    # Create User 2 and forge a JWT claiming sub=2 with sid=1 (User 1's active session)
+    with session_factory() as s:
+        u2 = User(phone="+919800022222", display_name="User2", is_verified=True, status="ACTIVE")
+        s.add(u2)
+        s.flush()
+        u2_id = u2.id
+        s.commit()
+
+    mismatched_jwt = create_access_token(
+        secret=cfg.auth_secret,
+        user_id=u2_id,
+        session_id=1,
+        active_shop_id=None,
+        ttl_seconds=900,
+    )
+    resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {mismatched_jwt}"})
+    assert resp.status_code == 401

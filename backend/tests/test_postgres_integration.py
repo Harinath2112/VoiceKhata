@@ -111,7 +111,7 @@ def test_postgres_constraints_composite_fks_and_rollback():
                 )
             )
 
-    # Transaction rollback leaves no rows
+    # Transaction rollback: flush to DB, confirm written in-tx, then fail and verify absent
     with pytest.raises(RuntimeError):
         with session_scope(factory) as s:
             s.add(
@@ -124,6 +124,11 @@ def test_postgres_constraints_composite_fks_and_rollback():
                     source="manual",
                 )
             )
+            s.flush()
+            in_tx_id = s.scalar(
+                select(LedgerTransaction.id).where(LedgerTransaction.client_tx_id == "pg-rollback-1")
+            )
+            assert in_tx_id is not None
             raise RuntimeError("force rollback")
 
     with session_scope(factory) as s:
@@ -181,25 +186,27 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
     # Concurrent refresh on PostgreSQL
     def _refresh():
         with TestClient(app) as c:
+            c.cookies.set(auth_cfg.refresh_cookie_name, old_refresh)
             return c.post(
                 "/api/auth/refresh",
-                cookies={auth_cfg.refresh_cookie_name: old_refresh},
                 headers={"Origin": "http://127.0.0.1:3000"},
             )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         ref_resps = list(pool.map(lambda _: _refresh(), range(2)))
+
     assert sorted(r.status_code for r in ref_resps) in ([200, 401], [200, 409])
     winner_ref = next(r for r in ref_resps if r.status_code == 200)
     winner_access = winner_ref.json()["access_token"]
     assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {winner_access}"}).status_code == 200
 
     # Replay detection on PostgreSQL revokes the family
-    replay = client.post(
-        "/api/auth/refresh",
-        cookies={auth_cfg.refresh_cookie_name: old_refresh},
-        headers={"Origin": "http://127.0.0.1:3000"},
-    )
+    with TestClient(app) as replay_client:
+        replay_client.cookies.set(auth_cfg.refresh_cookie_name, old_refresh)
+        replay = replay_client.post(
+            "/api/auth/refresh",
+            headers={"Origin": "http://127.0.0.1:3000"},
+        )
     assert replay.status_code == 401
     assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {winner_access}"}).status_code == 401
 

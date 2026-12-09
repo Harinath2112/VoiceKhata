@@ -95,10 +95,14 @@ def make_current_auth_dependency(
         try:
             auth_sess = session.get(AuthSession, session_id)
             now = utc_now()
-            if auth_sess is None or auth_sess.revoked_at is not None:
+            if (
+                auth_sess is None
+                or auth_sess.user_id != user_id
+                or auth_sess.revoked_at is not None
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Session has been revoked.",
+                    detail="Session is invalid or has been revoked.",
                 )
             exp = auth_sess.expires_at
             if exp.tzinfo is None:
