@@ -216,6 +216,23 @@ export interface TranslationDictionary {
     phoneRequiredForConsent: string;
     archivedReadOnlyNotice: string;
     invalidPhone: string;
+    txDetails: string;
+    reverseTx: string;
+    reversedBadge: string;
+    reversalReasonLabel: string;
+    reversalReasonPlaceholder: string;
+    reversalPreviewTitle: string;
+    reversalConfirmLabel: string;
+    correctionGuidance: string;
+    printReceipt: string;
+    receiptReference: string;
+    balanceAfter: string;
+    originalTxRef: string;
+    reversedByRef: string;
+    createdBy: string;
+    txSource: string;
+    reversalSaved: string;
+    alreadyReversed: string;
   };
   voice: {
     title: string;

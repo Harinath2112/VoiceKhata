@@ -112,8 +112,52 @@ class R3TransactionOut(BaseModel):
     created_by_name: str = ""
     running_balance_paise: Optional[int] = None
     running_balance_display: str = ""
+    is_reversed: bool = False
+    reversed_by_tx_id: Optional[int] = None
     created_at: str
     duplicate_prevented: bool = False
+
+
+class R3ReversalPreviewRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=200)
+    client_tx_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class R3ReversalPreviewOut(BaseModel):
+    shop_id: int
+    customer_id: int
+    customer_name: str
+    original_tx_id: int
+    original_tx_type: TxKind
+    amount_paise: int
+    amount_display: str
+    current_balance_paise: int
+    projected_balance_paise: int
+    projected_balance_display: str
+    reason: str
+    client_tx_id: str
+    confirmation_token: str
+    expires_in_seconds: int
+
+
+class R3ReversalCommitRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=200)
+    client_tx_id: str = Field(..., min_length=1, max_length=64)
+    confirmation_token: str = Field(..., min_length=10)
+
+
+class R3TransactionDetailOut(BaseModel):
+    transaction: R3TransactionOut
+    previous_balance_paise: Optional[int] = None
+    previous_balance_display: str = ""
+    balance_after_paise: Optional[int] = None
+    balance_after_display: str = ""
+    original_tx_id: Optional[int] = None
+    reversed_by_tx_id: Optional[int] = None
+    is_reversed: bool = False
+    reversal_reason: str = ""
+    receipt_reference: str
+    receipt_disclaimer: str
 
 
 class R3CustomerDetailOut(BaseModel):

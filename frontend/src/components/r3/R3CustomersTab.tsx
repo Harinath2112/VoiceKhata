@@ -7,8 +7,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Edit3,
+  FileText,
   Mic,
   Plus,
+  Printer,
   RotateCcw,
   Search,
   UserPlus,
@@ -21,7 +23,9 @@ import type {
   R3CustomerDetail,
   R3CustomerDirectorySummary,
   R3DuplicateWarning,
+  R3ReversalPreview,
   R3SupportedLang,
+  R3TransactionDetail,
   R3TransactionPreview,
   R3TxKind,
 } from '../../types/r3';
@@ -142,6 +146,13 @@ export function R3CustomersTab({
   const [txBusy, setTxBusy] = useState(false);
   const [txMessage, setTxMessage] = useState<string | null>(null);
 
+  // Transaction detail / receipt + owner-only reversal state
+  const [txDetail, setTxDetail] = useState<R3TransactionDetail | null>(null);
+  const [txDetailLoading, setTxDetailLoading] = useState(false);
+  const [reversalReason, setReversalReason] = useState('');
+  const [reversalPreview, setReversalPreview] = useState<R3ReversalPreview | null>(null);
+  const [reversalBusy, setReversalBusy] = useState(false);
+
   const loadCustomers = useCallback(
     async (signal?: AbortSignal) => {
       setLoading(true);
@@ -207,6 +218,9 @@ export function R3CustomersTab({
     setShowEdit(false);
     setConfirmArchive(false);
     setConfirmRestore(false);
+    setTxDetail(null);
+    setReversalPreview(null);
+    setReversalReason('');
     setPage(1);
     setTxPage(1);
   }, [shopId, initialCustomerId]);
@@ -516,6 +530,92 @@ export function R3CustomersTab({
       setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
     } finally {
       setTxBusy(false);
+    }
+  };
+
+  const openTxDetail = async (transactionId: number) => {
+    setTxDetailLoading(true);
+    setReversalPreview(null);
+    setReversalReason('');
+    setError(null);
+    try {
+      const res = await r3Api.getTransactionDetail(accessToken, transactionId);
+      if (res.transaction.shop_id !== shopId) return;
+      setTxDetail(res);
+    } catch (err) {
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
+    } finally {
+      setTxDetailLoading(false);
+    }
+  };
+
+  const handlePreviewReversal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!txDetail || !isOwner) return;
+    setReversalBusy(true);
+    setError(null);
+    try {
+      const pv = await r3Api.previewReversal(
+        accessToken,
+        txDetail.transaction.id,
+        { reason: reversalReason.trim() },
+        { shopId, shopContextVersion },
+      );
+      setReversalPreview(pv);
+    } catch (err) {
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
+    } finally {
+      setReversalBusy(false);
+    }
+  };
+
+  const handleCommitReversal = async () => {
+    if (!txDetail || !reversalPreview || !isOwner) return;
+    setReversalBusy(true);
+    setError(null);
+    try {
+      await r3Api.commitReversal(
+        accessToken,
+        reversalPreview.original_tx_id,
+        {
+          reason: reversalPreview.reason,
+          client_tx_id: reversalPreview.client_tx_id,
+          confirmation_token: reversalPreview.confirmation_token,
+        },
+        { shopId, shopContextVersion },
+      );
+      setTxMessage(
+        t('customers.reversalSaved', { name: reversalPreview.customer_name }),
+      );
+      setReversalPreview(null);
+      setReversalReason('');
+      setTxDetail(null);
+      await Promise.all([loadCustomers(), loadDetail(reversalPreview.customer_id)]);
+      onDataChanged();
+    } catch (err) {
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
+    } finally {
+      setReversalBusy(false);
+    }
+  };
+
+  const handleCancelReversalPreview = async () => {
+    if (!reversalPreview) return;
+    setReversalBusy(true);
+    try {
+      await r3Api.cancelTransaction(
+        accessToken,
+        {
+          client_tx_id: reversalPreview.client_tx_id,
+          confirmation_token: reversalPreview.confirmation_token,
+        },
+        { shopId, shopContextVersion },
+      );
+      setReversalPreview(null);
+    } catch (err) {
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
+    } finally {
+      setReversalBusy(false);
     }
   };
 
@@ -1108,6 +1208,11 @@ export function R3CustomersTab({
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
                             <TxTypeBadge txType={tx.tx_type} />
+                            {tx.is_reversed && (
+                              <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                                {t('customers.reversedBadge')}
+                              </span>
+                            )}
                             <span className="text-xs font-medium text-[#0F172A]">
                               {tx.note || tx.source}
                             </span>
@@ -1121,21 +1226,37 @@ export function R3CustomersTab({
                             {formatDate(tx.created_at)} · {tx.source}
                           </div>
                         </div>
-                        <div className="shrink-0 text-right">
-                          <div
-                            className={`text-sm font-bold tabular-nums ${
-                              tx.tx_type === 'PAYMENT' ? 'text-emerald-700' : 'text-amber-700'
-                            }`}
-                          >
-                            {tx.tx_type === 'PAYMENT' ? '−' : '+'}
-                            {formatCurrency(tx.amount_paise)}
-                          </div>
-                          {tx.running_balance_paise != null && (
-                            <div className="text-[11px] text-[#64748B] tabular-nums">
-                              {t('customers.runningBalance')}:{' '}
-                              {formatCurrency(tx.running_balance_paise)}
+                        <div className="flex shrink-0 items-center gap-2.5 text-right">
+                          <div>
+                            <div
+                              className={`text-sm font-bold tabular-nums ${
+                                tx.tx_type === 'REVERSAL'
+                                  ? 'text-slate-700'
+                                  : tx.tx_type === 'PAYMENT'
+                                    ? 'text-emerald-700'
+                                    : 'text-amber-700'
+                              }`}
+                            >
+                              {tx.tx_type === 'PAYMENT' ? '−' : tx.tx_type === 'CREDIT' ? '+' : ''}
+                              {formatCurrency(tx.amount_paise)}
                             </div>
-                          )}
+                            {tx.running_balance_paise != null && (
+                              <div className="text-[11px] text-[#64748B] tabular-nums">
+                                {t('customers.runningBalance')}:{' '}
+                                {formatCurrency(tx.running_balance_paise)}
+                              </div>
+                            )}
+                          </div>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            loading={txDetailLoading}
+                            onClick={() => void openTxDetail(tx.id)}
+                          >
+                            <FileText className="h-3.5 w-3.5" />
+                            {t('customers.txDetails')}
+                          </Button>
                         </div>
                       </div>
                     ))}
@@ -1368,6 +1489,163 @@ export function R3CustomersTab({
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Transaction Detail & Printable Receipt Modal */}
+      <Modal
+        open={txDetail !== null}
+        onClose={() => {
+          setTxDetail(null);
+          setReversalPreview(null);
+        }}
+        title={t('customers.txDetails')}
+      >
+        {txDetail && (
+          <div className="space-y-3 text-xs">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[#475569]">{t('customers.receiptReference')}</span>
+                <span className="font-mono font-semibold text-[#0F172A]">{txDetail.receipt_reference}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[#475569]">{t('customers.nameLabel')}</span>
+                <span className="font-semibold text-[#0F172A]">{txDetail.transaction.customer_name}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[#475569]">{t('common.amount')}</span>
+                <span className="text-sm font-bold text-[#0F172A] tabular-nums">
+                  {formatCurrency(txDetail.transaction.amount_paise)}
+                </span>
+              </div>
+              {txDetail.previous_balance_paise != null && (
+                <div className="flex items-center justify-between">
+                  <span className="text-[#475569]">{t('customers.previousBalance')}</span>
+                  <span className="tabular-nums">{formatCurrency(txDetail.previous_balance_paise)}</span>
+                </div>
+              )}
+              {txDetail.balance_after_paise != null && (
+                <div className="flex items-center justify-between">
+                  <span className="text-[#475569]">{t('customers.balanceAfter')}</span>
+                  <span className="font-semibold tabular-nums">
+                    {formatCurrency(txDetail.balance_after_paise)}
+                  </span>
+                </div>
+              )}
+              <div className="flex items-center justify-between">
+                <span className="text-[#475569]">{t('customers.txSource')}</span>
+                <span>{txDetail.transaction.source}</span>
+              </div>
+              {txDetail.transaction.created_by_name && (
+                <div className="flex items-center justify-between">
+                  <span className="text-[#475569]">{t('customers.createdBy')}</span>
+                  <span>{txDetail.transaction.created_by_name}</span>
+                </div>
+              )}
+              <div className="flex items-center justify-between">
+                <span className="text-[#475569]">{t('common.date')}</span>
+                <span>{formatDate(txDetail.transaction.created_at)}</span>
+              </div>
+              {txDetail.transaction.note && (
+                <div className="pt-1 text-[#475569]">
+                  {t('customers.noteLabel')}: <span className="text-[#0F172A]">{txDetail.transaction.note}</span>
+                </div>
+              )}
+              {txDetail.original_tx_id != null && (
+                <div className="text-slate-700">
+                  {t('customers.originalTxRef')}: #{txDetail.original_tx_id}
+                </div>
+              )}
+              {txDetail.reversed_by_tx_id != null && (
+                <div className="font-semibold text-amber-800">
+                  {t('customers.alreadyReversed')} ({t('customers.reversedByRef')}: #{txDetail.reversed_by_tx_id})
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-lg bg-emerald-50/70 p-2.5 text-[11px] text-emerald-950">
+              {txDetail.receipt_disclaimer}
+            </div>
+
+            <div className="flex justify-end">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  if (typeof window !== 'undefined' && typeof window.print === 'function') {
+                    window.print();
+                  }
+                }}
+              >
+                <Printer className="h-3.5 w-3.5" />
+                {t('customers.printReceipt')}
+              </Button>
+            </div>
+
+            {isOwner &&
+              !txDetail.is_reversed &&
+              txDetail.transaction.tx_type !== 'REVERSAL' &&
+              !activeCustomer?.is_archived && (
+                <div className="border-t border-slate-200 pt-3 space-y-2.5">
+                  <div className="text-[11px] text-[#475569]">{t('customers.correctionGuidance')}</div>
+                  {!reversalPreview ? (
+                    <form onSubmit={handlePreviewReversal} className="space-y-2">
+                      <label className="block font-medium text-[#0F172A]">
+                        {t('customers.reversalReasonLabel')}
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        minLength={3}
+                        maxLength={200}
+                        value={reversalReason}
+                        onChange={(e) => setReversalReason(e.target.value)}
+                        placeholder={t('customers.reversalReasonPlaceholder')}
+                        className="min-h-[38px] w-full rounded-xl border border-slate-200 px-3 text-xs"
+                      />
+                      <div className="flex justify-end">
+                        <Button type="submit" size="sm" variant="outline" loading={reversalBusy}>
+                          <RotateCcw className="h-3.5 w-3.5 text-rose-600" />
+                          {t('customers.reverseTx')}
+                        </Button>
+                      </div>
+                    </form>
+                  ) : (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-3 space-y-2">
+                      <div className="font-semibold text-rose-950">
+                        {t('customers.reversalPreviewTitle')}
+                      </div>
+                      <div className="text-[#475569]">
+                        {t('customers.previousBalance')}:{' '}
+                        {formatCurrency(reversalPreview.current_balance_paise)} →{' '}
+                        {t('customers.expectedBalance')}:{' '}
+                        <strong>{formatCurrency(reversalPreview.projected_balance_paise)}</strong>
+                      </div>
+                      <div className="flex gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          loading={reversalBusy}
+                          onClick={() => void handleCommitReversal()}
+                        >
+                          {t('customers.reversalConfirmLabel')}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={reversalBusy}
+                          onClick={() => void handleCancelReversalPreview()}
+                        >
+                          {t('common.cancel')}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+          </div>
+        )}
       </Modal>
 
       <ConfirmDialog

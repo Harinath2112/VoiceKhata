@@ -16,6 +16,7 @@ PERM_CUSTOMER_RESTORE = "customer:restore"
 PERM_CONSENT_UPDATE = "consent:update"
 PERM_TRANSACTION_VIEW = "transaction:view"
 PERM_TRANSACTION_WRITE = "transaction:write"
+PERM_TRANSACTION_REVERSE = "transaction:reverse"
 PERM_VOICE_USE = "voice:use"
 PERM_REMINDER_VIEW = "reminder:view"
 PERM_REMINDER_DISPATCH = "reminder:dispatch"
@@ -36,6 +37,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             PERM_CONSENT_UPDATE,
             PERM_TRANSACTION_VIEW,
             PERM_TRANSACTION_WRITE,
+            PERM_TRANSACTION_REVERSE,
             PERM_VOICE_USE,
             PERM_REMINDER_VIEW,
             PERM_REMINDER_DISPATCH,

@@ -29,6 +29,14 @@ class ConfirmationPayload:
     client_tx_id: str
     expected_balance_paise: int
     exp: int
+    reverses_tx_id: Optional[int] = None
+    reason_hash: Optional[str] = None
+
+
+def hash_reversal_reason(reason: str) -> str:
+    """Compute a deterministic SHA-256 digest of the normalized reversal reason."""
+    normalized = " ".join((reason or "").strip().split()).casefold()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:32]
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -54,10 +62,12 @@ def sign_confirmation_token(
     expected_balance_paise: int,
     ttl_seconds: int = 300,
     now_ts: Optional[int] = None,
+    reverses_tx_id: Optional[int] = None,
+    reason_hash: Optional[str] = None,
 ) -> str:
     """Create an HMAC-SHA256 signed confirmation token bound to exact preview state."""
     issued = int(time.time()) if now_ts is None else int(now_ts)
-    body = {
+    body: dict[str, object] = {
         "jti": uuid.uuid4().hex,
         "uid": user_id,
         "sid": session_id,
@@ -70,6 +80,10 @@ def sign_confirmation_token(
         "bal": expected_balance_paise,
         "exp": issued + ttl_seconds,
     }
+    if reverses_tx_id is not None:
+        body["rev"] = int(reverses_tx_id)
+    if reason_hash is not None:
+        body["rsh"] = str(reason_hash)
     encoded = _b64url_encode(json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8"))
     sig = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
     return f"{encoded}.{_b64url_encode(sig)}"
@@ -87,6 +101,8 @@ def verify_confirmation_token(
     expected_tx_type: str,
     expected_amount_paise: int,
     expected_client_tx_id: str,
+    expected_reverses_tx_id: Optional[int] = None,
+    expected_reason_hash: Optional[str] = None,
     now_ts: Optional[int] = None,
 ) -> ConfirmationPayload:
     """Verify signature, expiration, and strict context/payload binding."""
@@ -137,6 +153,11 @@ def verify_confirmation_token(
     ):
         raise ConfirmationTokenError("Confirmation token does not match transaction details.")
 
+    token_rev = int(data["rev"]) if data.get("rev") is not None else None
+    token_rsh = str(data["rsh"]) if data.get("rsh") is not None else None
+    if token_rev != expected_reverses_tx_id or token_rsh != expected_reason_hash:
+        raise ConfirmationTokenError("Confirmation token does not match reversal target or reason.")
+
     return ConfirmationPayload(
         jti=str(data["jti"]),
         user_id=int(data["uid"]),
@@ -149,6 +170,8 @@ def verify_confirmation_token(
         client_tx_id=str(data["ctx"]),
         expected_balance_paise=int(data["bal"]),
         exp=int(data["exp"]),
+        reverses_tx_id=token_rev,
+        reason_hash=token_rsh,
     )
 
 
@@ -161,6 +184,8 @@ def verify_confirmation_token_for_cancel(
     expected_shop_id: int,
     expected_shop_context_version: int,
     expected_client_tx_id: str,
+    expected_reverses_tx_id: Optional[int] = None,
+    expected_reason_hash: Optional[str] = None,
     now_ts: Optional[int] = None,
 ) -> ConfirmationPayload:
     """Verify signature and session/shop/client_tx_id binding for cancelling a pending confirmation."""

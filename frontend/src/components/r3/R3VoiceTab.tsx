@@ -162,6 +162,7 @@ export function R3VoiceTab({
   const micEpochRef = useRef<number>(0);
   const shopIdRef = useRef<number>(shopId);
   shopIdRef.current = shopId;
+  const prevShopIdRef = useRef<number>(shopId);
   const unmountedRef = useRef<boolean>(false);
   const parseAbortRef = useRef<AbortController | null>(null);
   const invalidationRef = useRef(new PendingInvalidationController());
@@ -317,9 +318,12 @@ export function R3VoiceTab({
     return controller;
   };
 
-  // Clear all voice state and stop mic/speech whenever shopId changes
+  // Clear all voice state and stop mic/speech whenever shopId actually changes (not on initial mount)
   useEffect(() => {
-    onClearCustomerContext?.();
+    if (prevShopIdRef.current !== shopId) {
+      prevShopIdRef.current = shopId;
+      onClearCustomerContext?.();
+    }
     confirmLifecycleRef.current?.reset();
     confirmLockRef.current = false;
     setConfirmSnapshot(null);

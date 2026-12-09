@@ -598,3 +598,49 @@ test('Phase 10 customer directory, duplicate check, restore, passbook filters, a
     globalThis.fetch = origFetch;
   }
 });
+
+test('Phase 11 reversal preview, commit, receipt detail, and shop-context header contracts', async () => {
+  const calls: Array<{ url: string; method: string; body?: string; headers: Headers }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      headers: new Headers(init?.headers),
+    });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await r3Api.getTransactionDetail('tok', 88);
+    assert.equal(calls[0].url, '/api/r3/transactions/88');
+    assert.equal(calls[0].method, 'GET');
+
+    await r3Api.previewReversal(
+      'tok',
+      88,
+      { reason: 'Wrong amount' },
+      { shopId: 7, shopContextVersion: 3 },
+    );
+    assert.equal(calls[1].url, '/api/r3/transactions/88/reverse/preview');
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(calls[1].headers.get('X-Shop-Id'), '7');
+    assert.equal(calls[1].headers.get('X-Shop-Context-Version'), '3');
+
+    await r3Api.commitReversal(
+      'tok',
+      88,
+      { reason: 'Wrong amount', client_tx_id: 'rev-1', confirmation_token: 'tok-sig-12345' },
+      { shopId: 7, shopContextVersion: 3 },
+    );
+    assert.equal(calls[2].url, '/api/r3/transactions/88/reverse');
+    assert.equal(calls[2].method, 'POST');
+    assert.ok(calls[2].body?.includes('"client_tx_id":"rev-1"'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

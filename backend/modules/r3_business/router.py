@@ -30,11 +30,15 @@ from .schemas import (
     R3ReminderDispatchRequest,
     R3ReminderLogOut,
     R3ReminderPreviewItemOut,
+    R3ReversalCommitRequest,
+    R3ReversalPreviewOut,
+    R3ReversalPreviewRequest,
     R3ShopSettingsOut,
     R3ShopSettingsUpdate,
     R3TransactionCancelOut,
     R3TransactionCancelRequest,
     R3TransactionCommitRequest,
+    R3TransactionDetailOut,
     R3TransactionOut,
     R3TransactionPreviewOut,
     R3TransactionPreviewRequest,
@@ -245,6 +249,51 @@ def create_r3_business_router(
             return service.cancel_transaction(ctx, payload)
         except R3BusinessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.get("/transactions/{transaction_id}", response_model=R3TransactionDetailOut)
+    def get_transaction_detail(
+        transaction_id: int,
+        ctx: ShopContext = Depends(get_current_shop),
+    ) -> R3TransactionDetailOut:
+        try:
+            return service.get_transaction_detail(ctx, transaction_id)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post(
+        "/transactions/{transaction_id}/reverse/preview",
+        response_model=R3ReversalPreviewOut,
+    )
+    def preview_reversal(
+        transaction_id: int,
+        payload: R3ReversalPreviewRequest,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> R3ReversalPreviewOut:
+        try:
+            return service.preview_reversal(ctx, transaction_id, payload)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post(
+        "/transactions/{transaction_id}/reverse",
+        response_model=R3TransactionOut,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def commit_reversal(
+        transaction_id: int,
+        payload: R3ReversalCommitRequest,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> JSONResponse | R3TransactionOut:
+        try:
+            result = service.commit_reversal(ctx, transaction_id, payload)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        if result.duplicate_prevented:
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content=result.model_dump(mode="json"),
+            )
+        return result
 
     @router.post("/voice/parse", response_model=R3VoiceParseOut)
     def parse_voice(

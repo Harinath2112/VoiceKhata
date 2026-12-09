@@ -13,6 +13,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import desc, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.auth.config import AuthConfig
@@ -29,6 +30,7 @@ from backend.auth.permissions import (
     PERM_REMINDER_VIEW,
     PERM_SETTINGS_UPDATE,
     PERM_SETTINGS_VIEW,
+    PERM_TRANSACTION_REVERSE,
     PERM_TRANSACTION_VIEW,
     PERM_TRANSACTION_WRITE,
     PERM_VOICE_USE,
@@ -56,6 +58,7 @@ from backend.voice_parser import parse_voice_transcript
 
 from .confirmation import (
     ConfirmationTokenError,
+    hash_reversal_reason,
     sign_confirmation_token,
     verify_confirmation_token,
     verify_confirmation_token_for_cancel,
@@ -76,11 +79,15 @@ from .schemas import (
     R3ReminderDispatchRequest,
     R3ReminderLogOut,
     R3ReminderPreviewItemOut,
+    R3ReversalCommitRequest,
+    R3ReversalPreviewOut,
+    R3ReversalPreviewRequest,
     R3ShopSettingsOut,
     R3ShopSettingsUpdate,
     R3TransactionCancelOut,
     R3TransactionCancelRequest,
     R3TransactionCommitRequest,
+    R3TransactionDetailOut,
     R3TransactionOut,
     R3TransactionPreviewOut,
     R3TransactionPreviewRequest,
@@ -274,6 +281,18 @@ class R3BusinessService:
             updated_at=_ensure_utc(customer.updated_at).isoformat(),
         )
 
+    def _get_reversal_map(
+        self, session: Session, *, shop_id: int, customer_id: Optional[int] = None
+    ) -> dict[int, int]:
+        stmt = select(LedgerTransaction.reverses_tx_id, LedgerTransaction.id).where(
+            LedgerTransaction.shop_id == shop_id,
+            LedgerTransaction.tx_type == "REVERSAL",
+            LedgerTransaction.reverses_tx_id.is_not(None),
+        )
+        if customer_id is not None:
+            stmt = stmt.where(LedgerTransaction.customer_id == customer_id)
+        return {int(orig_id): int(rev_id) for orig_id, rev_id in session.execute(stmt).all()}
+
     def _to_tx_out(
         self,
         tx: LedgerTransaction,
@@ -281,6 +300,8 @@ class R3BusinessService:
         customer_name: str,
         created_by_name: str = "",
         running_balance_paise: Optional[int] = None,
+        is_reversed: bool = False,
+        reversed_by_tx_id: Optional[int] = None,
         duplicate_prevented: bool = False,
     ) -> R3TransactionOut:
         return R3TransactionOut(
@@ -302,6 +323,8 @@ class R3BusinessService:
             running_balance_display=(
                 format_inr(running_balance_paise) if running_balance_paise is not None else ""
             ),
+            is_reversed=is_reversed,
+            reversed_by_tx_id=reversed_by_tx_id,
             created_at=_ensure_utc(tx.created_at).isoformat(),
             duplicate_prevented=duplicate_prevented,
         )
@@ -840,6 +863,9 @@ class R3BusinessService:
             actor_names = self._get_user_names(
                 session, [t.created_by_user_id for t in paged_txs]
             )
+            reversal_map = self._get_reversal_map(
+                session, shop_id=ctx.shop_id, customer_id=customer.id
+            )
             dup_warnings = self._find_duplicate_warnings(
                 session,
                 shop_id=ctx.shop_id,
@@ -864,6 +890,8 @@ class R3BusinessService:
                         if t.created_by_user_id is not None
                         else "",
                         running_balance_paise=running_map.get(t.id),
+                        is_reversed=t.id in reversal_map,
+                        reversed_by_tx_id=reversal_map.get(t.id),
                     )
                     for t in paged_txs
                 ],
@@ -894,7 +922,27 @@ class R3BusinessService:
         assert_shop_permission(ctx, PERM_CUSTOMER_UPDATE)
         session = self.session_factory()
         try:
-            customer = self._get_scoped_customer(session, shop_id=ctx.shop_id, customer_id=customer_id)
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            mem_stmt = select(ShopMembership).where(
+                ShopMembership.user_id == ctx.user_id,
+                ShopMembership.shop_id == ctx.shop_id,
+                ShopMembership.status == "ACTIVE",
+            )
+            if dialect_name == "postgresql":
+                mem_stmt = mem_stmt.with_for_update()
+            if session.scalar(mem_stmt) is None:
+                raise R3BusinessError("Membership is no longer active.", status_code=403)
+            cust_stmt = select(Customer).where(
+                Customer.id == customer_id,
+                Customer.shop_id == ctx.shop_id,
+            )
+            if dialect_name == "postgresql":
+                cust_stmt = cust_stmt.with_for_update()
+            customer = session.scalar(cust_stmt)
+            if customer is None:
+                raise R3BusinessError("Customer not found in this shop.", status_code=404)
             if payload.name is not None:
                 clean_name = " ".join(payload.name.strip().split())
                 if not clean_name:
@@ -1076,7 +1124,15 @@ class R3BusinessService:
                 mem_stmt = mem_stmt.with_for_update()
             if session.scalar(mem_stmt) is None:
                 raise R3BusinessError("Membership is no longer active.", status_code=403)
-            customer = self._get_scoped_customer(session, shop_id=ctx.shop_id, customer_id=customer_id)
+            cust_stmt = select(Customer).where(
+                Customer.id == customer_id,
+                Customer.shop_id == ctx.shop_id,
+            )
+            if dialect_name == "postgresql":
+                cust_stmt = cust_stmt.with_for_update()
+            customer = session.scalar(cust_stmt)
+            if customer is None:
+                raise R3BusinessError("Customer not found in this shop.", status_code=404)
             if (payload.whatsapp_opted_in is True or payload.sms_opted_in is True) and not (
                 customer.phone or ""
             ).strip():
@@ -1170,6 +1226,9 @@ class R3BusinessService:
             actor_names = self._get_user_names(
                 session, [t.created_by_user_id for t in txs]
             )
+            reversal_map = self._get_reversal_map(
+                session, shop_id=ctx.shop_id, customer_id=customer_id
+            )
             return [
                 self._to_tx_out(
                     t,
@@ -1177,9 +1236,412 @@ class R3BusinessService:
                     created_by_name=actor_names.get(t.created_by_user_id, "")
                     if t.created_by_user_id is not None
                     else "",
+                    is_reversed=t.id in reversal_map,
+                    reversed_by_tx_id=reversal_map.get(t.id),
                 )
                 for t in txs
             ]
+        finally:
+            session.close()
+
+    def get_transaction_detail(self, ctx: ShopContext, transaction_id: int) -> R3TransactionDetailOut:
+        assert_shop_permission(ctx, PERM_TRANSACTION_VIEW)
+        session = self.session_factory()
+        try:
+            tx = session.scalar(
+                select(LedgerTransaction).where(
+                    LedgerTransaction.id == transaction_id,
+                    LedgerTransaction.shop_id == ctx.shop_id,
+                )
+            )
+            if tx is None:
+                raise R3BusinessError("Transaction not found in this shop.", status_code=404)
+            customer = self._get_scoped_customer(
+                session, shop_id=ctx.shop_id, customer_id=tx.customer_id
+            )
+            chrono_txs = session.scalars(
+                select(LedgerTransaction)
+                .where(
+                    LedgerTransaction.shop_id == ctx.shop_id,
+                    LedgerTransaction.customer_id == customer.id,
+                )
+                .order_by(LedgerTransaction.created_at.asc(), LedgerTransaction.id.asc())
+            ).all()
+            tx_by_id = {t.id: t for t in chrono_txs}
+            running = 0
+            prev_bal: Optional[int] = None
+            after_bal: Optional[int] = None
+            for t in chrono_txs:
+                before = running
+                amt = int(t.amount_paise)
+                if t.tx_type == "CREDIT":
+                    running += amt
+                elif t.tx_type == "PAYMENT":
+                    running -= amt
+                elif t.tx_type == "REVERSAL" and t.reverses_tx_id in tx_by_id:
+                    orig = tx_by_id[t.reverses_tx_id]
+                    if orig.tx_type == "CREDIT":
+                        running -= amt
+                    elif orig.tx_type == "PAYMENT":
+                        running += amt
+                if t.id == tx.id:
+                    prev_bal = before
+                    after_bal = running
+                    break
+
+            reversal_map = self._get_reversal_map(
+                session, shop_id=ctx.shop_id, customer_id=customer.id
+            )
+            actor_names = self._get_user_names(session, [tx.created_by_user_id])
+            actor_name = (
+                actor_names.get(tx.created_by_user_id, "")
+                if tx.created_by_user_id is not None
+                else ""
+            )
+            reversal_reason = ""
+            if tx.tx_type == "REVERSAL" and tx.note.startswith("Reversal: "):
+                reversal_reason = tx.note[len("Reversal: ") :].strip()
+            return R3TransactionDetailOut(
+                transaction=self._to_tx_out(
+                    tx,
+                    customer_name=customer.name,
+                    created_by_name=actor_name,
+                    running_balance_paise=after_bal,
+                    is_reversed=tx.id in reversal_map,
+                    reversed_by_tx_id=reversal_map.get(tx.id),
+                ),
+                previous_balance_paise=prev_bal,
+                previous_balance_display=format_inr(prev_bal) if prev_bal is not None else "",
+                balance_after_paise=after_bal,
+                balance_after_display=format_inr(after_bal) if after_bal is not None else "",
+                original_tx_id=tx.reverses_tx_id,
+                reversed_by_tx_id=reversal_map.get(tx.id),
+                is_reversed=tx.id in reversal_map,
+                reversal_reason=reversal_reason,
+                receipt_reference=f"VK-{ctx.shop_id}-{tx.id}",
+                receipt_disclaimer=(
+                    "VoiceKhata digital khata acknowledgement. This is a shop ledger record, "
+                    "not a bank transfer or payment gateway receipt."
+                ),
+            )
+        finally:
+            session.close()
+
+    def preview_reversal(
+        self, ctx: ShopContext, transaction_id: int, payload: R3ReversalPreviewRequest
+    ) -> R3ReversalPreviewOut:
+        assert_shop_permission(ctx, PERM_TRANSACTION_REVERSE)
+        clean_reason = " ".join(payload.reason.strip().split())
+        if len(clean_reason) < 3:
+            raise R3BusinessError("A reversal reason of at least 3 characters is required.", status_code=400)
+
+        session = self.session_factory()
+        try:
+            orig = session.scalar(
+                select(LedgerTransaction).where(
+                    LedgerTransaction.id == transaction_id,
+                    LedgerTransaction.shop_id == ctx.shop_id,
+                )
+            )
+            if orig is None:
+                raise R3BusinessError("Transaction not found in this shop.", status_code=404)
+            if orig.tx_type == "REVERSAL" or orig.tx_type not in ("CREDIT", "PAYMENT"):
+                raise R3BusinessError("Reversal of a reversal is not allowed.", status_code=400)
+
+            existing_rev = session.scalar(
+                select(LedgerTransaction).where(
+                    LedgerTransaction.shop_id == ctx.shop_id,
+                    LedgerTransaction.reverses_tx_id == orig.id,
+                )
+            )
+            if existing_rev is not None:
+                raise R3BusinessError("This transaction has already been reversed.", status_code=409)
+
+            customer = self._get_scoped_customer(
+                session, shop_id=ctx.shop_id, customer_id=orig.customer_id
+            )
+            if customer.is_archived:
+                raise R3BusinessError(
+                    "Customer is archived. Restore the customer before reversing a transaction.",
+                    status_code=400,
+                )
+
+            balances = self._compute_shop_balances(
+                session, shop_id=ctx.shop_id, customer_ids=[customer.id]
+            )
+            current_bal = balances.get(customer.id, 0)
+            amt = int(orig.amount_paise)
+            if orig.tx_type == "CREDIT":
+                if amt > current_bal:
+                    raise R3BusinessError(
+                        f"Cannot reverse credit of {format_inr(amt)} because {customer.name} only owes {format_inr(current_bal)}.",
+                        status_code=400,
+                    )
+                projected_bal = current_bal - amt
+            else:
+                projected_bal = current_bal + amt
+
+            client_tx_id = (payload.client_tx_id or "").strip() or f"rev-{uuid.uuid4().hex[:20]}"
+            token = sign_confirmation_token(
+                secret=self.auth_config.auth_secret,
+                user_id=ctx.user_id,
+                session_id=ctx.session_id,
+                shop_id=ctx.shop_id,
+                shop_context_version=ctx.shop_context_version,
+                customer_id=customer.id,
+                tx_type="REVERSAL",
+                amount_paise=amt,
+                client_tx_id=client_tx_id,
+                expected_balance_paise=projected_bal,
+                ttl_seconds=300,
+                reverses_tx_id=orig.id,
+                reason_hash=hash_reversal_reason(clean_reason),
+            )
+            self._log_audit(
+                session,
+                shop_id=ctx.shop_id,
+                actor_user_id=ctx.user_id,
+                action="REVERSAL_PREVIEWED",
+                entity_type="transaction",
+                entity_id=str(orig.id),
+                metadata={
+                    "customer_id": customer.id,
+                    "amount_paise": amt,
+                    "reason": clean_reason,
+                    "client_tx_id": client_tx_id,
+                },
+            )
+            session.commit()
+            return R3ReversalPreviewOut(
+                shop_id=ctx.shop_id,
+                customer_id=customer.id,
+                customer_name=customer.name,
+                original_tx_id=orig.id,
+                original_tx_type=orig.tx_type,  # type: ignore[arg-type]
+                amount_paise=amt,
+                amount_display=format_inr(amt),
+                current_balance_paise=current_bal,
+                projected_balance_paise=projected_bal,
+                projected_balance_display=format_inr(projected_bal),
+                reason=clean_reason,
+                client_tx_id=client_tx_id,
+                confirmation_token=token,
+                expires_in_seconds=300,
+            )
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def commit_reversal(
+        self, ctx: ShopContext, transaction_id: int, payload: R3ReversalCommitRequest
+    ) -> R3TransactionOut:
+        assert_shop_permission(ctx, PERM_TRANSACTION_REVERSE)
+        clean_reason = " ".join(payload.reason.strip().split())
+        if len(clean_reason) < 3:
+            raise R3BusinessError("A reversal reason of at least 3 characters is required.", status_code=400)
+
+        session = self.session_factory()
+        try:
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+            # Canonical lock ordering: AuthSession -> ShopMembership -> Customer -> LedgerTransaction
+            sess_stmt = select(AuthSession).where(AuthSession.id == ctx.session_id)
+            if dialect_name == "postgresql":
+                sess_stmt = sess_stmt.with_for_update()
+            auth_session = session.scalar(sess_stmt)
+            now = utc_now()
+            if (
+                auth_session is None
+                or auth_session.user_id != ctx.user_id
+                or auth_session.revoked_at is not None
+                or _ensure_utc(auth_session.expires_at) <= now
+                or auth_session.active_shop_id != ctx.shop_id
+                or int(auth_session.shop_context_version) != ctx.shop_context_version
+            ):
+                raise R3BusinessError(
+                    "Session or shop context changed. Please preview the reversal again.",
+                    status_code=409,
+                )
+
+            mem_stmt = select(ShopMembership).where(
+                ShopMembership.user_id == ctx.user_id,
+                ShopMembership.shop_id == ctx.shop_id,
+                ShopMembership.status == "ACTIVE",
+            )
+            if dialect_name == "postgresql":
+                mem_stmt = mem_stmt.with_for_update()
+            membership = session.scalar(mem_stmt)
+            if membership is None:
+                raise R3BusinessError("Shop membership is no longer active.", status_code=403)
+
+            orig_stmt = select(LedgerTransaction).where(
+                LedgerTransaction.id == transaction_id,
+                LedgerTransaction.shop_id == ctx.shop_id,
+            )
+            if dialect_name == "postgresql":
+                orig_stmt = orig_stmt.with_for_update()
+            orig = session.scalar(orig_stmt)
+            if orig is None:
+                raise R3BusinessError("Transaction not found in this shop.", status_code=404)
+
+            cust_stmt = select(Customer).where(
+                Customer.id == orig.customer_id,
+                Customer.shop_id == ctx.shop_id,
+            )
+            if dialect_name == "postgresql":
+                cust_stmt = cust_stmt.with_for_update()
+            customer = session.scalar(cust_stmt)
+            if customer is None:
+                raise R3BusinessError("Customer not found in this shop.", status_code=404)
+            if customer.is_archived:
+                raise R3BusinessError(
+                    "Customer is archived. Restore the customer before reversing a transaction.",
+                    status_code=400,
+                )
+
+            # Idempotency check BEFORE token/duplicate reversal errors so valid network retries succeed cleanly
+            existing_idem = session.scalar(
+                select(LedgerTransaction).where(
+                    LedgerTransaction.shop_id == ctx.shop_id,
+                    LedgerTransaction.client_tx_id == payload.client_tx_id,
+                )
+            )
+            if existing_idem is not None:
+                if (
+                    existing_idem.tx_type != "REVERSAL"
+                    or existing_idem.reverses_tx_id != orig.id
+                    or existing_idem.customer_id != customer.id
+                    or int(existing_idem.amount_paise) != int(orig.amount_paise)
+                    or (existing_idem.note or "") != f"Reversal: {clean_reason}"[:300]
+                ):
+                    raise R3BusinessError(
+                        "Conflicting reversal request for existing client_tx_id.",
+                        status_code=409,
+                    )
+                actor_names = self._get_user_names(session, [existing_idem.created_by_user_id])
+                actor_name = (
+                    actor_names.get(existing_idem.created_by_user_id, "")
+                    if existing_idem.created_by_user_id is not None
+                    else ""
+                )
+                return self._to_tx_out(
+                    existing_idem,
+                    customer_name=customer.name,
+                    created_by_name=actor_name,
+                    duplicate_prevented=True,
+                )
+
+            amt = int(orig.amount_paise)
+            try:
+                token_data = verify_confirmation_token(
+                    secret=self.auth_config.auth_secret,
+                    token=payload.confirmation_token,
+                    expected_user_id=ctx.user_id,
+                    expected_session_id=ctx.session_id,
+                    expected_shop_id=ctx.shop_id,
+                    expected_shop_context_version=ctx.shop_context_version,
+                    expected_customer_id=customer.id,
+                    expected_tx_type="REVERSAL",
+                    expected_amount_paise=amt,
+                    expected_client_tx_id=payload.client_tx_id,
+                    expected_reverses_tx_id=orig.id,
+                    expected_reason_hash=hash_reversal_reason(clean_reason),
+                )
+            except ConfirmationTokenError as exc:
+                raise R3BusinessError(str(exc), status_code=400) from exc
+
+            revocation_id = hashlib.sha256(
+                f"{ctx.shop_id}:{token_data.jti}:{token_data.client_tx_id}".encode("utf-8")
+            ).hexdigest()
+            cancelled_event = session.scalar(
+                select(AuditEvent).where(
+                    AuditEvent.shop_id == ctx.shop_id,
+                    AuditEvent.action == "CONFIRMATION_CANCELLED",
+                    AuditEvent.entity_type == "confirmation_token",
+                    AuditEvent.entity_id == revocation_id,
+                )
+            )
+            if cancelled_event is not None:
+                raise R3BusinessError(
+                    "This reversal preview was cancelled and cannot be executed.",
+                    status_code=409,
+                )
+
+            if orig.tx_type == "REVERSAL" or orig.tx_type not in ("CREDIT", "PAYMENT"):
+                raise R3BusinessError("Reversal of a reversal is not allowed.", status_code=400)
+
+            existing_rev = session.scalar(
+                select(LedgerTransaction).where(
+                    LedgerTransaction.shop_id == ctx.shop_id,
+                    LedgerTransaction.reverses_tx_id == orig.id,
+                )
+            )
+            if existing_rev is not None:
+                raise R3BusinessError("This transaction has already been reversed.", status_code=409)
+
+            balances = self._compute_shop_balances(
+                session, shop_id=ctx.shop_id, customer_ids=[customer.id]
+            )
+            current_bal = balances.get(customer.id, 0)
+            if orig.tx_type == "CREDIT" and amt > current_bal:
+                raise R3BusinessError(
+                    f"Cannot reverse credit of {format_inr(amt)} because {customer.name} only owes {format_inr(current_bal)}.",
+                    status_code=400,
+                )
+
+            rev_tx = LedgerTransaction(
+                shop_id=ctx.shop_id,
+                customer_id=customer.id,
+                client_tx_id=payload.client_tx_id,
+                tx_type="REVERSAL",
+                amount_paise=amt,
+                note=f"Reversal: {clean_reason}"[:300],
+                source="manual",
+                created_by_user_id=ctx.user_id,
+                reverses_tx_id=orig.id,
+                raw_transcript=None,
+                language_hint=None,
+                created_at=now,
+            )
+            session.add(rev_tx)
+            try:
+                session.flush()
+            except IntegrityError as exc:
+                raise R3BusinessError(
+                    "This transaction has already been reversed or conflicts with an existing entry.",
+                    status_code=409,
+                ) from exc
+
+            self._log_audit(
+                session,
+                shop_id=ctx.shop_id,
+                actor_user_id=ctx.user_id,
+                action="TRANSACTION_REVERSED",
+                entity_type="transaction",
+                entity_id=str(rev_tx.id),
+                metadata={
+                    "original_tx_id": orig.id,
+                    "original_tx_type": orig.tx_type,
+                    "customer_id": customer.id,
+                    "amount_paise": amt,
+                    "reason": clean_reason,
+                    "client_tx_id": payload.client_tx_id,
+                },
+            )
+            session.commit()
+            actor_names = self._get_user_names(session, [ctx.user_id])
+            return self._to_tx_out(
+                rev_tx,
+                customer_name=customer.name,
+                created_by_name=actor_names.get(ctx.user_id, ""),
+            )
+        except Exception:
+            session.rollback()
+            raise
         finally:
             session.close()
 
@@ -1189,7 +1651,15 @@ class R3BusinessService:
         if payload.amount_paise is not None:
             amount_paise = int(payload.amount_paise)
         elif payload.amount_rupees is not None:
-            amount_paise = rupees_to_paise(payload.amount_rupees)
+            raw_amt_str = str(payload.amount_rupees).strip()
+            if "." in raw_amt_str and len(raw_amt_str.split(".", 1)[1]) > 2:
+                raise R3BusinessError(
+                    "Amount cannot have more than 2 decimal places.", status_code=400
+                )
+            try:
+                amount_paise = rupees_to_paise(payload.amount_rupees)
+            except ValueError as exc:
+                raise R3BusinessError(str(exc), status_code=400) from exc
         else:
             raise R3BusinessError("Amount is required.", status_code=400)
         if amount_paise <= 0:

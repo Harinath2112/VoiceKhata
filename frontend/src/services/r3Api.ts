@@ -10,12 +10,14 @@ import type {
   R3ReminderDispatchResult,
   R3ReminderLog,
   R3ReminderPreviewItem,
+  R3ReversalPreview,
   R3ShopSettings,
   R3SupportedLang,
   R3TeamActivity,
   R3TeamMember,
   R3TeamOverview,
   R3Transaction,
+  R3TransactionDetail,
   R3TransactionPreview,
   R3TxKind,
   R3UserInvitation,
@@ -325,6 +327,52 @@ export const r3Api = {
   ): Promise<{ cancelled: boolean; client_tx_id: string; message: string }> {
     return r3Request(
       '/api/r3/transactions/cancel',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
+  },
+
+  getTransactionDetail(
+    accessToken: string,
+    transactionId: number,
+    signal?: AbortSignal,
+  ): Promise<R3TransactionDetail> {
+    return r3Request<R3TransactionDetail>(
+      `/api/r3/transactions/${transactionId}`,
+      accessToken,
+      { signal },
+    );
+  },
+
+  previewReversal(
+    accessToken: string,
+    transactionId: number,
+    body: { reason: string; client_tx_id?: string },
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3ReversalPreview> {
+    return r3Request<R3ReversalPreview>(
+      `/api/r3/transactions/${transactionId}/reverse/preview`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
+  },
+
+  commitReversal(
+    accessToken: string,
+    transactionId: number,
+    body: { reason: string; client_tx_id: string; confirmation_token: string },
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3Transaction> {
+    return r3Request<R3Transaction>(
+      `/api/r3/transactions/${transactionId}/reverse`,
       accessToken,
       {
         method: 'POST',

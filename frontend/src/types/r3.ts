@@ -90,8 +90,41 @@ export interface R3Transaction {
   created_by_name?: string;
   running_balance_paise?: number | null;
   running_balance_display?: string;
+  is_reversed?: boolean;
+  reversed_by_tx_id?: number | null;
   created_at: string;
   duplicate_prevented: boolean;
+}
+
+export interface R3ReversalPreview {
+  shop_id: number;
+  customer_id: number;
+  customer_name: string;
+  original_tx_id: number;
+  original_tx_type: R3TxKind;
+  amount_paise: number;
+  amount_display: string;
+  current_balance_paise: number;
+  projected_balance_paise: number;
+  projected_balance_display: string;
+  reason: string;
+  client_tx_id: string;
+  confirmation_token: string;
+  expires_in_seconds: number;
+}
+
+export interface R3TransactionDetail {
+  transaction: R3Transaction;
+  previous_balance_paise: number | null;
+  previous_balance_display: string;
+  balance_after_paise: number | null;
+  balance_after_display: string;
+  original_tx_id: number | null;
+  reversed_by_tx_id: number | null;
+  is_reversed: boolean;
+  reversal_reason: string;
+  receipt_reference: string;
+  receipt_disclaimer: string;
 }
 
 export interface R3CustomerDetail {

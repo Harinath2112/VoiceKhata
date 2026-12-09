@@ -642,6 +642,38 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert pg_dash_arch["total_outstanding_paise"] >= before_bal + 50000
         assert client_a.post(f"/api/r3/customers/{ramesh_id}/restore", headers=headers_a).status_code == 200
 
+        # Phase 11 PostgreSQL checks: reversal locking, unique constraint, receipt, and idempotency
+        pg_rev_pv1 = client_a.post(
+            f"/api/r3/transactions/{pg_v_commit.json()['id']}/reverse/preview",
+            headers=headers_a,
+            json={"reason": "PG correction 1"},
+        ).json()
+        pg_rev_pv2 = client_a.post(
+            f"/api/r3/transactions/{pg_v_commit.json()['id']}/reverse/preview",
+            headers=headers_a,
+            json={"reason": "PG correction 2"},
+        ).json()
+
+        def _pg_rev(pv):
+            with TestClient(app) as c_pg:
+                return c_pg.post(
+                    f"/api/r3/transactions/{pg_v_commit.json()['id']}/reverse",
+                    headers=headers_a,
+                    json={
+                        "reason": pv["reason"],
+                        "client_tx_id": pv["client_tx_id"],
+                        "confirmation_token": pv["confirmation_token"],
+                    },
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pg_pool:
+            pg_rev_codes = list(pg_pool.map(_pg_rev, [pg_rev_pv1, pg_rev_pv2]))
+        assert sorted(pg_rev_codes) == [201, 409]
+
+        pg_rcpt = client_a.get(f"/api/r3/transactions/{pg_v_commit.json()['id']}", headers=headers_a)
+        assert pg_rcpt.status_code == 200
+        assert pg_rcpt.json()["is_reversed"] is True
+
 
 @pytest.mark.postgres
 def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> None:
