@@ -628,3 +628,110 @@ def test_cancelled_confirmation_creates_no_ledger_record_and_cannot_execute(tmp_
 
         # Still zero ledger records
         assert client.get(f"/api/r3/transactions?customer_id={cid}", headers=headers).json() == []
+
+        # Alternate token encoding (e.g. extra padding) cannot evade cancellation
+        alt_token = prev["confirmation_token"] + "=="
+        alt_replay = client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 30000,
+                "client_tx_id": prev["client_tx_id"],
+                "confirmation_token": alt_token,
+            },
+        )
+        assert alt_replay.status_code in (400, 409)
+        assert client.get(f"/api/r3/transactions?customer_id={cid}", headers=headers).json() == []
+
+
+def test_concurrent_cancel_vs_commit_and_stale_tab_headers(tmp_path: Path) -> None:
+    app, factory, provider = _build_app(tmp_path)
+    with TestClient(app) as client:
+        tok, uid, shop_a = _register_shop(
+            client, provider, phone="9876543250", shop_name="Race Shop A"
+        )
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        with factory() as s:
+            shop_b = Shop(name="Race Shop B", status="ACTIVE", created_at=utc_now())
+            s.add(shop_b)
+            s.flush()
+            s.add(
+                ShopMembership(
+                    shop_id=shop_b.id,
+                    user_id=uid,
+                    role="OWNER",
+                    status="ACTIVE",
+                    created_at=utc_now(),
+                )
+            )
+            s.commit()
+            shop_b_id = shop_b.id
+
+        cid = client.post(
+            "/api/r3/customers",
+            headers=headers,
+            json={"name": "Race Customer", "phone": "9876588888"},
+        ).json()["id"]
+
+        prev = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": 200},
+        ).json()
+
+        def _do_cancel():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/transactions/cancel",
+                    headers=headers,
+                    json={
+                        "client_tx_id": prev["client_tx_id"],
+                        "confirmation_token": prev["confirmation_token"],
+                    },
+                )
+
+        def _do_commit():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/transactions",
+                    headers=headers,
+                    json={
+                        "customer_id": cid,
+                        "tx_type": "CREDIT",
+                        "amount_paise": 20000,
+                        "client_tx_id": prev["client_tx_id"],
+                        "confirmation_token": prev["confirmation_token"],
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_cancel = pool.submit(_do_cancel)
+            f_commit = pool.submit(_do_commit)
+            r_cancel = f_cancel.result()
+            r_commit = f_commit.result()
+
+        # Mutually exclusive outcomes
+        assert (r_cancel.status_code, r_commit.status_code) in ((200, 409), (409, 201))
+        txs = client.get(f"/api/r3/transactions?customer_id={cid}", headers=headers).json()
+        if r_cancel.status_code == 200:
+            assert txs == []
+        else:
+            assert len(txs) == 1
+
+        # Stale-tab X-Shop-Id / X-Shop-Context-Version rejected after shop switch
+        sel = client.post("/api/auth/select-shop", headers=headers, json={"shop_id": shop_b_id})
+        assert sel.status_code == 200
+        stale_create = client.post(
+            "/api/r3/customers",
+            headers={
+                **headers,
+                "X-Shop-Id": str(shop_a),
+                "X-Shop-Context-Version": "1",
+            },
+            json={"name": "Wrong Shop Customer"},
+        )
+        assert stale_create.status_code == 409
+        assert client.get("/api/r3/customers", headers=headers).json() == []

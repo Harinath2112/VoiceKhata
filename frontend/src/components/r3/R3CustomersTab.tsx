@@ -120,12 +120,16 @@ export function R3CustomersTab({
     setCreating(true);
     setError(null);
     try {
-      const created = await r3Api.createCustomer(accessToken, {
-        name: newName,
-        phone: newPhone,
-        address: newAddress,
-        preferred_language: newLang,
-      });
+      const created = await r3Api.createCustomer(
+        accessToken,
+        {
+          name: newName,
+          phone: newPhone,
+          address: newAddress,
+          preferred_language: newLang,
+        },
+        { shopId },
+      );
       setNewName('');
       setNewPhone('');
       setNewAddress('');
@@ -152,13 +156,17 @@ export function R3CustomersTab({
     setError(null);
     setTxMessage(null);
     try {
-      const res = await r3Api.previewTransaction(accessToken, {
-        customer_id: detail.customer.id,
-        tx_type: txType,
-        amount_rupees: amt,
-        note: txNote,
-        source: 'MANUAL',
-      });
+      const res = await r3Api.previewTransaction(
+        accessToken,
+        {
+          customer_id: detail.customer.id,
+          tx_type: txType,
+          amount_rupees: amt,
+          note: txNote,
+          source: 'MANUAL',
+        },
+        { shopId },
+      );
       if (res.shop_id === shopId) {
         setPreview(res);
       }
@@ -174,15 +182,19 @@ export function R3CustomersTab({
     setTxBusy(true);
     setError(null);
     try {
-      const saved = await r3Api.commitTransaction(accessToken, {
-        customer_id: preview.customer_id,
-        tx_type: preview.tx_type,
-        amount_paise: preview.amount_paise,
-        note: txNote,
-        source: 'MANUAL',
-        client_tx_id: preview.client_tx_id,
-        confirmation_token: preview.confirmation_token,
-      });
+      const saved = await r3Api.commitTransaction(
+        accessToken,
+        {
+          customer_id: preview.customer_id,
+          tx_type: preview.tx_type,
+          amount_paise: preview.amount_paise,
+          note: txNote,
+          source: 'MANUAL',
+          client_tx_id: preview.client_tx_id,
+          confirmation_token: preview.confirmation_token,
+        },
+        { shopId },
+      );
       setPreview(null);
       setAmountRupees('');
       setTxNote('');
@@ -203,9 +215,14 @@ export function R3CustomersTab({
     if (!detail) return;
     setError(null);
     try {
-      await r3Api.updateConsents(accessToken, detail.customer.id, {
-        [channel]: nextValue,
-      });
+      await r3Api.updateConsents(
+        accessToken,
+        detail.customer.id,
+        {
+          [channel]: nextValue,
+        },
+        { shopId },
+      );
       await Promise.all([loadDetail(detail.customer.id), loadCustomers()]);
     } catch (err) {
       setError(err instanceof R3ApiError ? err.detail : 'Failed to update consent.');
@@ -216,7 +233,7 @@ export function R3CustomersTab({
     if (!detail) return;
     setError(null);
     try {
-      await r3Api.archiveCustomer(accessToken, detail.customer.id);
+      await r3Api.archiveCustomer(accessToken, detail.customer.id, { shopId });
       setPreview(null);
       await Promise.all([loadDetail(detail.customer.id), loadCustomers()]);
       onDataChanged();
@@ -528,19 +545,35 @@ export function R3CustomersTab({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            const pending = preview;
-                            setPreview(null);
-                            if (pending) {
-                              void r3Api
-                                .cancelTransaction(accessToken, {
-                                  client_tx_id: pending.client_tx_id,
-                                  confirmation_token: pending.confirmation_token,
-                                })
-                                .catch(() => {});
+                          disabled={txBusy}
+                          onClick={async () => {
+                            if (!preview) return;
+                            setTxBusy(true);
+                            setError(null);
+                            try {
+                              const res = await r3Api.cancelTransaction(
+                                accessToken,
+                                {
+                                  client_tx_id: preview.client_tx_id,
+                                  confirmation_token: preview.confirmation_token,
+                                },
+                                { shopId },
+                              );
+                              if (res.cancelled) {
+                                setPreview(null);
+                                setTxMessage('Pending transaction cancelled.');
+                              }
+                            } catch (err) {
+                              setError(
+                                err instanceof R3ApiError
+                                  ? err.detail
+                                  : 'Failed to cancel pending transaction.',
+                              );
+                            } finally {
+                              setTxBusy(false);
                             }
                           }}
-                          className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 font-bold text-stone-700"
+                          className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 font-bold text-stone-700 disabled:opacity-60"
                         >
                           Cancel
                         </button>

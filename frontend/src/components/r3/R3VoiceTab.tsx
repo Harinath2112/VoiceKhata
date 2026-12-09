@@ -74,6 +74,7 @@ export function R3VoiceTab({
         accessToken,
         { transcript: clean, language },
         controller.signal,
+        { shopId },
       );
       if (controller.signal.aborted || res.shop_id !== shopId) return;
       setResult(res);
@@ -138,16 +139,20 @@ export function R3VoiceTab({
     setBusy(true);
     setError(null);
     try {
-      const tx = await r3Api.commitTransaction(accessToken, {
-        customer_id: result.parsed.matched_customer_id,
-        tx_type: result.intent as R3TxKind,
-        amount_paise: result.parsed.amount_paise,
-        note: result.parsed.note ?? '',
-        source: 'VOICE',
-        raw_transcript: result.transcript,
-        client_tx_id: result.client_tx_id,
-        confirmation_token: result.confirmation_token,
-      });
+      const tx = await r3Api.commitTransaction(
+        accessToken,
+        {
+          customer_id: result.parsed.matched_customer_id,
+          tx_type: result.intent as R3TxKind,
+          amount_paise: result.parsed.amount_paise,
+          note: result.parsed.note ?? '',
+          source: 'VOICE',
+          raw_transcript: result.transcript,
+          client_tx_id: result.client_tx_id,
+          confirmation_token: result.confirmation_token,
+        },
+        { shopId },
+      );
       setCommittedTx(tx);
       setResult(null);
       onDataChanged();
@@ -255,19 +260,43 @@ export function R3VoiceTab({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    const pending = result;
-                    setResult(null);
-                    if (pending?.client_tx_id && pending.confirmation_token) {
-                      void r3Api
-                        .cancelTransaction(accessToken, {
-                          client_tx_id: pending.client_tx_id,
-                          confirmation_token: pending.confirmation_token,
-                        })
-                        .catch(() => {});
+                  disabled={busy}
+                  onClick={async () => {
+                    if (!result?.client_tx_id || !result.confirmation_token) {
+                      setResult(null);
+                      return;
+                    }
+                    setBusy(true);
+                    setError(null);
+                    try {
+                      const res = await r3Api.cancelTransaction(
+                        accessToken,
+                        {
+                          client_tx_id: result.client_tx_id,
+                          confirmation_token: result.confirmation_token,
+                        },
+                        { shopId },
+                      );
+                      if (res.cancelled) {
+                        setResult({
+                          ...result,
+                          can_commit: false,
+                          confirmation_token: null,
+                          confirmation_prompt: null,
+                          assistant_reply: 'Pending voice transaction cancelled.',
+                        });
+                      }
+                    } catch (err) {
+                      setError(
+                        err instanceof R3ApiError
+                          ? err.detail
+                          : 'Failed to cancel pending voice transaction.',
+                      );
+                    } finally {
+                      setBusy(false);
                     }
                   }}
-                  className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-700"
+                  className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-700 disabled:opacity-60"
                 >
                   <X className="h-3.5 w-3.5" />
                   Cancel

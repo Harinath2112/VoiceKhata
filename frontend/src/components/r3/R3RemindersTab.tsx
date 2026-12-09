@@ -55,7 +55,7 @@ export function R3RemindersTab({ accessToken, shopId }: Props) {
     setSending(true);
     setError(null);
     try {
-      const res = await r3Api.dispatchReminders(accessToken, { channel });
+      const res = await r3Api.dispatchReminders(accessToken, { channel }, { shopId });
       if (res.shop_id === shopId) {
         setDispatchResult(res);
         await loadData();

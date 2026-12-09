@@ -228,10 +228,11 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
 @pytest.mark.postgres
 def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> None:
     """Verify Phase 4 migration 0004, multi-shop isolation, shop-switch invalidation, and PG locking."""
-    _require_postgres_enabled()
     cfg = _pg_config()
     engine = create_db_engine(cfg)
-    _run_alembic("upgrade", "head")
+    acfg = Config("alembic.ini")
+    acfg.set_main_option("sqlalchemy.url", cfg.database_url)
+    command.upgrade(acfg, "head")
 
     from backend.db.models import AuthSession, Shop, ShopMembership, utc_now
 
@@ -405,3 +406,43 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
 
         assert sorted(r.status_code for r in resps) in ([201, 400], [201, 409])
         assert client_a.get(f"/api/r3/customers/{cid_a}", headers=headers_a).json()["customer"]["balance_paise"] == 10000
+
+        # Concurrent cancellation vs commit on PostgreSQL FOR UPDATE
+        prev_race = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": cid_a, "tx_type": "CREDIT", "amount_rupees": 250},
+        ).json()
+
+        def _pg_cancel():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/transactions/cancel",
+                    headers=headers_a,
+                    json={
+                        "client_tx_id": prev_race["client_tx_id"],
+                        "confirmation_token": prev_race["confirmation_token"],
+                    },
+                )
+
+        def _pg_commit():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/transactions",
+                    headers=headers_a,
+                    json={
+                        "customer_id": cid_a,
+                        "tx_type": "CREDIT",
+                        "amount_paise": 25000,
+                        "client_tx_id": prev_race["client_tx_id"],
+                        "confirmation_token": prev_race["confirmation_token"],
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fc = pool.submit(_pg_cancel)
+            fm = pool.submit(_pg_commit)
+            rc = fc.result()
+            rm = fm.result()
+
+        assert (rc.status_code, rm.status_code) in ((200, 409), (409, 201))

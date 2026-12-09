@@ -459,66 +459,6 @@ class R3BusinessService:
         finally:
             session.close()
 
-    def cancel_transaction(
-        self, ctx: ShopContext, payload: R3TransactionCancelRequest
-    ) -> R3TransactionCancelOut:
-        try:
-            verify_confirmation_token_for_cancel(
-                secret=self.auth_config.auth_secret,
-                token=payload.confirmation_token,
-                expected_user_id=ctx.user_id,
-                expected_session_id=ctx.session_id,
-                expected_shop_id=ctx.shop_id,
-                expected_shop_context_version=ctx.shop_context_version,
-                expected_client_tx_id=payload.client_tx_id,
-            )
-        except ConfirmationTokenError as exc:
-            raise R3BusinessError(str(exc), status_code=400) from exc
-
-        token_digest = hashlib.sha256(payload.confirmation_token.encode("utf-8")).hexdigest()
-        session = self.session_factory()
-        try:
-            existing_tx = session.scalar(
-                select(LedgerTransaction).where(
-                    LedgerTransaction.shop_id == ctx.shop_id,
-                    LedgerTransaction.client_tx_id == payload.client_tx_id,
-                )
-            )
-            if existing_tx is not None:
-                raise R3BusinessError(
-                    "Transaction has already been committed and cannot be cancelled.",
-                    status_code=409,
-                )
-            already = session.scalar(
-                select(AuditEvent).where(
-                    AuditEvent.shop_id == ctx.shop_id,
-                    AuditEvent.action == "CONFIRMATION_CANCELLED",
-                    AuditEvent.entity_type == "confirmation_token",
-                    AuditEvent.entity_id == token_digest,
-                )
-            )
-            if already is None:
-                self._log_audit(
-                    session,
-                    shop_id=ctx.shop_id,
-                    actor_user_id=ctx.user_id,
-                    action="CONFIRMATION_CANCELLED",
-                    entity_type="confirmation_token",
-                    entity_id=token_digest,
-                    metadata={"client_tx_id": payload.client_tx_id},
-                )
-                session.commit()
-            return R3TransactionCancelOut(
-                cancelled=True,
-                client_tx_id=payload.client_tx_id,
-                message="Pending transaction confirmation cancelled.",
-            )
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()
-
     def get_customer_detail(self, ctx: ShopContext, customer_id: int) -> R3CustomerDetailOut:
         session = self.session_factory()
         try:
@@ -599,66 +539,6 @@ class R3BusinessService:
         finally:
             session.close()
 
-    def cancel_transaction(
-        self, ctx: ShopContext, payload: R3TransactionCancelRequest
-    ) -> R3TransactionCancelOut:
-        try:
-            verify_confirmation_token_for_cancel(
-                secret=self.auth_config.auth_secret,
-                token=payload.confirmation_token,
-                expected_user_id=ctx.user_id,
-                expected_session_id=ctx.session_id,
-                expected_shop_id=ctx.shop_id,
-                expected_shop_context_version=ctx.shop_context_version,
-                expected_client_tx_id=payload.client_tx_id,
-            )
-        except ConfirmationTokenError as exc:
-            raise R3BusinessError(str(exc), status_code=400) from exc
-
-        token_digest = hashlib.sha256(payload.confirmation_token.encode("utf-8")).hexdigest()
-        session = self.session_factory()
-        try:
-            existing_tx = session.scalar(
-                select(LedgerTransaction).where(
-                    LedgerTransaction.shop_id == ctx.shop_id,
-                    LedgerTransaction.client_tx_id == payload.client_tx_id,
-                )
-            )
-            if existing_tx is not None:
-                raise R3BusinessError(
-                    "Transaction has already been committed and cannot be cancelled.",
-                    status_code=409,
-                )
-            already = session.scalar(
-                select(AuditEvent).where(
-                    AuditEvent.shop_id == ctx.shop_id,
-                    AuditEvent.action == "CONFIRMATION_CANCELLED",
-                    AuditEvent.entity_type == "confirmation_token",
-                    AuditEvent.entity_id == token_digest,
-                )
-            )
-            if already is None:
-                self._log_audit(
-                    session,
-                    shop_id=ctx.shop_id,
-                    actor_user_id=ctx.user_id,
-                    action="CONFIRMATION_CANCELLED",
-                    entity_type="confirmation_token",
-                    entity_id=token_digest,
-                    metadata={"client_tx_id": payload.client_tx_id},
-                )
-                session.commit()
-            return R3TransactionCancelOut(
-                cancelled=True,
-                client_tx_id=payload.client_tx_id,
-                message="Pending transaction confirmation cancelled.",
-            )
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()
-
     def archive_customer(self, ctx: ShopContext, customer_id: int) -> R3CustomerOut:
         session = self.session_factory()
         try:
@@ -686,66 +566,6 @@ class R3BusinessService:
                 balance_paise=balances.get(customer.id, 0),
                 whatsapp_opted_in=wa,
                 sms_opted_in=sms,
-            )
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()
-
-    def cancel_transaction(
-        self, ctx: ShopContext, payload: R3TransactionCancelRequest
-    ) -> R3TransactionCancelOut:
-        try:
-            verify_confirmation_token_for_cancel(
-                secret=self.auth_config.auth_secret,
-                token=payload.confirmation_token,
-                expected_user_id=ctx.user_id,
-                expected_session_id=ctx.session_id,
-                expected_shop_id=ctx.shop_id,
-                expected_shop_context_version=ctx.shop_context_version,
-                expected_client_tx_id=payload.client_tx_id,
-            )
-        except ConfirmationTokenError as exc:
-            raise R3BusinessError(str(exc), status_code=400) from exc
-
-        token_digest = hashlib.sha256(payload.confirmation_token.encode("utf-8")).hexdigest()
-        session = self.session_factory()
-        try:
-            existing_tx = session.scalar(
-                select(LedgerTransaction).where(
-                    LedgerTransaction.shop_id == ctx.shop_id,
-                    LedgerTransaction.client_tx_id == payload.client_tx_id,
-                )
-            )
-            if existing_tx is not None:
-                raise R3BusinessError(
-                    "Transaction has already been committed and cannot be cancelled.",
-                    status_code=409,
-                )
-            already = session.scalar(
-                select(AuditEvent).where(
-                    AuditEvent.shop_id == ctx.shop_id,
-                    AuditEvent.action == "CONFIRMATION_CANCELLED",
-                    AuditEvent.entity_type == "confirmation_token",
-                    AuditEvent.entity_id == token_digest,
-                )
-            )
-            if already is None:
-                self._log_audit(
-                    session,
-                    shop_id=ctx.shop_id,
-                    actor_user_id=ctx.user_id,
-                    action="CONFIRMATION_CANCELLED",
-                    entity_type="confirmation_token",
-                    entity_id=token_digest,
-                    metadata={"client_tx_id": payload.client_tx_id},
-                )
-                session.commit()
-            return R3TransactionCancelOut(
-                cancelled=True,
-                client_tx_id=payload.client_tx_id,
-                message="Pending transaction confirmation cancelled.",
             )
         except Exception:
             session.rollback()
@@ -814,66 +634,6 @@ class R3BusinessService:
                 balance_paise=balances.get(customer.id, 0),
                 whatsapp_opted_in=wa,
                 sms_opted_in=sms,
-            )
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()
-
-    def cancel_transaction(
-        self, ctx: ShopContext, payload: R3TransactionCancelRequest
-    ) -> R3TransactionCancelOut:
-        try:
-            verify_confirmation_token_for_cancel(
-                secret=self.auth_config.auth_secret,
-                token=payload.confirmation_token,
-                expected_user_id=ctx.user_id,
-                expected_session_id=ctx.session_id,
-                expected_shop_id=ctx.shop_id,
-                expected_shop_context_version=ctx.shop_context_version,
-                expected_client_tx_id=payload.client_tx_id,
-            )
-        except ConfirmationTokenError as exc:
-            raise R3BusinessError(str(exc), status_code=400) from exc
-
-        token_digest = hashlib.sha256(payload.confirmation_token.encode("utf-8")).hexdigest()
-        session = self.session_factory()
-        try:
-            existing_tx = session.scalar(
-                select(LedgerTransaction).where(
-                    LedgerTransaction.shop_id == ctx.shop_id,
-                    LedgerTransaction.client_tx_id == payload.client_tx_id,
-                )
-            )
-            if existing_tx is not None:
-                raise R3BusinessError(
-                    "Transaction has already been committed and cannot be cancelled.",
-                    status_code=409,
-                )
-            already = session.scalar(
-                select(AuditEvent).where(
-                    AuditEvent.shop_id == ctx.shop_id,
-                    AuditEvent.action == "CONFIRMATION_CANCELLED",
-                    AuditEvent.entity_type == "confirmation_token",
-                    AuditEvent.entity_id == token_digest,
-                )
-            )
-            if already is None:
-                self._log_audit(
-                    session,
-                    shop_id=ctx.shop_id,
-                    actor_user_id=ctx.user_id,
-                    action="CONFIRMATION_CANCELLED",
-                    entity_type="confirmation_token",
-                    entity_id=token_digest,
-                    metadata={"client_tx_id": payload.client_tx_id},
-                )
-                session.commit()
-            return R3TransactionCancelOut(
-                cancelled=True,
-                client_tx_id=payload.client_tx_id,
-                message="Pending transaction confirmation cancelled.",
             )
         except Exception:
             session.rollback()
@@ -997,6 +757,15 @@ class R3BusinessService:
             if dialect_name == "sqlite":
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
+            # Acquire customer row lock first on PostgreSQL so commit and cancel serialize
+            stmt = select(Customer).where(
+                Customer.id == payload.customer_id,
+                Customer.shop_id == ctx.shop_id,
+            )
+            if dialect_name == "postgresql":
+                stmt = stmt.with_for_update()
+            customer = session.scalar(stmt)
+
             # Revalidate live session, user, shop, and membership state inside transaction lock
             auth_sess = session.get(AuthSession, ctx.session_id)
             if (
@@ -1033,13 +802,20 @@ class R3BusinessService:
                     status_code=403,
                 )
 
-            token_digest = hashlib.sha256(payload.confirmation_token.encode("utf-8")).hexdigest()
+            if customer is None:
+                raise R3BusinessError("Customer not found.", status_code=404)
+            if customer.is_archived:
+                raise R3BusinessError("Cannot record transaction for an archived customer.", status_code=400)
+
+            revocation_id = hashlib.sha256(
+                f"{ctx.shop_id}:{token_data.jti}:{token_data.client_tx_id}".encode("utf-8")
+            ).hexdigest()
             cancelled = session.scalar(
                 select(AuditEvent).where(
                     AuditEvent.shop_id == ctx.shop_id,
                     AuditEvent.action == "CONFIRMATION_CANCELLED",
                     AuditEvent.entity_type == "confirmation_token",
-                    AuditEvent.entity_id == token_digest,
+                    AuditEvent.entity_id == revocation_id,
                 )
             )
             if cancelled is not None:
@@ -1060,29 +836,14 @@ class R3BusinessService:
                     and existing.tx_type == payload.tx_type
                     and int(existing.amount_paise) == payload.amount_paise
                 ):
-                    cust = self._get_scoped_customer(
-                        session, shop_id=ctx.shop_id, customer_id=existing.customer_id
-                    )
                     session.rollback()
                     return self._to_tx_out(
-                        existing, customer_name=cust.name, duplicate_prevented=True
+                        existing, customer_name=customer.name, duplicate_prevented=True
                     )
                 raise R3BusinessError(
                     "Idempotency key conflict: client_tx_id already used for a different transaction.",
                     status_code=409,
                 )
-
-            stmt = select(Customer).where(
-                Customer.id == payload.customer_id,
-                Customer.shop_id == ctx.shop_id,
-            )
-            if dialect_name == "postgresql":
-                stmt = stmt.with_for_update()
-            customer = session.scalar(stmt)
-            if customer is None:
-                raise R3BusinessError("Customer not found.", status_code=404)
-            if customer.is_archived:
-                raise R3BusinessError("Cannot record transaction for an archived customer.", status_code=400)
 
             balances = self._compute_shop_balances(
                 session, shop_id=ctx.shop_id, customer_ids=[customer.id]
@@ -1142,7 +903,7 @@ class R3BusinessService:
         self, ctx: ShopContext, payload: R3TransactionCancelRequest
     ) -> R3TransactionCancelOut:
         try:
-            verify_confirmation_token_for_cancel(
+            token_data = verify_confirmation_token_for_cancel(
                 secret=self.auth_config.auth_secret,
                 token=payload.confirmation_token,
                 expected_user_id=ctx.user_id,
@@ -1154,9 +915,38 @@ class R3BusinessService:
         except ConfirmationTokenError as exc:
             raise R3BusinessError(str(exc), status_code=400) from exc
 
-        token_digest = hashlib.sha256(payload.confirmation_token.encode("utf-8")).hexdigest()
+        revocation_id = hashlib.sha256(
+            f"{ctx.shop_id}:{token_data.jti}:{token_data.client_tx_id}".encode("utf-8")
+        ).hexdigest()
         session = self.session_factory()
         try:
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+            stmt = select(Customer).where(
+                Customer.id == token_data.customer_id,
+                Customer.shop_id == ctx.shop_id,
+            )
+            if dialect_name == "postgresql":
+                stmt = stmt.with_for_update()
+            customer = session.scalar(stmt)
+            if customer is None:
+                raise R3BusinessError("Customer not found.", status_code=404)
+
+            auth_sess = session.get(AuthSession, ctx.session_id)
+            if (
+                auth_sess is None
+                or auth_sess.user_id != ctx.user_id
+                or auth_sess.revoked_at is not None
+                or auth_sess.active_shop_id != ctx.shop_id
+                or (auth_sess.shop_context_version or 1) != ctx.shop_context_version
+            ):
+                raise R3BusinessError(
+                    "Confirmation is no longer valid for the current shop or session.",
+                    status_code=409,
+                )
+
             existing_tx = session.scalar(
                 select(LedgerTransaction).where(
                     LedgerTransaction.shop_id == ctx.shop_id,
@@ -1173,7 +963,7 @@ class R3BusinessService:
                     AuditEvent.shop_id == ctx.shop_id,
                     AuditEvent.action == "CONFIRMATION_CANCELLED",
                     AuditEvent.entity_type == "confirmation_token",
-                    AuditEvent.entity_id == token_digest,
+                    AuditEvent.entity_id == revocation_id,
                 )
             )
             if already is None:
@@ -1183,8 +973,8 @@ class R3BusinessService:
                     actor_user_id=ctx.user_id,
                     action="CONFIRMATION_CANCELLED",
                     entity_type="confirmation_token",
-                    entity_id=token_digest,
-                    metadata={"client_tx_id": payload.client_tx_id},
+                    entity_id=revocation_id,
+                    metadata={"client_tx_id": payload.client_tx_id, "jti": token_data.jti},
                 )
                 session.commit()
             return R3TransactionCancelOut(
@@ -1509,66 +1299,6 @@ class R3BusinessService:
         finally:
             session.close()
 
-    def cancel_transaction(
-        self, ctx: ShopContext, payload: R3TransactionCancelRequest
-    ) -> R3TransactionCancelOut:
-        try:
-            verify_confirmation_token_for_cancel(
-                secret=self.auth_config.auth_secret,
-                token=payload.confirmation_token,
-                expected_user_id=ctx.user_id,
-                expected_session_id=ctx.session_id,
-                expected_shop_id=ctx.shop_id,
-                expected_shop_context_version=ctx.shop_context_version,
-                expected_client_tx_id=payload.client_tx_id,
-            )
-        except ConfirmationTokenError as exc:
-            raise R3BusinessError(str(exc), status_code=400) from exc
-
-        token_digest = hashlib.sha256(payload.confirmation_token.encode("utf-8")).hexdigest()
-        session = self.session_factory()
-        try:
-            existing_tx = session.scalar(
-                select(LedgerTransaction).where(
-                    LedgerTransaction.shop_id == ctx.shop_id,
-                    LedgerTransaction.client_tx_id == payload.client_tx_id,
-                )
-            )
-            if existing_tx is not None:
-                raise R3BusinessError(
-                    "Transaction has already been committed and cannot be cancelled.",
-                    status_code=409,
-                )
-            already = session.scalar(
-                select(AuditEvent).where(
-                    AuditEvent.shop_id == ctx.shop_id,
-                    AuditEvent.action == "CONFIRMATION_CANCELLED",
-                    AuditEvent.entity_type == "confirmation_token",
-                    AuditEvent.entity_id == token_digest,
-                )
-            )
-            if already is None:
-                self._log_audit(
-                    session,
-                    shop_id=ctx.shop_id,
-                    actor_user_id=ctx.user_id,
-                    action="CONFIRMATION_CANCELLED",
-                    entity_type="confirmation_token",
-                    entity_id=token_digest,
-                    metadata={"client_tx_id": payload.client_tx_id},
-                )
-                session.commit()
-            return R3TransactionCancelOut(
-                cancelled=True,
-                client_tx_id=payload.client_tx_id,
-                message="Pending transaction confirmation cancelled.",
-            )
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()
-
     def list_reminder_logs(self, ctx: ShopContext, *, limit: int = 50) -> list[R3ReminderLogOut]:
         session = self.session_factory()
         try:
@@ -1668,62 +1398,3 @@ class R3BusinessService:
             session.close()
 
 
-    def cancel_transaction(
-        self, ctx: ShopContext, payload: R3TransactionCancelRequest
-    ) -> R3TransactionCancelOut:
-        try:
-            verify_confirmation_token_for_cancel(
-                secret=self.auth_config.auth_secret,
-                token=payload.confirmation_token,
-                expected_user_id=ctx.user_id,
-                expected_session_id=ctx.session_id,
-                expected_shop_id=ctx.shop_id,
-                expected_shop_context_version=ctx.shop_context_version,
-                expected_client_tx_id=payload.client_tx_id,
-            )
-        except ConfirmationTokenError as exc:
-            raise R3BusinessError(str(exc), status_code=400) from exc
-
-        token_digest = hashlib.sha256(payload.confirmation_token.encode("utf-8")).hexdigest()
-        session = self.session_factory()
-        try:
-            existing_tx = session.scalar(
-                select(LedgerTransaction).where(
-                    LedgerTransaction.shop_id == ctx.shop_id,
-                    LedgerTransaction.client_tx_id == payload.client_tx_id,
-                )
-            )
-            if existing_tx is not None:
-                raise R3BusinessError(
-                    "Transaction has already been committed and cannot be cancelled.",
-                    status_code=409,
-                )
-            already = session.scalar(
-                select(AuditEvent).where(
-                    AuditEvent.shop_id == ctx.shop_id,
-                    AuditEvent.action == "CONFIRMATION_CANCELLED",
-                    AuditEvent.entity_type == "confirmation_token",
-                    AuditEvent.entity_id == token_digest,
-                )
-            )
-            if already is None:
-                self._log_audit(
-                    session,
-                    shop_id=ctx.shop_id,
-                    actor_user_id=ctx.user_id,
-                    action="CONFIRMATION_CANCELLED",
-                    entity_type="confirmation_token",
-                    entity_id=token_digest,
-                    metadata={"client_tx_id": payload.client_tx_id},
-                )
-                session.commit()
-            return R3TransactionCancelOut(
-                cancelled=True,
-                client_tx_id=payload.client_tx_id,
-                message="Pending transaction confirmation cancelled.",
-            )
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()

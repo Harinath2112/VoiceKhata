@@ -25,6 +25,11 @@ export class R3ApiError extends Error {
   }
 }
 
+export interface R3ShopContextHeader {
+  shopId: number;
+  shopContextVersion?: number;
+}
+
 export function isMatchingShopContext(
   expectedShopId: number | null | undefined,
   responseShopId: number | null | undefined,
@@ -36,9 +41,16 @@ async function r3Request<T>(
   path: string,
   accessToken: string,
   options: RequestInit = {},
+  shopContext?: R3ShopContextHeader,
 ): Promise<T> {
   const headers = new Headers(options.headers ?? {});
   headers.set('Authorization', `Bearer ${accessToken}`);
+  if (shopContext) {
+    headers.set('X-Shop-Id', String(shopContext.shopId));
+    if (shopContext.shopContextVersion != null) {
+      headers.set('X-Shop-Context-Version', String(shopContext.shopContextVersion));
+    }
+  }
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
@@ -91,11 +103,17 @@ export const r3Api = {
       address?: string;
       preferred_language?: R3SupportedLang;
     },
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3Customer> {
-    return r3Request<R3Customer>('/api/r3/customers', accessToken, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
+    return r3Request<R3Customer>(
+      '/api/r3/customers',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
   },
 
   getCustomerDetail(
@@ -117,28 +135,49 @@ export const r3Api = {
       address?: string;
       preferred_language?: R3SupportedLang;
     },
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3Customer> {
-    return r3Request<R3Customer>(`/api/r3/customers/${customerId}`, accessToken, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    });
+    return r3Request<R3Customer>(
+      `/api/r3/customers/${customerId}`,
+      accessToken,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
   },
 
-  archiveCustomer(accessToken: string, customerId: number): Promise<R3Customer> {
-    return r3Request<R3Customer>(`/api/r3/customers/${customerId}/archive`, accessToken, {
-      method: 'POST',
-    });
+  archiveCustomer(
+    accessToken: string,
+    customerId: number,
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3Customer> {
+    return r3Request<R3Customer>(
+      `/api/r3/customers/${customerId}/archive`,
+      accessToken,
+      {
+        method: 'POST',
+      },
+      shopContext,
+    );
   },
 
   updateConsents(
     accessToken: string,
     customerId: number,
     body: { whatsapp_opted_in?: boolean; sms_opted_in?: boolean },
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3Customer> {
-    return r3Request<R3Customer>(`/api/r3/customers/${customerId}/consents`, accessToken, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    });
+    return r3Request<R3Customer>(
+      `/api/r3/customers/${customerId}/consents`,
+      accessToken,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
   },
 
   previewTransaction(
@@ -150,11 +189,17 @@ export const r3Api = {
       note?: string;
       source?: string;
     },
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3TransactionPreview> {
-    return r3Request<R3TransactionPreview>('/api/r3/transactions/preview', accessToken, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
+    return r3Request<R3TransactionPreview>(
+      '/api/r3/transactions/preview',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
   },
 
   commitTransaction(
@@ -169,33 +214,51 @@ export const r3Api = {
       client_tx_id: string;
       confirmation_token: string;
     },
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3Transaction> {
-    return r3Request<R3Transaction>('/api/r3/transactions', accessToken, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
+    return r3Request<R3Transaction>(
+      '/api/r3/transactions',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
   },
 
   cancelTransaction(
     accessToken: string,
     body: { client_tx_id: string; confirmation_token: string },
+    shopContext?: R3ShopContextHeader,
   ): Promise<{ cancelled: boolean; client_tx_id: string; message: string }> {
-    return r3Request('/api/r3/transactions/cancel', accessToken, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
+    return r3Request(
+      '/api/r3/transactions/cancel',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
   },
 
   parseVoice(
     accessToken: string,
     body: { transcript: string; language: string },
     signal?: AbortSignal,
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3VoiceParseResult> {
-    return r3Request<R3VoiceParseResult>('/api/r3/voice/parse', accessToken, {
-      method: 'POST',
-      body: JSON.stringify(body),
-      signal,
-    });
+    return r3Request<R3VoiceParseResult>(
+      '/api/r3/voice/parse',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+        signal,
+      },
+      shopContext,
+    );
   },
 
   getReminderPreviews(
@@ -210,11 +273,17 @@ export const r3Api = {
   dispatchReminders(
     accessToken: string,
     body: { channel: R3ChannelKind; customer_ids?: number[] },
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3ReminderDispatchResult> {
-    return r3Request<R3ReminderDispatchResult>('/api/r3/reminders/dispatch', accessToken, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
+    return r3Request<R3ReminderDispatchResult>(
+      '/api/r3/reminders/dispatch',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
   },
 
   getReminderLogs(accessToken: string, signal?: AbortSignal): Promise<R3ReminderLog[]> {
@@ -233,10 +302,16 @@ export const r3Api = {
       default_language?: R3SupportedLang;
       timezone?: string;
     },
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3ShopSettings> {
-    return r3Request<R3ShopSettings>('/api/r3/settings', accessToken, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    });
+    return r3Request<R3ShopSettings>(
+      '/api/r3/settings',
+      accessToken,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
   },
 };

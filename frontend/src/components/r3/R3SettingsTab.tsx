@@ -49,12 +49,16 @@ export function R3SettingsTab({ accessToken, shopId, onShopUpdated }: Props) {
     setError(null);
     setMessage(null);
     try {
-      const updated = await r3Api.updateSettings(accessToken, {
-        name,
-        location,
-        default_language: defaultLanguage,
-        timezone,
-      });
+      const updated = await r3Api.updateSettings(
+        accessToken,
+        {
+          name,
+          location,
+          default_language: defaultLanguage,
+          timezone,
+        },
+        { shopId },
+      );
       setSettings(updated);
       setMessage('Shop settings saved.');
       onShopUpdated();

@@ -168,14 +168,28 @@ test('r3Api uses /api/r3/* endpoints with Bearer token and protects against stal
     assert.equal(isMatchingShopContext(1, dash.shop_id), false);
     assert.equal(isMatchingShopContext(2, dash.shop_id), true);
 
-    await r3Api.commitTransaction('token-123', {
-      customer_id: 5,
-      tx_type: 'CREDIT',
-      amount_paise: 15000,
-      client_tx_id: 'tx-123',
-      confirmation_token: 'signed.tok',
-    });
+    await r3Api.commitTransaction(
+      'token-123',
+      {
+        customer_id: 5,
+        tx_type: 'CREDIT',
+        amount_paise: 15000,
+        client_tx_id: 'tx-123',
+        confirmation_token: 'signed.tok',
+      },
+      { shopId: 2, shopContextVersion: 3 },
+    );
     assert.equal(calls[1].url, '/api/r3/transactions');
+    const commitHeaders = calls[1].init?.headers as Headers;
+    assert.equal(commitHeaders.get('X-Shop-Id'), '2');
+    assert.equal(commitHeaders.get('X-Shop-Context-Version'), '3');
+
+    await r3Api.cancelTransaction(
+      'token-123',
+      { client_tx_id: 'tx-123', confirmation_token: 'signed.tok' },
+      { shopId: 2 },
+    );
+    assert.equal(calls[2].url, '/api/r3/transactions/cancel');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -289,14 +303,28 @@ test('r3Api uses /api/r3/* endpoints with Bearer token and protects against stal
     assert.equal(isMatchingShopContext(1, dash.shop_id), false);
     assert.equal(isMatchingShopContext(2, dash.shop_id), true);
 
-    await r3Api.commitTransaction('token-123', {
-      customer_id: 5,
-      tx_type: 'CREDIT',
-      amount_paise: 15000,
-      client_tx_id: 'tx-123',
-      confirmation_token: 'signed.tok',
-    });
+    await r3Api.commitTransaction(
+      'token-123',
+      {
+        customer_id: 5,
+        tx_type: 'CREDIT',
+        amount_paise: 15000,
+        client_tx_id: 'tx-123',
+        confirmation_token: 'signed.tok',
+      },
+      { shopId: 2, shopContextVersion: 3 },
+    );
     assert.equal(calls[1].url, '/api/r3/transactions');
+    const commitHeaders = calls[1].init?.headers as Headers;
+    assert.equal(commitHeaders.get('X-Shop-Id'), '2');
+    assert.equal(commitHeaders.get('X-Shop-Context-Version'), '3');
+
+    await r3Api.cancelTransaction(
+      'token-123',
+      { client_tx_id: 'tx-123', confirmation_token: 'signed.tok' },
+      { shopId: 2 },
+    );
+    assert.equal(calls[2].url, '/api/r3/transactions/cancel');
   } finally {
     globalThis.fetch = origFetch;
   }

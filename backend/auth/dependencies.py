@@ -153,6 +153,10 @@ def make_current_shop_dependency(
 
     def _get_current_shop(
         authorization: Optional[str] = Header(default=None),
+        x_shop_id: Optional[str] = Header(default=None, alias="X-Shop-Id"),
+        x_shop_context_version: Optional[str] = Header(
+            default=None, alias="X-Shop-Context-Version"
+        ),
     ) -> ShopContext:
         if not authorization or not authorization.lower().startswith("bearer "):
             raise HTTPException(
@@ -227,6 +231,33 @@ def make_current_shop_dependency(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="You do not have active access to this shop.",
                 )
+            current_scv = auth_sess.shop_context_version or 1
+            if x_shop_id is not None:
+                try:
+                    expected_shop = int(x_shop_id)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Invalid shop context header.",
+                    ) from exc
+                if expected_shop != shop.id:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Stale shop context: active shop has changed. Please refresh.",
+                    )
+            if x_shop_context_version is not None:
+                try:
+                    expected_scv = int(x_shop_context_version)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Invalid shop context version header.",
+                    ) from exc
+                if expected_scv != current_scv:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Stale shop context version: please refresh.",
+                    )
             return ShopContext(
                 user_id=user_id,
                 session_id=session_id,
@@ -236,7 +267,7 @@ def make_current_shop_dependency(
                 default_language=shop.default_language,
                 timezone=shop.timezone,
                 role=membership.role,
-                shop_context_version=auth_sess.shop_context_version or 1,
+                shop_context_version=current_scv,
             )
         finally:
             session.close()

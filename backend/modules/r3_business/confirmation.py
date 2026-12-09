@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Optional
 
@@ -17,6 +18,7 @@ class ConfirmationTokenError(ValueError):
 
 @dataclass(frozen=True)
 class ConfirmationPayload:
+    jti: str
     user_id: int
     session_id: int
     shop_id: int
@@ -56,6 +58,7 @@ def sign_confirmation_token(
     """Create an HMAC-SHA256 signed confirmation token bound to exact preview state."""
     issued = int(time.time()) if now_ts is None else int(now_ts)
     body = {
+        "jti": uuid.uuid4().hex,
         "uid": user_id,
         "sid": session_id,
         "shop": shop_id,
@@ -108,7 +111,7 @@ def verify_confirmation_token(
     if not isinstance(data, dict):
         raise ConfirmationTokenError("Invalid confirmation token structure.")
 
-    required_keys = {"uid", "sid", "shop", "scv", "cid", "typ", "amt", "ctx", "bal", "exp"}
+    required_keys = {"jti", "uid", "sid", "shop", "scv", "cid", "typ", "amt", "ctx", "bal", "exp"}
     if not required_keys.issubset(data.keys()):
         raise ConfirmationTokenError("Incomplete confirmation token.")
 
@@ -135,6 +138,7 @@ def verify_confirmation_token(
         raise ConfirmationTokenError("Confirmation token does not match transaction details.")
 
     return ConfirmationPayload(
+        jti=str(data["jti"]),
         user_id=int(data["uid"]),
         session_id=int(data["sid"]),
         shop_id=int(data["shop"]),
@@ -177,7 +181,7 @@ def verify_confirmation_token_for_cancel(
     except Exception as exc:
         raise ConfirmationTokenError("Malformed confirmation token payload.") from exc
 
-    required_keys = {"uid", "sid", "shop", "scv", "cid", "typ", "amt", "ctx", "bal", "exp"}
+    required_keys = {"jti", "uid", "sid", "shop", "scv", "cid", "typ", "amt", "ctx", "bal", "exp"}
     if not isinstance(data, dict) or not required_keys.issubset(data.keys()):
         raise ConfirmationTokenError("Incomplete confirmation token.")
 
@@ -195,6 +199,7 @@ def verify_confirmation_token_for_cancel(
         raise ConfirmationTokenError("Confirmation token does not match current session or transaction.")
 
     return ConfirmationPayload(
+        jti=str(data["jti"]),
         user_id=int(data["uid"]),
         session_id=int(data["sid"]),
         shop_id=int(data["shop"]),
