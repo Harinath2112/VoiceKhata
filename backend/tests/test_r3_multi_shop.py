@@ -916,3 +916,73 @@ def test_r3_nullable_customer_and_tx_fields_serialize_safely(tmp_path: Path) -> 
         assert detail.json()["customer"]["address"] == ""
         assert detail.json()["transactions"][0]["raw_transcript"] == ""
 
+
+def test_replaced_voice_preview_cannot_execute_after_cancel(tmp_path: Path) -> None:
+    """Preflight regression: editing/replacing a voice preview invalidates old token server-side."""
+    app, _, provider = _build_app(tmp_path)
+    with TestClient(app) as client:
+        token, _, shop_id = _register_shop(client, provider, phone="9876543288", shop_name="Voice Replace Store")
+        headers = _ctx_headers(token, shop_id, 1)
+
+        cust = client.post("/api/r3/customers", headers=headers, json={"name": "Ramesh", "phone": "9876501122"})
+        assert cust.status_code == 201
+        cid = cust.json()["id"]
+
+        p1 = client.post(
+            "/api/r3/voice/parse",
+            headers=headers,
+            json={"transcript": "Add 500 rupees credit to Ramesh", "language": "en-IN"},
+        )
+        assert p1.status_code == 200
+        v1 = p1.json()
+        assert v1["can_commit"] is True
+        assert v1["confirmation_token"]
+
+        # Simulate transcript edit -> server-side cancel of obsolete voice preview
+        cancel_res = client.post(
+            "/api/r3/transactions/cancel",
+            headers=headers,
+            json={"client_tx_id": v1["client_tx_id"], "confirmation_token": v1["confirmation_token"]},
+        )
+        assert cancel_res.status_code == 200
+        assert cancel_res.json()["cancelled"] is True
+
+        # Obsolete token must be rejected
+        replay = client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 50000,
+                "source": "VOICE",
+                "client_tx_id": v1["client_tx_id"],
+                "confirmation_token": v1["confirmation_token"],
+            },
+        )
+        assert replay.status_code == 409
+
+        # Fresh preview for edited transcript executes cleanly
+        p2 = client.post(
+            "/api/r3/voice/parse",
+            headers=headers,
+            json={"transcript": "Add 250 rupees credit to Ramesh", "language": "en-IN"},
+        )
+        assert p2.status_code == 200
+        v2 = p2.json()
+        assert v2["parsed"]["amount_paise"] == 25000
+        commit = client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 25000,
+                "source": "VOICE",
+                "client_tx_id": v2["client_tx_id"],
+                "confirmation_token": v2["confirmation_token"],
+            },
+        )
+        assert commit.status_code == 201
+        assert client.get(f"/api/r3/customers/{cid}", headers=headers).json()["customer"]["balance_paise"] == 25000
+

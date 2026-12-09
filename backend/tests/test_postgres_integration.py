@@ -518,7 +518,19 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert pg_detail.json()["customer"]["address"] == ""
         assert pg_detail.json()["transactions"][0]["raw_transcript"] == ""
 
-        # Phase 8 PostgreSQL voice parsing isolation: parse in Tamil/Kannada for Shop A customer, verify no write & Shop B cannot see it
+        # Phase 8 PostgreSQL voice parsing isolation: dedicated customer "Ramesh" in Shop A
+        ramesh_resp = client_a.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": "Ramesh", "phone": "9888844444"},
+        )
+        assert ramesh_resp.status_code == 201
+        ramesh_id = ramesh_resp.json()["id"]
+
+        before_detail = client_a.get(f"/api/r3/customers/{ramesh_id}", headers=headers_a).json()
+        before_count = len(before_detail["transactions"])
+        before_bal = before_detail["customer"]["balance_paise"]
+
         pg_voice = client_a.post(
             "/api/r3/voice/parse",
             headers=headers_a,
@@ -528,10 +540,14 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         pv_body = pg_voice.json()
         assert pv_body["intent"] == "CREDIT"
         assert pv_body["parsed"]["amount_paise"] == 50000
-        assert pv_body["parsed"]["matched_customer_id"] == cid_a
+        assert pv_body["parsed"]["matched_customer_id"] == ramesh_id
         assert pv_body["can_commit"] is True
-        # Parsing alone must NOT create a ledger transaction
-        assert len(client_a.get(f"/api/r3/customers/{cid_a}", headers=headers_a).json()["transactions"]) == 1
+
+        # Parsing alone must NOT change ledger count or balance
+        after_parse = client_a.get(f"/api/r3/customers/{ramesh_id}", headers=headers_a).json()
+        assert len(after_parse["transactions"]) == before_count
+        assert after_parse["customer"]["balance_paise"] == before_bal
+
         # Cancelling the voice preview prevents subsequent execution on PostgreSQL
         pg_v_cancel = client_a.post(
             "/api/r3/transactions/cancel",
@@ -539,11 +555,13 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
             json={"client_tx_id": pv_body["client_tx_id"], "confirmation_token": pv_body["confirmation_token"]},
         )
         assert pg_v_cancel.status_code == 200
+        assert pg_v_cancel.json()["cancelled"] is True
+
         pg_v_replay = client_a.post(
             "/api/r3/transactions",
             headers=headers_a,
             json={
-                "customer_id": cid_a,
+                "customer_id": ramesh_id,
                 "tx_type": "CREDIT",
                 "amount_paise": 50000,
                 "source": "VOICE",
@@ -552,14 +570,49 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
             },
         )
         assert pg_v_replay.status_code == 409
-        # Shop B cannot match Shop A's customer via voice parse
+
+        after_cancel = client_a.get(f"/api/r3/customers/{ramesh_id}", headers=headers_a).json()
+        assert len(after_cancel["transactions"]) == before_count
+        assert after_cancel["customer"]["balance_paise"] == before_bal
+
+        # Fresh multilingual preview can be explicitly confirmed & committed exactly once
+        pg_voice_fresh = client_a.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "ரமேஷ் கணக்கில் 500 ரூபாய் கடன் சேர்க்கவும்.", "language": "ta-IN"},
+        )
+        assert pg_voice_fresh.status_code == 200
+        pv_fresh = pg_voice_fresh.json()
+        assert pv_fresh["can_commit"] is True
+        pg_v_commit = client_a.post(
+            "/api/r3/transactions",
+            headers=headers_a,
+            json={
+                "customer_id": ramesh_id,
+                "tx_type": "CREDIT",
+                "amount_paise": 50000,
+                "source": "VOICE",
+                "client_tx_id": pv_fresh["client_tx_id"],
+                "confirmation_token": pv_fresh["confirmation_token"],
+            },
+        )
+        assert pg_v_commit.status_code == 201
+        after_commit = client_a.get(f"/api/r3/customers/{ramesh_id}", headers=headers_a).json()
+        assert len(after_commit["transactions"]) == before_count + 1
+        assert after_commit["customer"]["balance_paise"] == before_bal + 50000
+
+        # Shop B (with valid headers_b) cannot resolve Shop A's Ramesh customer via Kannada voice parse
         pg_voice_b = client_b.post(
             "/api/r3/voice/parse",
-            headers={"Authorization": f"Bearer {v2.json()['access_token']}"},
+            headers=headers_b,
             json={"transcript": "ರಮೇಶ್ ಖಾತೆಗೆ 500 ರೂಪಾಯಿ ಸಾಲ ಸೇರಿಸಿ.", "language": "kn-IN"},
         )
         assert pg_voice_b.status_code == 200
-        assert pg_voice_b.json()["can_commit"] is False
+        vb_body = pg_voice_b.json()
+        assert vb_body["shop_id"] == shop_b_own
+        assert vb_body["can_commit"] is False
+        assert vb_body["parsed"]["matched_customer_id"] is None
+        assert vb_body["current_balance_paise"] is None
 
 
 @pytest.mark.postgres
