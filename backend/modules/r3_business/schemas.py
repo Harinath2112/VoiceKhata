@@ -31,6 +31,7 @@ class R3CustomerUpdate(BaseModel):
 class R3ConsentUpdate(BaseModel):
     whatsapp_opted_in: Optional[bool] = None
     sms_opted_in: Optional[bool] = None
+    expected_phone: Optional[str] = Field(default=None, max_length=20)
 
 
 class R3CustomerOut(BaseModel):
@@ -247,6 +248,66 @@ class R3VoiceParseRequest(BaseModel):
     selected_customer_id: Optional[int] = Field(default=None, ge=1)
 
 
+class R3QueryCustomerItem(BaseModel):
+    customer_id: int
+    name: str
+    phone: str = ""
+    balance_paise: int
+    balance_display: str
+    is_archived: bool = False
+    last_tx_at: Optional[str] = None
+    last_payment_at: Optional[str] = None
+    note: str = ""
+
+
+class R3QueryDateRangeSummary(BaseModel):
+    period_label: str
+    start_date: str
+    end_date: str
+    timezone: str
+    gross_credit_paise: int
+    gross_credit_display: str
+    gross_payment_paise: int
+    gross_payment_display: str
+    net_credit_paise: int
+    net_credit_display: str
+    net_payment_paise: int
+    net_payment_display: str
+    tx_count: int
+
+
+class R3StructuredQueryResult(BaseModel):
+    query_intent: str
+    result_kind: Literal[
+        "amount",
+        "count",
+        "ranking",
+        "customers",
+        "transactions",
+        "date_summary",
+        "customer_detail",
+        "guidance",
+        "clarification",
+        "empty",
+        "unsupported",
+    ]
+    headline: str
+    text_reply: str
+    spoken_reply: str
+    amount_paise: Optional[int] = None
+    amount_display: Optional[str] = None
+    count_value: Optional[int] = None
+    total_matches: int = 0
+    displayed_count: int = 0
+    date_range_label: Optional[str] = None
+    applied_filters: dict[str, str] = Field(default_factory=dict)
+    customer_ids: list[int] = Field(default_factory=list)
+    customers: list[R3QueryCustomerItem] = Field(default_factory=list)
+    transactions: list[R3TransactionOut] = Field(default_factory=list)
+    date_summary: Optional[R3QueryDateRangeSummary] = None
+    guidance_steps: list[str] = Field(default_factory=list)
+
+
 class R3VoiceParseOut(BaseModel):
     shop_id: int
     shop_context_version: int
@@ -264,6 +325,7 @@ class R3VoiceParseOut(BaseModel):
     current_balance_paise: Optional[int] = None
     projected_balance_paise: Optional[int] = None
     history_transactions: list[R3TransactionOut] = Field(default_factory=list)
+    query_result: Optional[R3StructuredQueryResult] = None
 
 
 class R3ReminderDispatchRequest(BaseModel):

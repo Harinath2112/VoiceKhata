@@ -35,6 +35,7 @@ from backend.auth.permissions import (
     PERM_TRANSACTION_WRITE,
     PERM_VOICE_USE,
     assert_shop_permission,
+    has_shop_permission,
 )
 from backend.db.models import (
     AuditEvent,
@@ -63,7 +64,15 @@ from .confirmation import (
     verify_confirmation_token,
     verify_confirmation_token_for_cancel,
 )
-from .speech_responses import build_spoken_response
+from .query_engine import (
+    ParsedFinancialQuery,
+    build_guidance_result,
+    classify_financial_query,
+    format_query_summary_messages,
+    is_explicit_query,
+    resolve_shop_date_range,
+)
+from .speech_responses import build_spoken_response, format_spoken_amount
 from .schemas import (
     R3ConsentUpdate,
     R3CustomerCreate,
@@ -75,6 +84,8 @@ from .schemas import (
     R3CustomerUpdate,
     R3DashboardSummaryOut,
     R3DuplicateWarningOut,
+    R3QueryCustomerItem,
+    R3QueryDateRangeSummary,
     R3ReminderDispatchOut,
     R3ReminderDispatchRequest,
     R3ReminderLogOut,
@@ -84,6 +95,7 @@ from .schemas import (
     R3ReversalPreviewRequest,
     R3ShopSettingsOut,
     R3ShopSettingsUpdate,
+    R3StructuredQueryResult,
     R3TransactionCancelOut,
     R3TransactionCancelRequest,
     R3TransactionCommitRequest,
@@ -1133,13 +1145,24 @@ class R3BusinessService:
             customer = session.scalar(cust_stmt)
             if customer is None:
                 raise R3BusinessError("Customer not found in this shop.", status_code=404)
-            if (payload.whatsapp_opted_in is True or payload.sms_opted_in is True) and not (
-                customer.phone or ""
-            ).strip():
-                raise R3BusinessError(
-                    "A valid mobile number is required to enable SMS or WhatsApp consent.",
-                    status_code=400,
-                )
+            if payload.whatsapp_opted_in is True or payload.sms_opted_in is True:
+                if not (customer.phone or "").strip():
+                    raise R3BusinessError(
+                        "A valid mobile number is required to enable SMS or WhatsApp consent.",
+                        status_code=400,
+                    )
+                if payload.expected_phone is None or not (payload.expected_phone or "").strip():
+                    raise R3BusinessError(
+                        "Confirm the customer's current mobile number (expected_phone) before enabling SMS or WhatsApp consent.",
+                        status_code=400,
+                    )
+            if payload.expected_phone is not None:
+                expected_norm = _normalize_optional_phone(payload.expected_phone)
+                if expected_norm != (customer.phone or ""):
+                    raise R3BusinessError(
+                        "Customer mobile number changed. Refresh and confirm consent for the current number.",
+                        status_code=409,
+                    )
             existing = {
                 c.channel: c
                 for c in session.scalars(
@@ -1511,12 +1534,30 @@ class R3BusinessService:
                 )
             )
             if existing_idem is not None:
+                idem_reason_match = False
+                rev_audit = session.scalar(
+                    select(AuditEvent).where(
+                        AuditEvent.shop_id == ctx.shop_id,
+                        AuditEvent.action == "TRANSACTION_REVERSED",
+                        AuditEvent.entity_type == "transaction",
+                        AuditEvent.entity_id == str(existing_idem.id),
+                    )
+                )
+                if rev_audit is not None:
+                    try:
+                        audit_meta = json.loads(rev_audit.metadata_json or "{}")
+                        if "reason" in audit_meta:
+                            idem_reason_match = hash_reversal_reason(
+                                str(audit_meta["reason"])
+                            ) == hash_reversal_reason(clean_reason)
+                    except Exception:
+                        idem_reason_match = False
                 if (
                     existing_idem.tx_type != "REVERSAL"
                     or existing_idem.reverses_tx_id != orig.id
                     or existing_idem.customer_id != customer.id
                     or int(existing_idem.amount_paise) != int(orig.amount_paise)
-                    or (existing_idem.note or "") != f"Reversal: {clean_reason}"[:300]
+                    or not idem_reason_match
                 ):
                     raise R3BusinessError(
                         "Conflicting reversal request for existing client_tx_id.",
@@ -2017,10 +2058,589 @@ class R3BusinessService:
         finally:
             session.close()
 
+    def _execute_financial_query(
+        self,
+        session: Session,
+        *,
+        ctx: ShopContext,
+        transcript: str,
+        language: str,
+        selected_customer_id: Optional[int],
+    ) -> R3StructuredQueryResult:
+        assert_shop_permission(ctx, PERM_CUSTOMER_VIEW)
+        assert_shop_permission(ctx, PERM_TRANSACTION_VIEW)
+
+        all_customers = session.scalars(
+            select(Customer).where(Customer.shop_id == ctx.shop_id)
+        ).all()
+        all_cids = [c.id for c in all_customers]
+        balances = self._compute_shop_balances(session, shop_id=ctx.shop_id, customer_ids=all_cids)
+        last_tx_map = self._compute_last_tx_dates(session, shop_id=ctx.shop_id, customer_ids=all_cids)
+
+        active_customers = [c for c in all_customers if not c.is_archived]
+        rows = [
+            {
+                "id": c.id,
+                "name": c.name,
+                "normalized_name": c.normalized_name,
+                "phone": c.phone,
+                "preferred_language": c.preferred_language,
+                "balance_paise": balances.get(c.id, 0),
+            }
+            for c in active_customers
+        ]
+
+        parsed_q = classify_financial_query(
+            transcript=transcript,
+            language=language,
+            customer_rows=rows,
+            selected_customer_id=selected_customer_id,
+        )
+        lang = parsed_q.language
+
+        def _to_q_item(c: Customer, note: str = "", last_pay: Optional[str] = None) -> R3QueryCustomerItem:
+            bal = balances.get(c.id, 0)
+            lt = last_tx_map.get(c.id)
+            return R3QueryCustomerItem(
+                customer_id=c.id,
+                name=c.name,
+                phone=c.phone or "",
+                balance_paise=bal,
+                balance_display=format_inr(bal),
+                is_archived=bool(c.is_archived),
+                last_tx_at=_ensure_utc(lt).isoformat() if lt is not None else None,
+                last_payment_at=last_pay,
+                note=note,
+            )
+
+        if parsed_q.intent == "APP_GUIDANCE":
+            return build_guidance_result(lang, parsed_q.guidance_topic or "general")
+
+        if parsed_q.intent == "CLARIFICATION_NEEDED":
+            msg = (
+                "Multiple customers matched. Please specify the full customer name."
+                if parsed_q.clarification_reason == "ambiguous_customer"
+                else "Did you want to check a transaction or record a new entry? Please clarify."
+            )
+            return R3StructuredQueryResult(
+                query_intent=parsed_q.intent,
+                result_kind="clarification",
+                headline="Clarification needed",
+                text_reply=msg,
+                spoken_reply=msg,
+                applied_filters={"reason": parsed_q.clarification_reason or "ambiguous"},
+            )
+
+        if parsed_q.intent == "UNSUPPORTED_QUERY":
+            msg = "Sorry, I can answer shop balance, customer due, ranking, date-range collection, or app guidance questions."
+            return R3StructuredQueryResult(
+                query_intent=parsed_q.intent,
+                result_kind="unsupported",
+                headline="Query not supported",
+                text_reply=msg,
+                spoken_reply=msg,
+            )
+
+        # Shop-wide totals (includes archived balances in total_outstanding_paise)
+        total_outstanding = sum(balances.values())
+        archived_count = sum(1 for c in all_customers if c.is_archived)
+        active_count = len(active_customers)
+        dues_count = sum(1 for c in active_customers if balances.get(c.id, 0) > 0)
+        settled_count = sum(1 for c in active_customers if balances.get(c.id, 0) == 0)
+
+        if parsed_q.intent == "TOTAL_OUTSTANDING":
+            txt, spk = format_query_summary_messages(
+                lang=lang, kind="TOTAL_OUTSTANDING", paise=total_outstanding
+            )
+            return R3StructuredQueryResult(
+                query_intent="TOTAL_OUTSTANDING",
+                result_kind="amount",
+                headline="Total Outstanding Balance",
+                text_reply=txt,
+                spoken_reply=spk,
+                amount_paise=total_outstanding,
+                amount_display=format_inr(total_outstanding),
+                total_matches=dues_count,
+                displayed_count=dues_count,
+                applied_filters={"includes_archived_debt": "true"},
+            )
+
+        if parsed_q.intent == "CUSTOMER_COUNTS":
+            can_arch = has_shop_permission(ctx.role, PERM_CUSTOMER_ARCHIVE)
+            parts = [
+                f"Active customers: {active_count}",
+                f"With dues: {dues_count}",
+                f"Settled: {settled_count}",
+            ]
+            if can_arch:
+                parts.append(f"Archived: {archived_count}")
+            txt = " | ".join(parts)
+            return R3StructuredQueryResult(
+                query_intent="CUSTOMER_COUNTS",
+                result_kind="count",
+                headline="Customer Summary",
+                text_reply=txt,
+                spoken_reply=txt,
+                count_value=active_count,
+                total_matches=active_count,
+                displayed_count=active_count,
+                applied_filters={"archived_visible": str(can_arch).lower()},
+            )
+
+        if parsed_q.intent in ("SHOP_OVERVIEW", "SHOP_TOTALS"):
+            all_txs = session.scalars(
+                select(LedgerTransaction).where(LedgerTransaction.shop_id == ctx.shop_id)
+            ).all()
+            tx_by_id = {t.id: t for t in all_txs}
+            gross_cr = sum(int(t.amount_paise) for t in all_txs if t.tx_type == "CREDIT")
+            gross_pay = sum(int(t.amount_paise) for t in all_txs if t.tx_type == "PAYMENT")
+            rev_cr = sum(
+                int(t.amount_paise)
+                for t in all_txs
+                if t.tx_type == "REVERSAL" and t.reverses_tx_id in tx_by_id and tx_by_id[t.reverses_tx_id].tx_type == "CREDIT"
+            )
+            rev_pay = sum(
+                int(t.amount_paise)
+                for t in all_txs
+                if t.tx_type == "REVERSAL" and t.reverses_tx_id in tx_by_id and tx_by_id[t.reverses_tx_id].tx_type == "PAYMENT"
+            )
+            net_cr = gross_cr - rev_cr
+            net_pay = gross_pay - rev_pay
+            txt = (
+                f"Total outstanding: {format_inr(total_outstanding)} | "
+                f"Net credits: {format_inr(net_cr)} (gross {format_inr(gross_cr)}) | "
+                f"Net repayments: {format_inr(net_pay)} (gross {format_inr(gross_pay)})"
+            )
+            spk = (
+                f"Total shop outstanding is {format_spoken_amount(total_outstanding, lang)}. "
+                f"Net repayments are {format_spoken_amount(net_pay, lang)}."
+            )
+            return R3StructuredQueryResult(
+                query_intent=parsed_q.intent,
+                result_kind="amount",
+                headline="Shop Financial Overview",
+                text_reply=txt,
+                spoken_reply=spk,
+                amount_paise=total_outstanding,
+                amount_display=format_inr(total_outstanding),
+                count_value=active_count,
+                applied_filters={
+                    "gross_credit_paise": str(gross_cr),
+                    "net_credit_paise": str(net_cr),
+                    "gross_payment_paise": str(gross_pay),
+                    "net_payment_paise": str(net_pay),
+                },
+            )
+
+        # B. Rankings & thresholds (on active customers; archived flagged separately if queried)
+        if parsed_q.intent in (
+            "HIGHEST_DUE",
+            "LOWEST_POSITIVE_DUE",
+            "TOP_DEBTORS",
+            "CUSTOMERS_ABOVE_AMOUNT",
+            "CUSTOMERS_BELOW_AMOUNT",
+            "CUSTOMERS_EXACT_AMOUNT",
+            "CUSTOMERS_BETWEEN_AMOUNTS",
+            "SETTLED_CUSTOMERS",
+        ):
+            if parsed_q.intent == "SETTLED_CUSTOMERS":
+                matched = [c for c in active_customers if balances.get(c.id, 0) == 0]
+                matched.sort(key=lambda c: (c.name.casefold(), c.id))
+            elif parsed_q.intent == "LOWEST_POSITIVE_DUE":
+                matched = [c for c in active_customers if balances.get(c.id, 0) > 0]
+                matched.sort(key=lambda c: (balances.get(c.id, 0), c.name.casefold(), c.id))
+            elif parsed_q.intent == "CUSTOMERS_ABOVE_AMOUNT":
+                thr = parsed_q.amount_paise or 0
+                matched = [c for c in active_customers if balances.get(c.id, 0) > thr]
+                matched.sort(key=lambda c: (-balances.get(c.id, 0), c.name.casefold(), c.id))
+            elif parsed_q.intent == "CUSTOMERS_BELOW_AMOUNT":
+                thr = parsed_q.amount_paise or 0
+                matched = [c for c in active_customers if 0 < balances.get(c.id, 0) < thr]
+                matched.sort(key=lambda c: (-balances.get(c.id, 0), c.name.casefold(), c.id))
+            elif parsed_q.intent == "CUSTOMERS_EXACT_AMOUNT":
+                thr = parsed_q.amount_paise or 0
+                matched = [c for c in active_customers if balances.get(c.id, 0) == thr]
+                matched.sort(key=lambda c: (c.name.casefold(), c.id))
+            elif parsed_q.intent == "CUSTOMERS_BETWEEN_AMOUNTS":
+                lo = parsed_q.amount_paise or 0
+                hi = parsed_q.amount_max_paise or lo
+                matched = [c for c in active_customers if lo <= balances.get(c.id, 0) <= hi]
+                matched.sort(key=lambda c: (-balances.get(c.id, 0), c.name.casefold(), c.id))
+            else:
+                matched = [c for c in active_customers if balances.get(c.id, 0) > 0]
+                matched.sort(key=lambda c: (-balances.get(c.id, 0), c.name.casefold(), c.id))
+
+            total_matches = len(matched)
+            limited = matched[: parsed_q.limit]
+            q_items = [_to_q_item(c) for c in limited]
+            if not q_items:
+                return R3StructuredQueryResult(
+                    query_intent=parsed_q.intent,
+                    result_kind="empty",
+                    headline="No matching customers",
+                    text_reply="No matching customers found.",
+                    spoken_reply="No matching customers found.",
+                    total_matches=0,
+                    displayed_count=0,
+                )
+            if parsed_q.intent in ("HIGHEST_DUE", "LOWEST_POSITIVE_DUE"):
+                top = q_items[0]
+                txt, spk = format_query_summary_messages(
+                    lang=lang,
+                    kind="HIGHEST_DUE",
+                    paise=top.balance_paise,
+                    customer_name=top.name,
+                )
+                return R3StructuredQueryResult(
+                    query_intent=parsed_q.intent,
+                    result_kind="ranking",
+                    headline=top.name,
+                    text_reply=txt,
+                    spoken_reply=spk,
+                    amount_paise=top.balance_paise,
+                    amount_display=top.balance_display,
+                    total_matches=total_matches,
+                    displayed_count=len(q_items),
+                    customer_ids=[x.customer_id for x in q_items],
+                    customers=q_items,
+                )
+            txt, spk = format_query_summary_messages(
+                lang=lang, kind="CUSTOMER_COUNT_LIST", count=total_matches
+            )
+            return R3StructuredQueryResult(
+                query_intent=parsed_q.intent,
+                result_kind="customers",
+                headline=f"{total_matches} matching customers",
+                text_reply=txt,
+                spoken_reply=spk,
+                count_value=total_matches,
+                total_matches=total_matches,
+                displayed_count=len(q_items),
+                customer_ids=[x.customer_id for x in q_items],
+                customers=q_items,
+            )
+
+        # C. Date-based activity (shop-wide)
+        if parsed_q.intent == "DATE_ACTIVITY":
+            try:
+                start_utc, end_utc, p_label, s_iso, e_iso = resolve_shop_date_range(
+                    period=parsed_q.period or "TODAY",
+                    tz_name=ctx.timezone,
+                    n_days=parsed_q.n_days,
+                    start_date_str=parsed_q.start_date,
+                    end_date_str=parsed_q.end_date,
+                )
+            except ValueError as exc:
+                return R3StructuredQueryResult(
+                    query_intent="CLARIFICATION_NEEDED",
+                    result_kind="clarification",
+                    headline="Invalid date range",
+                    text_reply=str(exc),
+                    spoken_reply=str(exc),
+                )
+
+            all_txs = session.scalars(
+                select(LedgerTransaction).where(LedgerTransaction.shop_id == ctx.shop_id)
+            ).all()
+            tx_by_id = {t.id: t for t in all_txs}
+            period_txs = [
+                t for t in all_txs if start_utc <= _ensure_utc(t.created_at) < end_utc
+            ]
+            gross_cr = sum(int(t.amount_paise) for t in period_txs if t.tx_type == "CREDIT")
+            gross_pay = sum(int(t.amount_paise) for t in period_txs if t.tx_type == "PAYMENT")
+            rev_cr = sum(
+                int(t.amount_paise)
+                for t in period_txs
+                if t.tx_type == "REVERSAL" and t.reverses_tx_id in tx_by_id and tx_by_id[t.reverses_tx_id].tx_type == "CREDIT"
+            )
+            rev_pay = sum(
+                int(t.amount_paise)
+                for t in period_txs
+                if t.tx_type == "REVERSAL" and t.reverses_tx_id in tx_by_id and tx_by_id[t.reverses_tx_id].tx_type == "PAYMENT"
+            )
+            net_cr = gross_cr - rev_cr
+            net_pay = gross_pay - rev_pay
+            focus_amt = net_pay if parsed_q.focus == "PAYMENT" else net_cr if parsed_q.focus == "CREDIT" else net_pay
+            txt, spk = format_query_summary_messages(
+                lang=lang, kind="DATE_PAYMENT", paise=focus_amt, period_label=p_label
+            )
+            if parsed_q.focus == "ALL":
+                txt = f"{p_label}: Net credits {format_inr(net_cr)}, Net collections {format_inr(net_pay)} ({len(period_txs)} entries)."
+                spk = (
+                    f"For {p_label}, net credits are {format_spoken_amount(net_cr, lang)} "
+                    f"and net collections are {format_spoken_amount(net_pay, lang)}."
+                )
+            elif parsed_q.focus == "CREDIT":
+                txt = f"Net credits ({p_label}): {format_inr(net_cr)} (gross {format_inr(gross_cr)})."
+                spk = f"Net credits for {p_label} are {format_spoken_amount(net_cr, lang)}."
+
+            return R3StructuredQueryResult(
+                query_intent="DATE_ACTIVITY",
+                result_kind="date_summary",
+                headline=f"{p_label} Activity",
+                text_reply=txt,
+                spoken_reply=spk,
+                amount_paise=focus_amt,
+                amount_display=format_inr(focus_amt),
+                date_range_label=f"{s_iso} to {e_iso}",
+                applied_filters={"period": parsed_q.period or "TODAY", "focus": parsed_q.focus},
+                date_summary=R3QueryDateRangeSummary(
+                    period_label=p_label,
+                    start_date=s_iso,
+                    end_date=e_iso,
+                    timezone=ctx.timezone,
+                    gross_credit_paise=gross_cr,
+                    gross_credit_display=format_inr(gross_cr),
+                    gross_payment_paise=gross_pay,
+                    gross_payment_display=format_inr(gross_pay),
+                    net_credit_paise=net_cr,
+                    net_credit_display=format_inr(net_cr),
+                    net_payment_paise=net_pay,
+                    net_payment_display=format_inr(net_pay),
+                    tx_count=len(period_txs),
+                ),
+            )
+
+        # E. Inactive / never repaid / recent repayers
+        if parsed_q.intent in ("INACTIVE_DEBTORS", "NEVER_REPAID_DEBTORS", "RECENT_REPAYERS"):
+            all_txs = session.scalars(
+                select(LedgerTransaction)
+                .where(LedgerTransaction.shop_id == ctx.shop_id)
+                .order_by(desc(LedgerTransaction.created_at), desc(LedgerTransaction.id))
+            ).all()
+            rev_orig_ids = {
+                int(t.reverses_tx_id)
+                for t in all_txs
+                if t.tx_type == "REVERSAL" and t.reverses_tx_id is not None
+            }
+            last_eff_pay: dict[int, datetime] = {}
+            for t in all_txs:
+                if t.tx_type == "PAYMENT" and t.id not in rev_orig_ids:
+                    if t.customer_id not in last_eff_pay:
+                        last_eff_pay[t.customer_id] = _ensure_utc(t.created_at)
+
+            now_utc = utc_now()
+            cutoff = now_utc - timedelta(days=parsed_q.n_days or 30)
+            matched_items: list[R3QueryCustomerItem] = []
+            for c in active_customers:
+                bal = balances.get(c.id, 0)
+                lp = last_eff_pay.get(c.id)
+                lp_iso = lp.isoformat() if lp is not None else None
+                if parsed_q.intent == "NEVER_REPAID_DEBTORS" and bal > 0 and lp is None:
+                    matched_items.append(_to_q_item(c, note="No repayment recorded yet", last_pay=lp_iso))
+                elif parsed_q.intent == "INACTIVE_DEBTORS" and bal > 0 and (lp is None or lp < cutoff):
+                    matched_items.append(
+                        _to_q_item(
+                            c,
+                            note=f"No effective repayment in last {parsed_q.n_days or 30} days (no due-date implied)",
+                            last_pay=lp_iso,
+                        )
+                    )
+                elif parsed_q.intent == "RECENT_REPAYERS" and lp is not None and lp >= cutoff:
+                    matched_items.append(_to_q_item(c, note="Recent repayment", last_pay=lp_iso))
+
+            matched_items.sort(key=lambda x: (-x.balance_paise, x.name.casefold()))
+            limited = matched_items[: parsed_q.limit]
+            txt, spk = format_query_summary_messages(
+                lang=lang, kind="CUSTOMER_COUNT_LIST", count=len(matched_items)
+            )
+            return R3StructuredQueryResult(
+                query_intent=parsed_q.intent,
+                result_kind="customers" if limited else "empty",
+                headline=f"{len(matched_items)} customers",
+                text_reply=txt if limited else "No matching customers found.",
+                spoken_reply=spk if limited else "No matching customers found.",
+                count_value=len(matched_items),
+                total_matches=len(matched_items),
+                displayed_count=len(limited),
+                customer_ids=[x.customer_id for x in limited],
+                customers=limited,
+            )
+
+        # D. Individual customer enquiries
+        cust = next(
+            (c for c in active_customers if c.name == parsed_q.customer_query),
+            None,
+        )
+        if cust is None:
+            return R3StructuredQueryResult(
+                query_intent="CLARIFICATION_NEEDED",
+                result_kind="clarification",
+                headline="Customer not found",
+                text_reply="Could not find that customer in this shop.",
+                spoken_reply="Could not find that customer in this shop.",
+            )
+
+        cust_txs = session.scalars(
+            select(LedgerTransaction)
+            .where(
+                LedgerTransaction.shop_id == ctx.shop_id,
+                LedgerTransaction.customer_id == cust.id,
+            )
+            .order_by(LedgerTransaction.created_at.asc(), LedgerTransaction.id.asc())
+        ).all()
+        tx_by_id = {t.id: t for t in cust_txs}
+        net_credit = sum(int(t.amount_paise) for t in cust_txs if t.tx_type == "CREDIT") - sum(
+            int(t.amount_paise)
+            for t in cust_txs
+            if t.tx_type == "REVERSAL" and t.reverses_tx_id in tx_by_id and tx_by_id[t.reverses_tx_id].tx_type == "CREDIT"
+        )
+        net_pay = sum(int(t.amount_paise) for t in cust_txs if t.tx_type == "PAYMENT") - sum(
+            int(t.amount_paise)
+            for t in cust_txs
+            if t.tx_type == "REVERSAL" and t.reverses_tx_id in tx_by_id and tx_by_id[t.reverses_tx_id].tx_type == "PAYMENT"
+        )
+        bal = balances.get(cust.id, 0)
+
+        if parsed_q.intent == "CUSTOMER_TOTAL_CREDIT":
+            txt = f"Net credit for {cust.name}: {format_inr(net_credit)}."
+            spk = f"Net credit for {cust.name} is {format_spoken_amount(net_credit, lang)}."
+            return R3StructuredQueryResult(
+                query_intent=parsed_q.intent,
+                result_kind="amount",
+                headline=cust.name,
+                text_reply=txt,
+                spoken_reply=spk,
+                amount_paise=net_credit,
+                amount_display=format_inr(net_credit),
+                customer_ids=[cust.id],
+                customers=[_to_q_item(cust)],
+            )
+        if parsed_q.intent == "CUSTOMER_TOTAL_REPAID":
+            txt = f"Net repayments from {cust.name}: {format_inr(net_pay)}."
+            spk = f"Net repayments from {cust.name} are {format_spoken_amount(net_pay, lang)}."
+            return R3StructuredQueryResult(
+                query_intent=parsed_q.intent,
+                result_kind="amount",
+                headline=cust.name,
+                text_reply=txt,
+                spoken_reply=spk,
+                amount_paise=net_pay,
+                amount_display=format_inr(net_pay),
+                customer_ids=[cust.id],
+                customers=[_to_q_item(cust)],
+            )
+        if parsed_q.intent in ("CUSTOMER_HISTORY", "CUSTOMER_DATE_RANGE_TX", "CUSTOMER_LAST_CREDIT", "CUSTOMER_LAST_PAYMENT", "CUSTOMER_LAST_TX"):
+            filtered = list(reversed(cust_txs))
+            if parsed_q.intent == "CUSTOMER_LAST_CREDIT":
+                filtered = [t for t in filtered if t.tx_type == "CREDIT"][:1]
+            elif parsed_q.intent == "CUSTOMER_LAST_PAYMENT":
+                filtered = [t for t in filtered if t.tx_type == "PAYMENT"][:1]
+            elif parsed_q.intent == "CUSTOMER_LAST_TX":
+                filtered = filtered[:1]
+            elif parsed_q.intent == "CUSTOMER_DATE_RANGE_TX" and parsed_q.period:
+                try:
+                    s_u, e_u, _, _, _ = resolve_shop_date_range(
+                        period=parsed_q.period,
+                        tz_name=ctx.timezone,
+                        n_days=parsed_q.n_days,
+                        start_date_str=parsed_q.start_date,
+                        end_date_str=parsed_q.end_date,
+                    )
+                except ValueError as exc:
+                    return R3StructuredQueryResult(
+                        query_intent="CLARIFICATION_NEEDED",
+                        result_kind="clarification",
+                        headline="Invalid Date Range",
+                        text_reply=str(exc),
+                        spoken_reply="Please specify a valid date range.",
+                    )
+                filtered = [t for t in filtered if s_u <= _ensure_utc(t.created_at) < e_u]
+            limited_txs = filtered[: parsed_q.limit]
+            tx_outs = [
+                self._to_tx_out(t, customer_name=cust.name)
+                for t in limited_txs
+            ]
+            txt = f"{cust.name}: {len(filtered)} transactions. Balance: {format_inr(bal)}."
+            spk = build_spoken_response(
+                "transaction_history",
+                lang,
+                customer_name=cust.name,
+                balance_paise=bal,
+                count=len(filtered),
+            )
+            return R3StructuredQueryResult(
+                query_intent=parsed_q.intent,
+                result_kind="transactions" if tx_outs else "empty",
+                headline=f"{cust.name} Passbook",
+                text_reply=txt,
+                spoken_reply=spk,
+                amount_paise=bal,
+                amount_display=format_inr(bal),
+                total_matches=len(filtered),
+                displayed_count=len(tx_outs),
+                customer_ids=[cust.id],
+                customers=[_to_q_item(cust)],
+                transactions=tx_outs,
+            )
+
+        if parsed_q.intent == "CUSTOMER_TX_COUNT":
+            txt = f"{cust.name} has {len(cust_txs)} transactions. Current balance is {format_inr(bal)}."
+            return R3StructuredQueryResult(
+                query_intent=parsed_q.intent,
+                result_kind="count",
+                headline=cust.name,
+                text_reply=txt,
+                spoken_reply=txt,
+                count_value=len(cust_txs),
+                amount_paise=bal,
+                amount_display=format_inr(bal),
+                customer_ids=[cust.id],
+                customers=[_to_q_item(cust)],
+            )
+
+        # Default: CUSTOMER_BALANCE / CUSTOMER_STATUS
+        txt = f"{cust.name} currently owes {format_inr(bal)}." if bal > 0 else f"{cust.name} has no pending dues."
+        spk = build_spoken_response(
+            "customer_balance", lang, customer_name=cust.name, balance_paise=bal
+        )
+        return R3StructuredQueryResult(
+            query_intent=parsed_q.intent,
+            result_kind="customer_detail",
+            headline=cust.name,
+            text_reply=txt,
+            spoken_reply=spk,
+            amount_paise=bal,
+            amount_display=format_inr(bal),
+            customer_ids=[cust.id],
+            customers=[_to_q_item(cust)],
+        )
+
     def parse_voice(self, ctx: ShopContext, payload: R3VoiceParseRequest) -> R3VoiceParseOut:
+        assert_shop_permission(ctx, PERM_VOICE_USE)
         summary = self.get_dashboard_summary(ctx)
         session = self.session_factory()
         try:
+            if is_explicit_query(payload.transcript):
+                q_res = self._execute_financial_query(
+                    session,
+                    ctx=ctx,
+                    transcript=payload.transcript,
+                    language=payload.language,
+                    selected_customer_id=payload.selected_customer_id,
+                )
+                return R3VoiceParseOut(
+                    shop_id=ctx.shop_id,
+                    shop_context_version=ctx.shop_context_version,
+                    intent=q_res.query_intent,
+                    confidence=0.95,
+                    language_detected=payload.language,
+                    transcript=payload.transcript,
+                    parsed={
+                        "query_intent": q_res.query_intent,
+                        "matched_customer_id": q_res.customer_ids[0] if len(q_res.customer_ids) == 1 else None,
+                    },
+                    assistant_reply=q_res.text_reply,
+                    spoken_reply=q_res.spoken_reply,
+                    can_commit=False,
+                    confirmation_prompt=None,
+                    confirmation_token=None,
+                    client_tx_id=None,
+                    current_balance_paise=q_res.amount_paise,
+                    projected_balance_paise=None,
+                    history_transactions=q_res.transactions,
+                    query_result=q_res,
+                )
             customers = session.scalars(
                 select(Customer).where(
                     Customer.shop_id == ctx.shop_id,

@@ -432,7 +432,9 @@ export function R3CustomersTab({
       await r3Api.updateConsents(
         accessToken,
         detail.customer.id,
-        channel === 'WHATSAPP' ? { whatsapp_opted_in: nextVal } : { sms_opted_in: nextVal },
+        channel === 'WHATSAPP'
+          ? { whatsapp_opted_in: nextVal, expected_phone: detail.customer.phone }
+          : { sms_opted_in: nextVal, expected_phone: detail.customer.phone },
         { shopId, shopContextVersion },
       );
       await Promise.all([loadCustomers(), loadDetail(detail.customer.id)]);
@@ -1502,7 +1504,8 @@ export function R3CustomersTab({
       >
         {txDetail && (
           <div className="space-y-3 text-xs">
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
+            <div id="vk-printable-receipt" className="space-y-2.5">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-[#475569]">{t('customers.receiptReference')}</span>
                 <span className="font-mono font-semibold text-[#0F172A]">{txDetail.receipt_reference}</span>
@@ -1562,8 +1565,9 @@ export function R3CustomersTab({
               )}
             </div>
 
-            <div className="rounded-lg bg-emerald-50/70 p-2.5 text-[11px] text-emerald-950">
-              {txDetail.receipt_disclaimer}
+              <div className="rounded-lg bg-emerald-50/70 p-2.5 text-[11px] text-emerald-950">
+                {txDetail.receipt_disclaimer}
+              </div>
             </div>
 
             <div className="flex justify-end">

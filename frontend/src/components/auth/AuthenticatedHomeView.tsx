@@ -166,6 +166,10 @@ export function AuthenticatedHomeView() {
           defaultLanguage={activeShop.default_language}
           selectedCustomerContext={voiceCustomerContext}
           onClearCustomerContext={() => setVoiceCustomerContext(null)}
+          onOpenCustomerProfile={(cid) => {
+            setSelectedCustomerId(cid);
+            setActiveTab('customers');
+          }}
           onDataChanged={() => void loadDashboard()}
         />
       )}

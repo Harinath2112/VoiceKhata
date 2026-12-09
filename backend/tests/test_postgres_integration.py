@@ -674,6 +674,25 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert pg_rcpt.status_code == 200
         assert pg_rcpt.json()["is_reversed"] is True
 
+        # Phase 12 PostgreSQL checks: intelligent queries (ranking, date activity, cross-shop isolation, read-only)
+        pg_q_tot = client_a.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Total outstanding balance", "language": "en-IN"},
+        )
+        assert pg_q_tot.status_code == 200
+        assert pg_q_tot.json()["can_commit"] is False
+        assert pg_q_tot.json()["query_result"]["query_intent"] == "TOTAL_OUTSTANDING"
+
+        pg_q_b = client_b.post(
+            "/api/r3/voice/parse",
+            headers=headers_b,
+            json={"transcript": "How much does Ramesh owe?", "language": "en-IN"},
+        )
+        assert pg_q_b.status_code == 200
+        assert pg_q_b.json()["query_result"]["customer_ids"] == []
+        assert pg_q_b.json()["can_commit"] is False
+
 
 @pytest.mark.postgres
 def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> None:

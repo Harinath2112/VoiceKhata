@@ -49,6 +49,7 @@ interface Props {
   defaultLanguage: string;
   selectedCustomerContext?: { id: number; name: string } | null;
   onClearCustomerContext?: () => void;
+  onOpenCustomerProfile?: (customerId: number) => void;
   onDataChanged: () => void;
 }
 
@@ -85,6 +86,7 @@ export function R3VoiceTab({
   defaultLanguage,
   selectedCustomerContext = null,
   onClearCustomerContext,
+  onOpenCustomerProfile,
   onDataChanged,
 }: Props) {
   const { user } = useAuth();
@@ -973,8 +975,140 @@ export function R3VoiceTab({
                       </ul>
                     </div>
                   )}
+
+                  {!result.can_commit && result.query_result && (
+                    <div className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-sm space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[#064E3B]">
+                          {result.query_result.headline}
+                        </span>
+                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                          {t('voice.queryAnswerBadge')}
+                        </span>
+                      </div>
+
+                      {result.query_result.amount_paise != null && (
+                        <div className="text-2xl font-bold text-[#064E3B] tabular-nums">
+                          {formatCurrency(result.query_result.amount_paise)}
+                        </div>
+                      )}
+
+                      {result.query_result.date_summary && (
+                        <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-3 text-xs sm:grid-cols-4">
+                          <div>
+                            <div className="text-[#475569]">{t('voice.grossCredit')}</div>
+                            <div className="font-semibold text-[#0F172A] tabular-nums">
+                              {formatCurrency(result.query_result.date_summary.gross_credit_paise)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[#475569]">{t('voice.netCredit')}</div>
+                            <div className="font-bold text-amber-700 tabular-nums">
+                              {formatCurrency(result.query_result.date_summary.net_credit_paise)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[#475569]">{t('voice.grossRepaid')}</div>
+                            <div className="font-semibold text-[#0F172A] tabular-nums">
+                              {formatCurrency(result.query_result.date_summary.gross_payment_paise)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[#475569]">{t('voice.netRepaid')}</div>
+                            <div className="font-bold text-emerald-700 tabular-nums">
+                              {formatCurrency(result.query_result.date_summary.net_payment_paise)}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {result.query_result.customers.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="divide-y divide-slate-100 rounded-xl border border-slate-100">
+                            {result.query_result.customers.map((c) => (
+                              <div
+                                key={c.customer_id}
+                                className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 font-semibold text-[#0F172A]">
+                                    <span className="truncate">{c.name}</span>
+                                    {c.is_archived && (
+                                      <span className="rounded bg-slate-200 px-1 py-0.5 text-[10px]">
+                                        {t('common.archived')}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {c.note && <div className="text-[11px] text-[#64748B]">{c.note}</div>}
+                                </div>
+                                <div className="flex shrink-0 items-center gap-2">
+                                  <span className="font-bold text-[#064E3B] tabular-nums">
+                                    {formatCurrency(c.balance_paise)}
+                                  </span>
+                                  {onOpenCustomerProfile && (
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="sm"
+                                      onClick={() => onOpenCustomerProfile(c.customer_id)}
+                                    >
+                                      {t('voice.openCustomerProfile')}
+                                    </Button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                          {result.query_result.total_matches > result.query_result.displayed_count && (
+                            <div className="text-[11px] text-[#64748B]">
+                              {t('voice.totalMatchesLabel', {
+                                shown: result.query_result.displayed_count,
+                                total: result.query_result.total_matches,
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {result.query_result.guidance_steps.length > 0 && (
+                        <ol className="list-decimal space-y-1 pl-4 text-xs text-[#0F172A]">
+                          {result.query_result.guidance_steps.map((step, idx) => (
+                            <li key={idx}>{step}</li>
+                          ))}
+                        </ol>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
+            </div>
+
+            {/* Suggested Financial Questions */}
+            <div className="border-t border-slate-100 bg-slate-50/70 px-4 py-2.5">
+              <div className="mb-1.5 text-[11px] font-semibold text-[#475569]">
+                {t('voice.suggestedQuestionsTitle')}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  'Who owes me the most money?',
+                  'How much did I collect today?',
+                  'Total outstanding balance',
+                  'Show customers with more than 500 rupees pending',
+                ].map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    disabled={busy || cancelling}
+                    onClick={() => {
+                      setTranscript(q);
+                      void runParse(q);
+                    }}
+                    className="rounded-full border border-emerald-200 bg-white px-2.5 py-1 text-[11px] font-medium text-[#064E3B] hover:bg-emerald-50 disabled:opacity-50"
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {/* Typed Command Input Dock */}

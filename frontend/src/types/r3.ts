@@ -207,6 +207,66 @@ export interface R3VoiceParseResult {
   current_balance_paise: number | null;
   projected_balance_paise: number | null;
   history_transactions: R3Transaction[];
+  query_result?: R3StructuredQueryResult | null;
+}
+
+export interface R3QueryCustomerItem {
+  customer_id: number;
+  name: string;
+  phone: string;
+  balance_paise: number;
+  balance_display: string;
+  is_archived: boolean;
+  last_tx_at: string | null;
+  last_payment_at: string | null;
+  note: string;
+}
+
+export interface R3QueryDateRangeSummary {
+  period_label: string;
+  start_date: string;
+  end_date: string;
+  timezone: string;
+  gross_credit_paise: number;
+  gross_credit_display: string;
+  gross_payment_paise: number;
+  gross_payment_display: string;
+  net_credit_paise: number;
+  net_credit_display: string;
+  net_payment_paise: number;
+  net_payment_display: string;
+  tx_count: number;
+}
+
+export interface R3StructuredQueryResult {
+  query_intent: string;
+  result_kind:
+    | 'amount'
+    | 'count'
+    | 'ranking'
+    | 'customers'
+    | 'transactions'
+    | 'date_summary'
+    | 'customer_detail'
+    | 'guidance'
+    | 'clarification'
+    | 'empty'
+    | 'unsupported';
+  headline: string;
+  text_reply: string;
+  spoken_reply: string;
+  amount_paise: number | null;
+  amount_display: string | null;
+  count_value: number | null;
+  total_matches: number;
+  displayed_count: number;
+  date_range_label: string | null;
+  applied_filters: Record<string, string>;
+  customer_ids: number[];
+  customers: R3QueryCustomerItem[];
+  transactions: R3Transaction[];
+  date_summary: R3QueryDateRangeSummary | null;
+  guidance_steps: string[];
 }
 
 export interface R3ReminderPreviewItem {

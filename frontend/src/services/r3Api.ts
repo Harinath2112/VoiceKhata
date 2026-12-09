@@ -259,7 +259,7 @@ export const r3Api = {
   updateConsents(
     accessToken: string,
     customerId: number,
-    body: { whatsapp_opted_in?: boolean; sms_opted_in?: boolean },
+    body: { whatsapp_opted_in?: boolean; sms_opted_in?: boolean; expected_phone?: string },
     shopContext?: R3ShopContextHeader,
   ): Promise<R3Customer> {
     return r3Request<R3Customer>(

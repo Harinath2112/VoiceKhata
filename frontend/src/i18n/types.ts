@@ -286,6 +286,14 @@ export interface TranslationDictionary {
     listeningForConfirm: string;
     speakConfirmation: string;
     confirmUnclear: string;
+    queryAnswerBadge: string;
+    suggestedQuestionsTitle: string;
+    openCustomerProfile: string;
+    grossCredit: string;
+    grossRepaid: string;
+    netCredit: string;
+    netRepaid: string;
+    totalMatchesLabel: string;
   };
   reminders: {
     title: string;

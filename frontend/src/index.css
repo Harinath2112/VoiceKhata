@@ -118,3 +118,21 @@
     animation: none !important;
   }
 }
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  #vk-printable-receipt,
+  #vk-printable-receipt * {
+    visibility: visible !important;
+  }
+  #vk-printable-receipt {
+    position: fixed !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    padding: 16px !important;
+  }
+}

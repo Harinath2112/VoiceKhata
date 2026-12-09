@@ -644,3 +644,79 @@ test('Phase 11 reversal preview, commit, receipt detail, and shop-context header
     globalThis.fetch = origFetch;
   }
 });
+
+test('Phase 12 structured query response handling and consent expected_phone contract', async () => {
+  const calls: Array<{ url: string; method: string; body?: string; headers: Headers }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      headers: new Headers(init?.headers),
+    });
+    return new Response(
+      JSON.stringify({
+        shop_id: 7,
+        shop_context_version: 3,
+        intent: 'HIGHEST_DUE',
+        confidence: 0.95,
+        language_detected: 'te-IN',
+        transcript: 'Ekkuva baaki evaru unnaru?',
+        parsed: { query_intent: 'HIGHEST_DUE', matched_customer_id: 12 },
+        assistant_reply: 'Ramesh పై అత్యధికంగా ₹1,200.00 బాకీ ఉంది.',
+        spoken_reply: 'Ramesh పై అత్యధికంగా 1200 రూపాయలు బాకీ ఉంది.',
+        can_commit: false,
+        confirmation_prompt: null,
+        confirmation_token: null,
+        client_tx_id: null,
+        current_balance_paise: 120000,
+        projected_balance_paise: null,
+        history_transactions: [],
+        query_result: {
+          query_intent: 'HIGHEST_DUE',
+          result_kind: 'ranking',
+          headline: 'Ramesh',
+          text_reply: 'Ramesh పై అత్యధికంగా ₹1,200.00 బాకీ ఉంది.',
+          spoken_reply: 'Ramesh పై అత్యధికంగా 1200 రూపాయలు బాకీ ఉంది.',
+          amount_paise: 120000,
+          amount_display: '₹1,200.00',
+          count_value: null,
+          total_matches: 1,
+          displayed_count: 1,
+          date_range_label: null,
+          applied_filters: {},
+          customer_ids: [12],
+          customers: [],
+          transactions: [],
+          date_summary: null,
+          guidance_steps: [],
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const qRes = await r3Api.parseVoice(
+      'tok',
+      { transcript: 'Ekkuva baaki evaru unnaru?', language: 'te-IN' },
+      undefined,
+      { shopId: 7, shopContextVersion: 3 },
+    );
+    assert.equal(qRes.can_commit, false);
+    assert.equal(qRes.confirmation_token, null);
+    assert.equal(qRes.query_result?.query_intent, 'HIGHEST_DUE');
+    assert.equal(qRes.query_result?.amount_paise, 120000);
+
+    await r3Api.updateConsents(
+      'tok',
+      12,
+      { whatsapp_opted_in: true, expected_phone: '9876500001' },
+      { shopId: 7, shopContextVersion: 3 },
+    );
+    assert.ok(calls[1].body?.includes('"expected_phone":"9876500001"'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
