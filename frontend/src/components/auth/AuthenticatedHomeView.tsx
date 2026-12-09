@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, UserPlus } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
+import { useTranslation } from '../../hooks/useTranslation';
 import { isMatchingShopContext, R3ApiError, r3Api } from '../../services/r3Api';
 import type { R3DashboardSummary, R3Tab, R3UserInvitation } from '../../types/r3';
 import { AppShell } from '../layout/AppShell';
@@ -22,6 +23,7 @@ export function AuthenticatedHomeView() {
     logout,
     selectShop,
   } = useAuth();
+  const { t, mapError } = useTranslation();
   const [activeTab, setActiveTab] = useState<R3Tab>('dashboard');
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(null);
   const [summary, setSummary] = useState<R3DashboardSummary | null>(null);
@@ -43,7 +45,9 @@ export function AuthenticatedHomeView() {
         setSummary(res);
       } catch (err) {
         if (signal?.aborted) return;
-        setError(err instanceof R3ApiError ? err.detail : 'Unable to load shop dashboard.');
+        setError(
+          err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined),
+        );
       } finally {
         if (!signal?.aborted) setLoading(false);
       }
@@ -91,7 +95,7 @@ export function AuthenticatedHomeView() {
         <div className="mb-5 space-y-2 rounded-2xl border border-emerald-200 bg-[#D1FAE5]/45 p-4">
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#064E3B]">
             <UserPlus className="h-4 w-4" />
-            Pending Shop Invitations ({pendingInvites.length})
+            {t('auth.pendingInvitesTitle', { count: pendingInvites.length })}
           </div>
           {pendingInvites.map((inv) => (
             <div
@@ -100,8 +104,8 @@ export function AuthenticatedHomeView() {
             >
               <div>
                 <span className="font-bold text-[#0F172A]">{inv.shop_name}</span>{' '}
-                <span className="text-[#64748B]">
-                  ({inv.shop_location || 'India'}) • Role: {inv.intended_role}
+                <span className="text-[#475569]">
+                  ({inv.shop_location || 'India'}) • {inv.intended_role === 'OWNER' ? t('common.owner') : t('common.employee')}
                 </span>
               </div>
               <Button
@@ -118,7 +122,9 @@ export function AuthenticatedHomeView() {
                     await selectShop(res.shop_id);
                   } catch (err) {
                     setError(
-                      err instanceof R3ApiError ? err.detail : 'Unable to accept invitation.',
+                      err instanceof R3ApiError
+                        ? mapError(err.status, err.detail)
+                        : mapError(undefined),
                     );
                   } finally {
                     setAcceptingInviteId(null);
@@ -126,7 +132,7 @@ export function AuthenticatedHomeView() {
                 }}
               >
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                {acceptingInviteId === inv.id ? 'Joining...' : 'Accept & Switch'}
+                {acceptingInviteId === inv.id ? t('auth.acceptingInvite') : t('auth.acceptInvite')}
               </Button>
             </div>
           ))}

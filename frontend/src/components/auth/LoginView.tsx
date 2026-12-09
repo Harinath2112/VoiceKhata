@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ArrowRight, Smartphone, Store, Users } from 'lucide-react';
+import { useTranslation } from '../../hooks/useTranslation';
 import { authApi, AuthApiError, validateIndianMobileInput } from '../../services/authApi';
 import type { OtpRequestOut } from '../../types/auth';
 import { Button } from '../ui/Button';
@@ -12,6 +13,7 @@ interface LoginViewProps {
 }
 
 export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: LoginViewProps) {
+  const { t, mapError } = useTranslation();
   const [phoneInput, setPhoneInput] = useState('');
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -25,7 +27,7 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
 
     const check = validateIndianMobileInput(phoneInput);
     if (!check.valid) {
-      setFieldError(check.error);
+      setFieldError(t('auth.invalidPhone'));
       return;
     }
 
@@ -34,7 +36,9 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
       const res = await authApi.requestLoginOtp(check.normalized);
       onOtpSent(check.normalized, res);
     } catch (err) {
-      setApiError(err instanceof AuthApiError ? err.detail : 'Unable to send OTP right now.');
+      setApiError(
+        err instanceof AuthApiError ? mapError(err.status, err.detail) : mapError(undefined),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -44,19 +48,19 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
     <div>
       <div className="inline-flex items-center gap-1.5 rounded-full bg-[#D1FAE5] px-3 py-1 text-xs font-bold text-[#064E3B]">
         <Smartphone className="h-3.5 w-3.5" />
-        Mobile OTP Sign In
+        {t('common.appName')}
       </div>
       <h2 className="mt-3 text-2xl font-semibold tracking-tight text-[#0F172A]">
-        Welcome back
+        {t('auth.loginTitle')}
       </h2>
-      <p className="mt-1 text-sm text-[#64748B]">
-        Sign in with your 10-digit Indian mobile number to open your shop khata.
+      <p className="mt-1 text-sm text-[#475569]">
+        {t('auth.loginSubtitle')}
       </p>
 
       <form onSubmit={handleSubmit} className="mt-6 space-y-4" noValidate>
         <div>
           <label htmlFor="login-phone" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
-            Mobile Number
+            {t('auth.phoneLabel')}
           </label>
           <div className="flex overflow-hidden rounded-xl border border-slate-300 bg-white focus-within:border-[#059669] focus-within:ring-2 focus-within:ring-[#D1FAE5]">
             <span className="flex items-center border-r border-slate-200 bg-[#F8FAF9] px-3.5 text-sm font-bold text-[#0F172A]">
@@ -67,7 +71,7 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
               type="tel"
               inputMode="numeric"
               autoComplete="tel"
-              placeholder="98765 43210"
+              placeholder={t('auth.phonePlaceholder')}
               value={phoneInput}
               onChange={(e) => {
                 setPhoneInput(e.target.value);
@@ -87,7 +91,7 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
         {apiError && <InlineBanner tone="error" message={apiError} />}
 
         <Button type="submit" size="lg" loading={submitting} className="w-full">
-          <span>{submitting ? 'Sending OTP...' : 'Get Verification OTP'}</span>
+          <span>{submitting ? t('auth.sendingOtp') : t('auth.sendOtp')}</span>
           {!submitting && <ArrowRight className="h-4 w-4" />}
         </Button>
       </form>
@@ -102,8 +106,8 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
             <Store className="h-4 w-4" />
           </span>
           <div>
-            <div className="text-xs font-semibold text-[#0F172A]">Create a Shop</div>
-            <div className="text-[11px] text-[#64748B]">Register as owner</div>
+            <div className="text-xs font-semibold text-[#0F172A]">{t('auth.createShop')}</div>
+            <div className="text-[11px] text-[#475569]">{t('common.owner')}</div>
           </div>
         </button>
 
@@ -117,8 +121,8 @@ export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: Log
               <Users className="h-4 w-4" />
             </span>
             <div>
-              <div className="text-xs font-semibold text-[#0F172A]">Join a Shop</div>
-              <div className="text-[11px] text-[#64748B]">Invited employee</div>
+              <div className="text-xs font-semibold text-[#0F172A]">{t('auth.joinShop')}</div>
+              <div className="text-[11px] text-[#475569]">{t('common.employee')}</div>
             </div>
           </button>
         )}

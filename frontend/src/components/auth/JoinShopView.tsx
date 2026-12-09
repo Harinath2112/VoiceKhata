@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ArrowLeft, ArrowRight, Users } from 'lucide-react';
+import { useTranslation } from '../../hooks/useTranslation';
 import { authApi, AuthApiError, validateIndianMobileInput } from '../../services/authApi';
 import type { OtpRequestOut } from '../../types/auth';
 import { Button } from '../ui/Button';
@@ -11,6 +12,7 @@ interface JoinShopViewProps {
 }
 
 export function JoinShopView({ onOtpSent, onSwitchToLogin }: JoinShopViewProps) {
+  const { t, mapError } = useTranslation();
   const [phoneInput, setPhoneInput] = useState('');
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -21,7 +23,7 @@ export function JoinShopView({ onOtpSent, onSwitchToLogin }: JoinShopViewProps) 
     setApiError(null);
     const check = validateIndianMobileInput(phoneInput);
     if (!check.valid || !check.normalized) {
-      setFieldError(check.error);
+      setFieldError(t('auth.invalidPhone'));
       return;
     }
     setFieldError(null);
@@ -30,7 +32,9 @@ export function JoinShopView({ onOtpSent, onSwitchToLogin }: JoinShopViewProps) 
       const challenge = await authApi.requestJoinOtp(check.normalized);
       onOtpSent(check.normalized, challenge);
     } catch (err) {
-      setApiError(err instanceof AuthApiError ? err.detail : 'Unable to send join OTP.');
+      setApiError(
+        err instanceof AuthApiError ? mapError(err.status, err.detail) : mapError(undefined),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -41,28 +45,29 @@ export function JoinShopView({ onOtpSent, onSwitchToLogin }: JoinShopViewProps) 
       <button
         type="button"
         onClick={onSwitchToLogin}
-        className="mb-3 inline-flex items-center gap-1 text-xs font-bold text-[#64748B] hover:text-[#0F172A]"
+        className="mb-3 inline-flex items-center gap-1 text-xs font-bold text-[#475569] hover:text-[#0F172A]"
       >
         <ArrowLeft className="h-3.5 w-3.5" />
-        Back to Sign In
+        {t('auth.backToLogin')}
       </button>
 
       <div className="mb-6">
         <span className="inline-flex items-center gap-1.5 rounded-full bg-[#D1FAE5] px-3 py-1 text-xs font-bold text-[#064E3B]">
           <Users className="h-3.5 w-3.5" />
-          Employee Access
+          {t('auth.joinBadge')}
         </span>
-        <h2 className="mt-3 text-2xl font-semibold tracking-tight text-[#0F172A]">Join a Shop</h2>
-        <p className="mt-1 text-sm text-[#64748B]">
-          Verify the mobile number where your shop owner sent an invitation. No separate shop
-          registration needed.
+        <h2 className="mt-3 text-2xl font-semibold tracking-tight text-[#0F172A]">
+          {t('auth.joinTitle')}
+        </h2>
+        <p className="mt-1 text-sm text-[#475569]">
+          {t('auth.joinSubtitle')}
         </p>
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-4" noValidate>
         <div>
           <label htmlFor="join-phone" className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
-            Invited Mobile Number
+            {t('auth.phoneLabel')}
           </label>
           <div className="flex overflow-hidden rounded-xl border border-slate-300 bg-white focus-within:border-[#059669] focus-within:ring-2 focus-within:ring-[#D1FAE5]">
             <span className="flex items-center border-r border-slate-200 bg-[#F8FAF9] px-3.5 text-sm font-bold text-[#0F172A]">
@@ -73,7 +78,7 @@ export function JoinShopView({ onOtpSent, onSwitchToLogin }: JoinShopViewProps) 
               type="tel"
               inputMode="numeric"
               autoComplete="tel"
-              placeholder="98765 43210"
+              placeholder={t('auth.phonePlaceholder')}
               value={phoneInput}
               onChange={(e) => {
                 setPhoneInput(e.target.value);
@@ -93,7 +98,7 @@ export function JoinShopView({ onOtpSent, onSwitchToLogin }: JoinShopViewProps) 
         {apiError && <InlineBanner tone="error" message={apiError} />}
 
         <Button type="submit" size="lg" loading={submitting} className="w-full">
-          <span>{submitting ? 'Checking invitation...' : 'Verify Invited Number'}</span>
+          <span>{submitting ? t('auth.sendingOtp') : t('auth.joinSubmit')}</span>
           {!submitting && <ArrowRight className="h-4 w-4" />}
         </Button>
       </form>

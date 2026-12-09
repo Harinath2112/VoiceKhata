@@ -12,13 +12,13 @@ import {
   X,
 } from 'lucide-react';
 import { R3ApiError, r3Api } from '../../services/r3Api';
+import { useTranslation } from '../../hooks/useTranslation';
 import {
   isSpeechRecognitionSupported,
   speakText,
   startSpeechRecognition,
   stopSpeaking,
 } from '../../services/speech';
-import { formatPaiseInr } from '../../utils/format';
 import type { R3Transaction, R3TxKind, R3VoiceParseResult } from '../../types/r3';
 import { Button } from '../ui/Button';
 import { Card } from '../ui/Card';
@@ -67,6 +67,7 @@ export function R3VoiceTab({
   defaultLanguage,
   onDataChanged,
 }: Props) {
+  const { t, formatCurrency, formatDate, mapError } = useTranslation();
   const speechAvailable = isSpeechRecognitionSupported();
   const [language, setLanguage] = useState<'en-IN' | 'hi-IN' | 'te-IN'>(
     defaultLanguage === 'hi-IN' || defaultLanguage === 'te-IN' ? defaultLanguage : 'en-IN',
@@ -134,7 +135,7 @@ export function R3VoiceTab({
       }
     } catch (err) {
       if (controller.signal.aborted) return;
-      setError(err instanceof R3ApiError ? err.detail : 'Failed to parse voice command.');
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
       setUiState('Recognition error');
     } finally {
       if (!controller.signal.aborted) setBusy(false);
@@ -218,7 +219,7 @@ export function R3VoiceTab({
       setUiState('Transaction saved');
       onDataChanged();
     } catch (err) {
-      setError(err instanceof R3ApiError ? err.detail : 'Failed to confirm transaction.');
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
       setUiState('Recognition error');
     } finally {
       setBusy(false);
@@ -254,7 +255,7 @@ export function R3VoiceTab({
         setUiState('Cancelled');
       }
     } catch (err) {
-      setError(err instanceof R3ApiError ? err.detail : 'Failed to cancel pending voice transaction.');
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
     } finally {
       setBusy(false);
     }
@@ -269,27 +270,44 @@ export function R3VoiceTab({
           ? 'rose'
           : 'slate';
 
+  const stateLabelMap: Record<VoiceUiState, string> = {
+    Ready: t('voice.ready'),
+    Listening: t('voice.listening'),
+    Processing: t('voice.processing'),
+    'Awaiting confirmation': t('voice.awaitingConfirmation'),
+    'Transaction saved': t('voice.txSaved'),
+    Cancelled: t('voice.cancelled'),
+    'Recognition error': t('voice.recognitionError'),
+    'Microphone unavailable': t('voice.micUnavailable'),
+  };
+
+  const groupTitles: Record<string, string> = {
+    'Record Credit (Udhar)': t('voice.groupCredit'),
+    'Record Repayment': t('voice.groupRepayment'),
+    'Balance & History': t('voice.groupBalance'),
+  };
+
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Voice Assistant"
-        subtitle={`Conversational khata workspace for ${shopName}`}
+        title={t('voice.title')}
+        subtitle={t('voice.subtitle', { shopName })}
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge label={uiState} tone={stateTone} />
+            <StatusBadge label={stateLabelMap[uiState]} tone={stateTone} />
             <label htmlFor="voice-lang-select" className="sr-only">
-              Voice language
+              {t('voice.voiceLangLabel')}
             </label>
             <select
               id="voice-lang-select"
-              aria-label="Voice language"
+              aria-label={t('voice.voiceLangLabel')}
               value={language}
               onChange={(e) => setLanguage(e.target.value as 'en-IN' | 'hi-IN' | 'te-IN')}
               className="min-h-[38px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0F172A]"
             >
               <option value="en-IN">English (India)</option>
-              <option value="hi-IN">Hindi (हिन्दी)</option>
-              <option value="te-IN">Telugu (తెలుగు)</option>
+              <option value="hi-IN">हिन्दी (Hindi)</option>
+              <option value="te-IN">తెలుగు (Telugu)</option>
             </select>
           </div>
         }
@@ -306,7 +324,7 @@ export function R3VoiceTab({
                   <button
                     type="button"
                     onClick={handleToggleMic}
-                    aria-label={listening ? 'Stop microphone' : 'Start speaking'}
+                    aria-label={listening ? t('voice.micStopLabel') : t('voice.micStartLabel')}
                     className={`flex h-16 w-16 shrink-0 items-center justify-center rounded-full shadow-lg transition ${
                       listening
                         ? 'vk-mic-pulse bg-rose-500 text-white hover:bg-rose-600'
@@ -318,17 +336,17 @@ export function R3VoiceTab({
                   <div className="text-left">
                     <div className="text-base font-semibold">
                       {listening
-                        ? 'Listening now...'
+                        ? t('voice.listening')
                         : speechAvailable
-                          ? 'Speak or type a khata command'
-                          : 'Typed command mode'}
+                          ? t('voice.ready')
+                          : t('voice.micUnavailable')}
                     </div>
                     <p className="mt-0.5 text-xs text-emerald-100">
                       {listening
-                        ? 'Speak clearly in your selected language.'
+                        ? t('voice.listeningPrompt')
                         : speechAvailable
-                          ? 'Tap the microphone to record, or enter a command below.'
-                          : 'Browser speech recognition is unavailable — type your command below.'}
+                          ? t('voice.tapToSpeakPrompt')
+                          : t('voice.typedOnlyPrompt')}
                     </p>
                   </div>
                 </div>
@@ -355,8 +373,12 @@ export function R3VoiceTab({
               {committedTx && (
                 <InlineBanner
                   tone="success"
-                  title="Transaction Saved"
-                  message={`${committedTx.tx_type} of ${committedTx.amount_display} recorded for ${committedTx.customer_name}.`}
+                  title={t('voice.txSaved')}
+                  message={t('customers.txSaved', {
+                    type: committedTx.tx_type === 'PAYMENT' ? t('tx.payment') : t('tx.credit'),
+                    amount: formatCurrency(committedTx.amount_paise),
+                    name: committedTx.customer_name,
+                  })}
                 />
               )}
 
@@ -366,11 +388,10 @@ export function R3VoiceTab({
                     <MessageSquare className="h-5 w-5" />
                   </div>
                   <h2 className="mt-3 text-base font-semibold text-[#0F172A]">
-                    Ready for your command
+                    {t('voice.readyTitle')}
                   </h2>
                   <p className="mx-auto mt-1 max-w-md text-xs text-[#475569]">
-                    Ask for customer dues, record credit, or log a repayment. Financial entries
-                    always show a confirmation card before saving to your ledger.
+                    {t('voice.readyDesc')}
                   </p>
                 </div>
               )}
@@ -391,8 +412,8 @@ export function R3VoiceTab({
                     </div>
                     <div className="flex-1 rounded-2xl rounded-tl-sm border border-slate-200 bg-white p-4 shadow-sm">
                       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
-                        <span>Intent: {result.intent}</span>
-                        <span>Confidence: {Math.round(result.confidence * 100)}%</span>
+                        <span>{t('voice.intentLabel', { intent: result.intent })}</span>
+                        <span>{t('voice.confidenceLabel', { percent: Math.round(result.confidence * 100) })}</span>
                       </div>
                       <p className="text-[15px] font-medium text-[#0F172A]">{result.assistant_reply}</p>
                     </div>
@@ -403,31 +424,33 @@ export function R3VoiceTab({
                     <div className="rounded-2xl border border-amber-200 bg-amber-50/80 p-4 shadow-sm">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-sm font-semibold text-[#0F172A]">
-                          Confirm Ledger Entry: {result.parsed.matched_customer_name ?? 'Customer'}
+                          {t('voice.confirmCardTitle', {
+                            name: result.parsed.matched_customer_name ?? t('nav.customers'),
+                          })}
                         </div>
                         <TxTypeBadge txType={result.intent} />
                       </div>
 
                       <div className="mt-3 grid grid-cols-1 gap-2 rounded-xl bg-white p-3.5 text-xs sm:grid-cols-3">
                         <div>
-                          <div className="text-[#475569]">Amount</div>
+                          <div className="text-[#475569]">{t('common.amount')}</div>
                           <div className="mt-0.5 text-lg font-bold text-[#0F172A] tabular-nums">
-                            {formatPaiseInr(result.parsed.amount_paise)}
+                            {formatCurrency(result.parsed.amount_paise)}
                           </div>
                         </div>
                         {result.current_balance_paise != null && (
                           <div>
-                            <div className="text-[#475569]">Current Balance</div>
+                            <div className="text-[#475569]">{t('voice.currentBalance')}</div>
                             <div className="mt-0.5 text-sm font-semibold text-[#0F172A] tabular-nums">
-                              {formatPaiseInr(result.current_balance_paise)}
+                              {formatCurrency(result.current_balance_paise)}
                             </div>
                           </div>
                         )}
                         {result.projected_balance_paise != null && (
                           <div>
-                            <div className="text-[#475569]">Resulting Balance</div>
+                            <div className="text-[#475569]">{t('voice.resultingBalance')}</div>
                             <div className="mt-0.5 text-sm font-bold text-[#059669] tabular-nums">
-                              {formatPaiseInr(result.projected_balance_paise)}
+                              {formatCurrency(result.projected_balance_paise)}
                             </div>
                           </div>
                         )}
@@ -436,7 +459,7 @@ export function R3VoiceTab({
                       <div className="mt-3.5 flex flex-wrap gap-2">
                         <Button type="button" size="sm" loading={busy} onClick={() => void handleConfirm()}>
                           <Check className="h-4 w-4" />
-                          Confirm & Save
+                          {t('voice.confirmAndSave')}
                         </Button>
                         <Button
                           type="button"
@@ -446,7 +469,7 @@ export function R3VoiceTab({
                           onClick={() => void handleCancel()}
                         >
                           <X className="h-4 w-4" />
-                          Cancel
+                          {t('common.cancel')}
                         </Button>
                       </div>
                     </div>
@@ -455,15 +478,17 @@ export function R3VoiceTab({
                   {result.history_transactions.length > 0 && (
                     <div className="rounded-xl border border-slate-200 bg-white p-3.5">
                       <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-[#475569]">
-                        Recent Matching Transactions
+                        {t('voice.recentMatchingTx')}
                       </div>
                       <ul className="divide-y divide-slate-100">
                         {result.history_transactions.map((tx) => (
                           <li key={tx.id} className="flex items-center justify-between py-2 text-xs">
                             <span className="text-[#475569]">
-                              {tx.tx_type} • {new Date(tx.created_at).toLocaleDateString()}
+                              {tx.tx_type === 'PAYMENT' ? t('tx.payment') : t('tx.credit')} • {formatDate(tx.created_at)}
                             </span>
-                            <span className="font-semibold text-[#0F172A] tabular-nums">{tx.amount_display}</span>
+                            <span className="font-semibold text-[#0F172A] tabular-nums">
+                              {formatCurrency(tx.amount_paise)}
+                            </span>
                           </li>
                         ))}
                       </ul>
@@ -482,7 +507,7 @@ export function R3VoiceTab({
               className="border-t border-slate-200 bg-white p-4"
             >
               <label htmlFor="voice-command-input" className="mb-1.5 block text-xs font-semibold text-[#475569]">
-                Command Input
+                {t('voice.commandInputLabel')}
               </label>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <input
@@ -490,14 +515,15 @@ export function R3VoiceTab({
                   type="text"
                   value={transcript}
                   onChange={(e) => setTranscript(e.target.value)}
-                  placeholder='e.g. "Add 200 credit to Ramesh" or "How much total due?"'
+                  placeholder={t('voice.commandPlaceholder')}
                   className="min-h-[46px] flex-1 rounded-xl border border-slate-300 bg-[#F8FAF9] px-3.5 text-sm text-[#0F172A] placeholder:text-slate-400 focus:bg-white"
                 />
                 <Button type="submit" loading={busy} disabled={busy || !transcript.trim()}>
                   <Send className="h-4 w-4" />
-                  Run Command
+                  {t('voice.runCommand')}
                 </Button>
               </div>
+              <p className="mt-2 text-[11px] text-[#475569]">{t('voice.speechScopeNotice')}</p>
             </form>
           </Card>
 
@@ -512,7 +538,7 @@ export function R3VoiceTab({
               >
                 <span className="inline-flex items-center gap-1.5">
                   <Sparkles className="h-4 w-4 text-[#059669]" />
-                  Supported Example Commands
+                  {t('voice.supportedCommands')}
                 </span>
                 {mobileCommandsOpen ? (
                   <ChevronUp className="h-4 w-4 text-[#475569]" />
@@ -525,7 +551,7 @@ export function R3VoiceTab({
                   {COMMAND_GROUPS.map((group) => (
                     <div key={group.title}>
                       <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
-                        {group.title}
+                        {groupTitles[group.title] ?? group.title}
                       </div>
                       <div className="flex flex-wrap gap-1.5">
                         {group.commands.map((cmd) => (
@@ -555,16 +581,16 @@ export function R3VoiceTab({
           <Card className="p-5">
             <div className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-[#059669]" />
-              <h2 className="text-base font-semibold text-[#0F172A]">Example Commands</h2>
+              <h2 className="text-base font-semibold text-[#0F172A]">{t('voice.exampleCommands')}</h2>
             </div>
             <p className="mt-1 text-xs text-[#475569]">
-              Click any example to test it against {shopName}.
+              {t('voice.exampleHint', { shopName })}
             </p>
             <div className="mt-4 space-y-4">
               {COMMAND_GROUPS.map((group) => (
                 <div key={group.title}>
                   <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
-                    {group.title}
+                    {groupTitles[group.title] ?? group.title}
                   </div>
                   <div className="space-y-1.5">
                     {group.commands.map((cmd) => (
@@ -590,12 +616,12 @@ export function R3VoiceTab({
           <Card className="p-5">
             <div className="flex items-center gap-2">
               <HelpCircle className="h-4 w-4 text-[#059669]" />
-              <h2 className="text-base font-semibold text-[#0F172A]">How Safety Works</h2>
+              <h2 className="text-base font-semibold text-[#0F172A]">{t('voice.safetyTitle')}</h2>
             </div>
             <ul className="mt-3 space-y-2 text-xs text-[#475569]">
-              <li>1. Voice commands are parsed for the active shop only.</li>
-              <li>2. Credit and repayment entries require explicit confirmation.</li>
-              <li>3. Switching shops clears pending confirmations automatically.</li>
+              <li>{t('voice.safetyRule1')}</li>
+              <li>{t('voice.safetyRule2')}</li>
+              <li>{t('voice.safetyRule3')}</li>
             </ul>
           </Card>
         </aside>

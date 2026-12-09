@@ -9,6 +9,7 @@ import {
   Sparkles,
   User,
 } from 'lucide-react';
+import { useTranslation } from '../../hooks/useTranslation';
 
 type BadgeTone = 'emerald' | 'amber' | 'rose' | 'slate' | 'sky';
 
@@ -40,10 +41,11 @@ export function StatusBadge({
 }
 
 export function TxTypeBadge({ txType }: { txType: string }) {
+  const { t } = useTranslation();
   if (txType === 'PAYMENT') {
     return (
       <StatusBadge
-        label="Repayment"
+        label={t('tx.payment')}
         tone="emerald"
         icon={<ArrowDownLeft className="h-3 w-3" aria-hidden="true" />}
       />
@@ -51,7 +53,7 @@ export function TxTypeBadge({ txType }: { txType: string }) {
   }
   return (
     <StatusBadge
-      label="Credit Given"
+      label={t('tx.credit')}
       tone="amber"
       icon={<ArrowUpRight className="h-3 w-3" aria-hidden="true" />}
     />
@@ -59,10 +61,11 @@ export function TxTypeBadge({ txType }: { txType: string }) {
 }
 
 export function RoleBadge({ role }: { role: string }) {
+  const { t } = useTranslation();
   return role === 'OWNER' ? (
-    <StatusBadge label="OWNER" tone="emerald" icon={<Shield className="h-3 w-3" />} />
+    <StatusBadge label={t('common.owner')} tone="emerald" icon={<Shield className="h-3 w-3" />} />
   ) : (
-    <StatusBadge label="EMPLOYEE" tone="sky" icon={<User className="h-3 w-3" />} />
+    <StatusBadge label={t('common.employee')} tone="sky" icon={<User className="h-3 w-3" />} />
   );
 }
 

@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import { LogOut, Save, Store, UserCheck } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
+import { useTranslation } from '../../hooks/useTranslation';
 import { R3ApiError, r3Api } from '../../services/r3Api';
 import type { R3ShopSettings, R3SupportedLang } from '../../types/r3';
 import { Button } from '../ui/Button';
 import { Card } from '../ui/Card';
 import { InlineBanner, PageHeader } from '../ui/FeedbackStates';
+import { LanguageSelector } from '../ui/LanguageSelector';
 import { RoleBadge } from '../ui/StatusBadge';
 
 interface Props {
@@ -22,6 +24,7 @@ export function R3SettingsTab({
   onShopUpdated,
 }: Props) {
   const { user, logout } = useAuth();
+  const { t, mapError } = useTranslation();
   const [settings, setSettings] = useState<R3ShopSettings | null>(null);
   const [name, setName] = useState('');
   const [location, setLocation] = useState('');
@@ -47,7 +50,9 @@ export function R3SettingsTab({
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
-        setError(err instanceof R3ApiError ? err.detail : 'Failed to load shop settings.');
+        setError(
+          err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined),
+        );
       });
     return () => controller.abort();
   }, [accessToken, shopId]);
@@ -72,10 +77,10 @@ export function R3SettingsTab({
         { shopId, shopContextVersion },
       );
       setSettings(updated);
-      setMessage('Shop settings saved.');
+      setMessage(t('settings.savedSuccess'));
       onShopUpdated();
     } catch (err) {
-      setError(err instanceof R3ApiError ? err.detail : 'Failed to update settings.');
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
     } finally {
       setSaving(false);
     }
@@ -84,32 +89,50 @@ export function R3SettingsTab({
   return (
     <div className="mx-auto max-w-2xl space-y-5">
       <PageHeader
-        title="Settings & Account"
-        subtitle="Manage your active shop profile and view account details."
+        title={t('settings.title')}
+        subtitle={t('settings.subtitle', { shopName: settings?.name ?? '' })}
         actions={settings?.role ? <RoleBadge role={settings.role} /> : undefined}
       />
 
       {!isOwner && settings && (
         <InlineBanner
           tone="warning"
-          title="Read-Only Shop Settings"
-          message={`You have ${settings.role} access. Only shop owners can modify shop profile settings.`}
+          title={t('settings.readOnlyTitle')}
+          message={t('settings.readOnlyDesc', {
+            role: settings.role === 'OWNER' ? t('common.owner') : t('common.employee'),
+          })}
         />
       )}
 
       {error && <InlineBanner tone="error" message={error} />}
       {message && <InlineBanner tone="success" message={message} />}
 
+      {/* Personal Interface Language (Available to both Owner & Employee) */}
+      <Card className="p-6">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-sm font-semibold text-[#0F172A]">
+              {t('settings.personalPrefsTitle')}
+            </h2>
+            <p className="mt-0.5 text-xs text-[#475569]">{t('settings.personalLangHint')}</p>
+          </div>
+          <LanguageSelector id="settings-personal-language" />
+        </div>
+      </Card>
+
       <Card className="p-6">
         <div className="mb-4 flex items-center gap-2">
           <Store className="h-4 w-4 text-[#059669]" />
-          <h2 className="text-sm font-semibold text-[#0F172A]">Shop Profile</h2>
+          <h2 className="text-sm font-semibold text-[#0F172A]">{t('settings.shopProfile')}</h2>
         </div>
 
         <form onSubmit={handleSave} className="space-y-4">
           <div>
-            <label className="mb-1 block text-xs font-bold text-[#0F172A]">Shop Name</label>
+            <label htmlFor="settings-shop-name" className="mb-1 block text-xs font-bold text-[#0F172A]">
+              {t('settings.shopNameLabel')}
+            </label>
             <input
+              id="settings-shop-name"
               type="text"
               value={name}
               disabled={!isOwner || saving}
@@ -119,8 +142,11 @@ export function R3SettingsTab({
             />
           </div>
           <div>
-            <label className="mb-1 block text-xs font-bold text-[#0F172A]">Location</label>
+            <label htmlFor="settings-location" className="mb-1 block text-xs font-bold text-[#0F172A]">
+              {t('settings.locationLabel')}
+            </label>
             <input
+              id="settings-location"
               type="text"
               value={location}
               disabled={!isOwner || saving}
@@ -130,25 +156,29 @@ export function R3SettingsTab({
           </div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-bold text-[#0F172A]">
-                Default Language
+              <label htmlFor="settings-shop-lang" className="mb-1 block text-xs font-bold text-[#0F172A]">
+                {t('settings.shopLangLabel')}
               </label>
               <select
+                id="settings-shop-lang"
                 value={defaultLanguage}
                 disabled={!isOwner || saving}
                 onChange={(e) => setDefaultLanguage(e.target.value as R3SupportedLang)}
                 className="min-h-[42px] w-full rounded-xl border border-slate-300 px-3 text-sm disabled:bg-slate-100"
               >
                 <option value="en-IN">English (India)</option>
-                <option value="hi-IN">Hindi (हिन्दी)</option>
-                <option value="te-IN">Telugu (తెలుగు)</option>
-                <option value="kn-IN">Kannada (ಕನ್ನಡ)</option>
-                <option value="ta-IN">Tamil (தமிழ்)</option>
+                <option value="hi-IN">हिन्दी (Hindi)</option>
+                <option value="te-IN">తెలుగు (Telugu)</option>
+                <option value="kn-IN">ಕನ್ನಡ (Kannada)</option>
+                <option value="ta-IN">தமிழ் (Tamil)</option>
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs font-bold text-[#0F172A]">Timezone</label>
+              <label htmlFor="settings-timezone" className="mb-1 block text-xs font-bold text-[#0F172A]">
+                {t('settings.timezoneLabel')}
+              </label>
               <input
+                id="settings-timezone"
                 type="text"
                 value={timezone}
                 disabled={!isOwner || saving}
@@ -160,7 +190,7 @@ export function R3SettingsTab({
           {isOwner && (
             <Button type="submit" loading={saving}>
               <Save className="h-4 w-4" />
-              {saving ? 'Saving...' : 'Save Settings'}
+              {saving ? t('settings.saving') : t('settings.saveSettings')}
             </Button>
           )}
         </form>
@@ -175,8 +205,16 @@ export function R3SettingsTab({
             <div className="text-sm font-semibold text-[#0F172A]">
               {user?.display_name ?? 'Account'}
             </div>
-            <div className="text-xs text-[#64748B]">
-              {user?.masked_phone} • Active Role: {settings?.role ?? 'MEMBER'}
+            <div className="text-xs text-[#475569]">
+              {user?.masked_phone} •{' '}
+              {t('settings.activeRole', {
+                role:
+                  settings?.role === 'OWNER'
+                    ? t('common.owner')
+                    : settings?.role === 'EMPLOYEE'
+                      ? t('common.employee')
+                      : settings?.role ?? '',
+              })}
             </div>
           </div>
         </div>
@@ -188,7 +226,7 @@ export function R3SettingsTab({
           className="border-rose-200 text-rose-700 hover:bg-rose-50"
         >
           <LogOut className="h-4 w-4" />
-          Sign Out
+          {t('nav.signOut')}
         </Button>
       </Card>
     </div>

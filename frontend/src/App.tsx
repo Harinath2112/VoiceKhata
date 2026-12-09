@@ -8,6 +8,8 @@ import { OtpVerifyView } from './components/auth/OtpVerifyView';
 import { RegisterView } from './components/auth/RegisterView';
 import { ShopSelectView } from './components/auth/ShopSelectView';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { LanguageProvider } from './contexts/LanguageContext';
+import { useTranslation } from './hooks/useTranslation';
 import { authApi } from './services/authApi';
 import type { OtpRequestOut, R3Language } from './types/auth';
 
@@ -29,15 +31,16 @@ type AuthStep =
       };
     };
 
-function AppRouter() {
+function AppContent() {
   const { isRestoring, isAuthenticated, activeShopId, applySession } = useAuth();
+  const { t } = useTranslation();
   const [step, setStep] = useState<AuthStep>({ kind: 'login' });
 
   if (isRestoring) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-stone-50 text-stone-700">
-        <Loader2 className="h-8 w-8 animate-spin text-emerald-800" />
-        <p className="mt-3 text-sm font-semibold">Restoring your VoiceKhata session...</p>
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#F8FAF9] text-[#0F172A]">
+        <Loader2 className="h-8 w-8 animate-spin text-[#064E3B]" />
+        <p className="mt-3 text-sm font-semibold">{t('auth.restoringSession')}</p>
       </div>
     );
   }
@@ -107,6 +110,19 @@ function AppRouter() {
   }
 
   return <AuthenticatedHomeView />;
+}
+
+function AppRouter() {
+  const { user, activeShop } = useAuth();
+  return (
+    <LanguageProvider
+      userId={user?.id ?? null}
+      userPreferredLanguage={user?.preferred_language ?? null}
+      shopDefaultLanguage={activeShop?.default_language ?? null}
+    >
+      <AppContent />
+    </LanguageProvider>
+  );
 }
 
 export default function App() {

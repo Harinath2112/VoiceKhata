@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ArrowRight, MapPin, Smartphone, Store } from 'lucide-react';
+import { useTranslation } from '../../hooks/useTranslation';
 import { authApi, AuthApiError, validateIndianMobileInput } from '../../services/authApi';
 import { R3_LANGUAGE_OPTIONS, type OtpRequestOut, type R3Language } from '../../types/auth';
 import { Button } from '../ui/Button';
@@ -21,10 +22,11 @@ interface RegisterViewProps {
 }
 
 export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) {
+  const { t, mapError, locale } = useTranslation();
   const [shopName, setShopName] = useState('');
   const [location, setLocation] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
-  const [preferredLanguage, setPreferredLanguage] = useState<R3Language>('en-IN');
+  const [preferredLanguage, setPreferredLanguage] = useState<R3Language>(locale);
   const [termsAccepted, setTermsAccepted] = useState(false);
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -66,7 +68,9 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
       const res = await authApi.requestRegistrationOtp(reqPayload);
       onOtpSent(phoneCheck.normalized, res, reqPayload);
     } catch (err) {
-      setApiError(err instanceof AuthApiError ? err.detail : 'Unable to start registration.');
+      setApiError(
+        err instanceof AuthApiError ? mapError(err.status, err.detail) : mapError(undefined),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -76,26 +80,26 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
     <div>
       <div className="inline-flex items-center gap-1.5 rounded-full bg-[#D1FAE5] px-3 py-1 text-xs font-bold text-[#064E3B]">
         <Store className="h-3.5 w-3.5" />
-        Shop Registration
+        {t('auth.registerBadge')}
       </div>
       <h2 className="mt-3 text-2xl font-semibold tracking-tight text-[#0F172A]">
-        Create your shop account
+        {t('auth.registerTitle')}
       </h2>
-      <p className="mt-1 text-sm text-[#64748B]">
-        Start a clean digital khata for your store with mobile OTP verification.
+      <p className="mt-1 text-sm text-[#475569]">
+        {t('auth.registerSubtitle')}
       </p>
 
       <form onSubmit={handleSubmit} className="mt-5 space-y-3.5" noValidate>
         <div>
           <label htmlFor="reg-shop-name" className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
-            Shop Name
+            {t('auth.shopNameLabel')}
           </label>
           <div className="mt-1 flex items-center rounded-xl border border-slate-300 bg-[#F8FAF9] focus-within:border-[#059669] focus-within:bg-white focus-within:ring-2 focus-within:ring-[#D1FAE5]">
             <Store className="ml-3 h-4 w-4 text-[#059669]" />
             <input
               id="reg-shop-name"
               type="text"
-              placeholder="e.g., Balaji Kirana & General Store"
+              placeholder={t('auth.shopNamePlaceholder')}
               value={shopName}
               onChange={(e) => setShopName(e.target.value)}
               className="min-h-[46px] w-full bg-transparent px-3 text-sm font-semibold text-[#0F172A] outline-none"
@@ -105,14 +109,14 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
 
         <div>
           <label htmlFor="reg-location" className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
-            Shop Location / City
+            {t('auth.locationLabel')}
           </label>
           <div className="mt-1 flex items-center rounded-xl border border-slate-300 bg-[#F8FAF9] focus-within:border-[#059669] focus-within:bg-white focus-within:ring-2 focus-within:ring-[#D1FAE5]">
             <MapPin className="ml-3 h-4 w-4 text-[#059669]" />
             <input
               id="reg-location"
               type="text"
-              placeholder="e.g., Kukatpally, Hyderabad"
+              placeholder={t('auth.locationPlaceholder')}
               value={location}
               onChange={(e) => setLocation(e.target.value)}
               className="min-h-[46px] w-full bg-transparent px-3 text-sm font-semibold text-[#0F172A] outline-none"
@@ -122,7 +126,7 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
 
         <div>
           <label htmlFor="reg-phone" className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
-            Owner Mobile Number
+            {t('auth.phoneLabel')}
           </label>
           <div className="mt-1 flex items-center rounded-xl border border-slate-300 bg-[#F8FAF9] focus-within:border-[#059669] focus-within:bg-white focus-within:ring-2 focus-within:ring-[#D1FAE5]">
             <span className="flex items-center gap-1 border-r border-slate-300 px-3 text-sm font-bold text-[#0F172A]">
@@ -134,7 +138,7 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
               type="tel"
               inputMode="numeric"
               autoComplete="tel"
-              placeholder="98765 43210"
+              placeholder={t('auth.phonePlaceholder')}
               value={phoneInput}
               onChange={(e) => setPhoneInput(e.target.value)}
               className="min-h-[46px] w-full bg-transparent px-3 text-sm font-semibold text-[#0F172A] outline-none"
@@ -144,7 +148,7 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
 
         <div>
           <label htmlFor="reg-lang" className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
-            Preferred Language
+            {t('auth.shopDefaultLangLabel')}
           </label>
           <select
             id="reg-lang"
@@ -167,10 +171,7 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
             onChange={(e) => setTermsAccepted(e.target.checked)}
             className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#064E3B] focus:ring-[#059669]"
           />
-          <span>
-            I acknowledge the <strong>draft development Terms &amp; Privacy notice</strong> and
-            understand that customer khata records belong strictly to my shop account.
-          </span>
+          <span>{t('auth.termsLabel')}</span>
         </label>
 
         {fieldError && (
@@ -182,19 +183,19 @@ export function RegisterView({ onOtpSent, onSwitchToLogin }: RegisterViewProps) 
         {apiError && <InlineBanner tone="error" message={apiError} />}
 
         <Button type="submit" size="lg" loading={submitting} className="w-full">
-          <span>{submitting ? 'Sending OTP...' : 'Verify Mobile & Create Shop'}</span>
+          <span>{submitting ? t('auth.registerSubmitting') : t('auth.registerSubmit')}</span>
           {!submitting && <ArrowRight className="h-4 w-4" />}
         </Button>
       </form>
 
-      <div className="mt-5 border-t border-slate-200 pt-4 text-center text-sm text-[#64748B]">
-        Already registered?{' '}
+      <div className="mt-5 border-t border-slate-200 pt-4 text-center text-sm text-[#475569]">
+        {t('auth.alreadyRegistered')}{' '}
         <button
           type="button"
           onClick={onSwitchToLogin}
           className="font-bold text-[#064E3B] underline-offset-2 hover:underline"
         >
-          Sign in instead
+          {t('auth.signIn')}
         </button>
       </div>
     </div>

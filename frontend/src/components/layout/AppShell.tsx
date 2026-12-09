@@ -14,7 +14,9 @@ import {
 } from 'lucide-react';
 import type { ShopSummaryOut, UserOut } from '../../types/auth';
 import type { R3Tab } from '../../types/r3';
+import { useTranslation } from '../../hooks/useTranslation';
 import { BrandLogo } from '../ui/BrandLogo';
+import { LanguageSelector } from '../ui/LanguageSelector';
 import { RoleBadge } from '../ui/StatusBadge';
 
 interface AppShellProps {
@@ -38,29 +40,30 @@ export function AppShell({
   onLogout,
   children,
 }: AppShellProps) {
+  const { t } = useTranslation();
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
 
   const isOwner = activeShop.role === 'OWNER';
 
   const navItems: Array<{ id: R3Tab; label: string; Icon: typeof LayoutDashboard }> = [
-    { id: 'dashboard', label: 'Home', Icon: LayoutDashboard },
-    { id: 'voice', label: 'Voice', Icon: Mic },
-    { id: 'customers', label: 'Customers', Icon: Users },
+    { id: 'dashboard', label: t('nav.home'), Icon: LayoutDashboard },
+    { id: 'voice', label: t('nav.voice'), Icon: Mic },
+    { id: 'customers', label: t('nav.customers'), Icon: Users },
     ...(isOwner
       ? [
-          { id: 'reminders' as const, label: 'Reminders', Icon: BellRing },
-          { id: 'team' as const, label: 'Team', Icon: UsersRound },
+          { id: 'reminders' as const, label: t('nav.reminders'), Icon: BellRing },
+          { id: 'team' as const, label: t('nav.team'), Icon: UsersRound },
         ]
       : []),
-    { id: 'settings', label: 'Settings', Icon: Settings },
+    { id: 'settings', label: t('nav.settings'), Icon: Settings },
   ];
 
   // Primary mobile bottom bar items (Home, Voice, Customers, More/Settings)
   const mobilePrimary: Array<{ id: R3Tab; label: string; Icon: typeof LayoutDashboard }> = [
-    { id: 'dashboard', label: 'Home', Icon: LayoutDashboard },
-    { id: 'voice', label: 'Voice', Icon: Mic },
-    { id: 'customers', label: 'Customers', Icon: Users },
+    { id: 'dashboard', label: t('nav.home'), Icon: LayoutDashboard },
+    { id: 'voice', label: t('nav.voice'), Icon: Mic },
+    { id: 'customers', label: t('nav.customers'), Icon: Users },
   ];
 
   return (
@@ -75,7 +78,7 @@ export function AppShell({
           <div className="flex items-start justify-between gap-2.5">
             <div className="min-w-0 flex-1">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
-                Active Shop
+                {t('nav.activeShop')}
               </div>
               <div className="mt-0.5 line-clamp-2 text-[15px] font-semibold leading-snug text-[#0F172A]">
                 {activeShop.name}
@@ -89,7 +92,7 @@ export function AppShell({
           {shops.length > 1 && (
             <div className="mt-3">
               <label htmlFor="desktop-shop-switch" className="sr-only">
-                Switch active shop
+                {t('nav.switchShop')}
               </label>
               <select
                 id="desktop-shop-switch"
@@ -99,7 +102,7 @@ export function AppShell({
               >
                 {shops.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.name} ({s.role})
+                    {s.name} ({s.role === 'OWNER' ? t('common.owner') : t('common.employee')})
                   </option>
                 ))}
               </select>
@@ -107,7 +110,7 @@ export function AppShell({
           )}
         </div>
 
-        <nav aria-label="Primary navigation" className="flex-1 space-y-1.5 px-3 py-4">
+        <nav aria-label={t('nav.primaryNavLabel')} className="flex-1 space-y-1.5 px-3 py-4">
           {navItems.map(({ id, label, Icon }) => {
             const active = activeTab === id;
             return (
@@ -128,7 +131,11 @@ export function AppShell({
           })}
         </nav>
 
-        <div className="border-t border-slate-100 p-4">
+        <div className="space-y-3 border-t border-slate-100 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#475569]">{t('languages.selectorLabel')}</span>
+            <LanguageSelector compact id="desktop-sidebar-language" />
+          </div>
           <div className="rounded-xl border border-slate-200/80 bg-[#F8FAF9] p-3.5">
             <div className="flex items-center gap-2.5">
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#D1FAE5] text-xs font-semibold text-[#064E3B]">
@@ -147,7 +154,7 @@ export function AppShell({
               className="mt-3 inline-flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
             >
               <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-              Sign Out
+              {t('nav.signOut')}
             </button>
           </div>
         </div>
@@ -164,7 +171,9 @@ export function AppShell({
                 <div className="truncate text-sm font-semibold text-[#0F172A]">
                   {activeShop.name}
                 </div>
-                <div className="text-[11px] font-semibold text-[#059669]">{activeShop.role}</div>
+                <div className="text-[11px] font-semibold text-[#059669]">
+                  {activeShop.role === 'OWNER' ? t('common.owner') : t('common.employee')}
+                </div>
               </div>
             </div>
 
@@ -236,7 +245,7 @@ export function AppShell({
 
       {/* Mobile Bottom Navigation */}
       <nav
-        aria-label="Mobile navigation"
+        aria-label={t('nav.mobileNavLabel')}
         className="pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 px-2 pt-1.5 backdrop-blur lg:hidden"
       >
         <div className="mx-auto grid max-w-md grid-cols-4 items-center gap-1">
@@ -278,12 +287,16 @@ export function AppShell({
             }`}
           >
             {moreOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
-            <span>More</span>
+            <span>{t('nav.more')}</span>
           </button>
         </div>
 
         {moreOpen && (
-          <div className="mx-auto mt-2 mb-1 max-w-md rounded-2xl border border-slate-200 bg-white p-2 shadow-xl">
+          <div className="mx-auto mt-2 mb-1 max-w-md space-y-2 rounded-2xl border border-slate-200 bg-white p-2.5 shadow-xl">
+            <div className="flex items-center justify-between rounded-xl bg-[#F8FAF9] px-3 py-2">
+              <span className="text-xs font-semibold text-[#475569]">{t('languages.selectorLabel')}</span>
+              <LanguageSelector compact id="mobile-more-language" />
+            </div>
             <div className="grid grid-cols-3 gap-1.5">
               {isOwner && (
                 <button
@@ -295,7 +308,7 @@ export function AppShell({
                   className="flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl bg-[#F8FAF9] p-2 text-xs font-bold text-[#0F172A] hover:bg-[#D1FAE5]/60"
                 >
                   <BellRing className="h-4 w-4 text-[#059669]" />
-                  Reminders
+                  {t('nav.reminders')}
                 </button>
               )}
               {isOwner && (
@@ -308,7 +321,7 @@ export function AppShell({
                   className="flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl bg-[#F8FAF9] p-2 text-xs font-bold text-[#0F172A] hover:bg-[#D1FAE5]/60"
                 >
                   <UsersRound className="h-4 w-4 text-[#059669]" />
-                  Team
+                  {t('nav.team')}
                 </button>
               )}
               <button
@@ -320,7 +333,7 @@ export function AppShell({
                 className="flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl bg-[#F8FAF9] p-2 text-xs font-bold text-[#0F172A] hover:bg-[#D1FAE5]/60"
               >
                 <Settings className="h-4 w-4 text-[#059669]" />
-                Settings
+                {t('nav.settings')}
               </button>
             </div>
           </div>

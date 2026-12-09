@@ -1,4 +1,5 @@
 import type { R3Transaction } from '../../types/r3';
+import { useTranslation } from '../../hooks/useTranslation';
 import { TxTypeBadge } from './StatusBadge';
 
 export function TransactionItem({
@@ -10,6 +11,7 @@ export function TransactionItem({
   showCustomerName?: boolean;
   onSelectCustomer?: (customerId: number) => void;
 }) {
+  const { t, formatCurrency, formatDateTime } = useTranslation();
   const isPayment = tx.tx_type === 'PAYMENT';
 
   return (
@@ -32,10 +34,10 @@ export function TransactionItem({
             ))}
           <TxTypeBadge txType={tx.tx_type} />
         </div>
-        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#64748B]">
-          <span>{new Date(tx.created_at).toLocaleString()}</span>
-          <span>• {tx.source}</span>
-          {tx.created_by_name && <span>• By {tx.created_by_name}</span>}
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#475569]">
+          <span>{formatDateTime(tx.created_at)}</span>
+          <span>• {tx.source === 'VOICE' ? t('tx.voiceSource') : t('tx.manualSource')}</span>
+          {tx.created_by_name && <span>• {t('tx.recordedBy', { name: tx.created_by_name })}</span>}
           {tx.note && <span className="truncate">• {tx.note}</span>}
         </div>
       </div>
@@ -45,7 +47,7 @@ export function TransactionItem({
         }`}
       >
         {isPayment ? '-' : '+'}
-        {tx.amount_display}
+        {formatCurrency(tx.amount_paise)}
       </div>
     </li>
   );

@@ -3,6 +3,24 @@ import assert from 'node:assert/strict';
 import { authApi, AuthApiError, validateIndianMobileInput } from '../src/services/authApi';
 import { isMatchingShopContext, r3Api } from '../src/services/r3Api';
 import { getVisibleR3Tabs } from '../src/types/r3';
+import {
+  SUPPORTED_LOCALES,
+  TRANSLATIONS,
+  collectTranslationKeys,
+  formatCurrencyPaise,
+  formatDateLocalized,
+  getPluralCategory,
+  mapBackendErrorToMessage,
+  normalizeLocale,
+  translate,
+  translateActivityAction,
+} from '../src/i18n';
+import {
+  getLanguageStorageKey,
+  readPersistedLocale,
+  resolveInitialLocale,
+  writePersistedLocale,
+} from '../src/contexts/LanguageContext';
 
 test('validateIndianMobileInput normalizes valid Indian numbers and rejects invalid ones', () => {
   assert.deepEqual(validateIndianMobileInput('9876543210'), {
@@ -316,4 +334,98 @@ test('Phase 6 role-aware navigation hides owner tabs for employees and cancelTra
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('Phase 7 i18n dictionaries have identical keys and non-empty values across all 5 languages', () => {
+  const baseKeys = collectTranslationKeys(TRANSLATIONS['en-IN']);
+  assert.ok(baseKeys.length > 150, `Expected >150 translation keys, got ${baseKeys.length}`);
+
+  for (const locale of SUPPORTED_LOCALES) {
+    const keys = collectTranslationKeys(TRANSLATIONS[locale]);
+    assert.deepEqual(keys, baseKeys, `Key mismatch in locale ${locale}`);
+    for (const k of keys) {
+      const val = translate(locale, k);
+      assert.ok(val.trim().length > 0 && val !== k, `Empty/missing key ${k} in ${locale}`);
+    }
+  }
+});
+
+test('Phase 7 locale fallback, interpolation, plural rules, and currency/date formatting', () => {
+  assert.equal(normalizeLocale('fr-FR'), 'en-IN');
+  assert.equal(normalizeLocale('hi'), 'hi-IN');
+  assert.equal(normalizeLocale('te-IN'), 'te-IN');
+  assert.equal(normalizeLocale('ta'), 'ta-IN');
+  assert.equal(normalizeLocale('kn'), 'kn-IN');
+
+  assert.equal(translate('te-IN', 'non.existent.key'), 'non.existent.key');
+  assert.equal(translate('hi-IN', 'dashboard.customersWithDues', { count: 3 }), '3 ग्राहकों पर बकाया');
+  assert.equal(getPluralCategory(1, 'en-IN'), 'one');
+  assert.equal(getPluralCategory(2, 'en-IN'), 'other');
+
+  for (const locale of SUPPORTED_LOCALES) {
+    const formatted = formatCurrencyPaise(216500, locale);
+    assert.ok(formatted.includes('₹'), `Missing INR symbol for ${locale}: ${formatted}`);
+    assert.ok(formatted.includes('2,165'), `Missing 2,165 grouping for ${locale}: ${formatted}`);
+    const dt = formatDateLocalized('2026-12-09T10:00:00Z', locale);
+    assert.ok(dt.length > 0);
+  }
+});
+
+test('Phase 7 language preference isolation, precedence, and safe backend error mapping', () => {
+  const store = new Map<string, string>();
+  const origWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    },
+  };
+
+  try {
+    assert.equal(getLanguageStorageKey(null), 'vk_ui_lang:anon');
+    assert.equal(getLanguageStorageKey(42), 'vk_ui_lang:user:42');
+
+    writePersistedLocale('te-IN', 1);
+    writePersistedLocale('ta-IN', 2);
+    writePersistedLocale('hi-IN', null);
+
+    assert.equal(readPersistedLocale(1), 'te-IN');
+    assert.equal(readPersistedLocale(2), 'ta-IN');
+    assert.equal(readPersistedLocale(null), 'hi-IN');
+
+    assert.equal(
+      resolveInitialLocale({
+        userId: 3,
+        userPreferredLanguage: 'kn-IN',
+        shopDefaultLanguage: 'hi-IN',
+        browserLocale: 'en-IN',
+      }),
+      'kn-IN',
+    );
+    assert.equal(
+      resolveInitialLocale({
+        userId: 3,
+        userPreferredLanguage: null,
+        shopDefaultLanguage: 'hi-IN',
+        browserLocale: 'en-IN',
+      }),
+      'hi-IN',
+    );
+  } finally {
+    (globalThis as { window?: unknown }).window = origWindow;
+  }
+
+  const staleMsg = mapBackendErrorToMessage('te-IN', 409, 'Active shop context switched');
+  assert.equal(staleMsg, translate('te-IN', 'errors.staleShopContext'));
+  const overpayMsg = mapBackendErrorToMessage('hi-IN', 400, 'Payment exceeds outstanding balance');
+  assert.equal(overpayMsg, translate('hi-IN', 'errors.overpayment'));
+  const srvMsg = mapBackendErrorToMessage('ta-IN', 500, 'psycopg2.OperationalError: secret');
+  assert.ok(!srvMsg.includes('psycopg2') && srvMsg === translate('ta-IN', 'errors.serverError'));
+
+  assert.equal(translateActivityAction('hi-IN', 'LOGIN_SUCCESS'), 'सफल साइन-इन');
 });

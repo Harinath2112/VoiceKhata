@@ -10,7 +10,7 @@ import {
   Users,
 } from 'lucide-react';
 import { R3ApiError, r3Api } from '../../services/r3Api';
-import { formatPaiseInr } from '../../utils/format';
+import { useTranslation } from '../../hooks/useTranslation';
 import type {
   R3Customer,
   R3CustomerDetail,
@@ -49,6 +49,7 @@ export function R3CustomersTab({
   initialCustomerId = null,
   onDataChanged,
 }: Props) {
+  const { t, formatCurrency, mapError } = useTranslation();
   const isOwner = userRole === 'OWNER';
   const [customers, setCustomers] = useState<R3Customer[]>([]);
   const [query, setQuery] = useState('');
@@ -221,7 +222,7 @@ export function R3CustomersTab({
     if (!detail || txBusy) return;
     const amt = Number(amountRupees);
     if (!Number.isFinite(amt) || amt <= 0) {
-      setError('Enter a valid amount greater than zero.');
+      setError(t('customers.invalidAmount'));
       return;
     }
     setTxBusy(true);
@@ -243,7 +244,7 @@ export function R3CustomersTab({
         setPreview(res);
       }
     } catch (err) {
-      setError(err instanceof R3ApiError ? err.detail : 'Failed to preview transaction.');
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
     } finally {
       setTxBusy(false);
     }
@@ -270,11 +271,17 @@ export function R3CustomersTab({
       setPreview(null);
       setAmountRupees('');
       setTxNote('');
-      setTxMessage(`${saved.tx_type} of ${saved.amount_display} recorded.`);
+      setTxMessage(
+        t('customers.txSaved', {
+          type: saved.tx_type === 'PAYMENT' ? t('tx.payment') : t('tx.credit'),
+          amount: formatCurrency(saved.amount_paise),
+          name: saved.customer_name,
+        }),
+      );
       await Promise.all([loadDetail(detail.customer.id), loadCustomers()]);
       onDataChanged();
     } catch (err) {
-      setError(err instanceof R3ApiError ? err.detail : 'Failed to commit transaction.');
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
     } finally {
       setTxBusy(false);
     }
@@ -295,10 +302,10 @@ export function R3CustomersTab({
       );
       if (res.cancelled) {
         setPreview(null);
-        setTxMessage('Pending transaction cancelled.');
+        setTxMessage(t('customers.txCancelled'));
       }
     } catch (err) {
-      setError(err instanceof R3ApiError ? err.detail : 'Failed to cancel pending transaction.');
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
     } finally {
       setTxBusy(false);
     }
@@ -358,12 +365,12 @@ export function R3CustomersTab({
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Customers & Passbook"
-        subtitle={`${customers.length} customer(s) shown in current filter`}
+        title={t('customers.title')}
+        subtitle={t('customers.countLabel', { count: customers.length })}
         actions={
           <Button type="button" onClick={() => setShowCreate(true)}>
             <UserPlus className="h-4 w-4" />
-            Add Customer
+            {t('customers.addCustomer')}
           </Button>
         }
       />
@@ -375,12 +382,12 @@ export function R3CustomersTab({
         <div className="space-y-3 lg:col-span-5">
           <Card className="p-3.5">
             <div className="relative">
-              <Search className="absolute left-3 top-3 h-4 w-4 text-[#64748B]" />
+              <Search className="absolute left-3 top-3 h-4 w-4 text-[#475569]" />
               <input
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search by name or phone..."
+                placeholder={t('customers.searchPlaceholder')}
                 className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-[#F8FAF9] py-2 pl-9 pr-3 text-xs text-[#0F172A]"
               />
             </div>
@@ -391,7 +398,7 @@ export function R3CustomersTab({
                   checked={dueOnly}
                   onChange={(e) => setDueOnly(e.target.checked)}
                 />
-                Due only
+                {t('customers.dueOnly')}
               </label>
               <label className="inline-flex items-center gap-1.5 font-semibold text-[#0F172A]">
                 <input
@@ -399,7 +406,7 @@ export function R3CustomersTab({
                   checked={includeArchived}
                   onChange={(e) => setIncludeArchived(e.target.checked)}
                 />
-                Include archived
+                {t('customers.includeArchived')}
               </label>
             </div>
           </Card>
@@ -415,12 +422,12 @@ export function R3CustomersTab({
           ) : customers.length === 0 ? (
             <EmptyState
               icon={<Users className="h-6 w-6" />}
-              title="No customers found"
-              description="Try clearing your search filter or add a new customer to start their passbook."
+              title={t('customers.noCustomersTitle')}
+              description={t('customers.noCustomersDesc')}
               action={
                 <Button type="button" size="sm" onClick={() => setShowCreate(true)}>
                   <Plus className="h-3.5 w-3.5" />
-                  Add Customer
+                  {t('customers.addCustomer')}
                 </Button>
               }
             />
@@ -429,11 +436,11 @@ export function R3CustomersTab({
               {/* Desktop Table */}
               <div className="hidden md:block">
                 <table className="w-full text-left text-xs">
-                  <thead className="border-b border-slate-100 bg-[#F8FAF9] text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
+                  <thead className="border-b border-slate-100 bg-[#F8FAF9] text-[10px] font-bold uppercase tracking-wider text-[#475569]">
                     <tr>
-                      <th className="px-4 py-2.5">Customer</th>
-                      <th className="px-3 py-2.5">Status</th>
-                      <th className="px-4 py-2.5 text-right">Balance</th>
+                      <th className="px-4 py-2.5">{t('nav.customers')}</th>
+                      <th className="px-3 py-2.5">{t('common.status')}</th>
+                      <th className="px-4 py-2.5 text-right">{t('customers.currentBalance')}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -456,8 +463,8 @@ export function R3CustomersTab({
                               <Avatar name={c.name} size="sm" />
                               <div className="min-w-0">
                                 <div className="truncate font-bold text-[#0F172A]">{c.name}</div>
-                                <div className="text-[11px] text-[#64748B]">
-                                  {c.phone || 'No phone'}
+                                <div className="text-[11px] text-[#475569]">
+                                  {c.phone || '—'}
                                 </div>
                               </div>
                             </div>
@@ -470,7 +477,7 @@ export function R3CustomersTab({
                               c.balance_paise > 0 ? 'text-amber-700' : 'text-[#059669]'
                             }`}
                           >
-                            {c.balance_display}
+                            {formatCurrency(c.balance_paise)}
                           </td>
                         </tr>
                       );
@@ -498,8 +505,8 @@ export function R3CustomersTab({
                         <Avatar name={c.name} size="sm" />
                         <div className="min-w-0">
                           <div className="truncate text-sm font-bold text-[#0F172A]">{c.name}</div>
-                          <div className="text-[11px] text-[#64748B]">
-                            {c.phone || 'No phone'} • {c.is_archived ? 'Archived' : 'Active'}
+                          <div className="text-[11px] text-[#475569]">
+                            {c.phone || '—'} • {c.is_archived ? t('common.archived') : t('common.active')}
                           </div>
                         </div>
                       </div>
@@ -508,7 +515,7 @@ export function R3CustomersTab({
                           c.balance_paise > 0 ? 'text-amber-700' : 'text-[#059669]'
                         }`}
                       >
-                        {c.balance_display}
+                        {formatCurrency(c.balance_paise)}
                       </span>
                     </button>
                   </li>
@@ -523,8 +530,8 @@ export function R3CustomersTab({
           {!detail ? (
             <EmptyState
               icon={<Users className="h-6 w-6" />}
-              title="Select a customer passbook"
-              description="Choose a customer from the directory to view their balance, timeline, consents, and record credit or repayments."
+              title={t('customers.selectCustomer')}
+              description={t('customers.noCustomersDesc')}
             />
           ) : (
             <Card className="space-y-5 p-5 sm:p-6">
@@ -540,14 +547,14 @@ export function R3CustomersTab({
                         status={detail.customer.is_archived ? 'ARCHIVED' : 'ACTIVE'}
                       />
                     </div>
-                    <p className="mt-0.5 text-xs text-[#64748B]">
-                      {detail.customer.phone || 'No phone'} • {detail.customer.preferred_language}
+                    <p className="mt-0.5 text-xs text-[#475569]">
+                      {detail.customer.phone || '—'} • {detail.customer.preferred_language}
                       {detail.customer.address ? ` • ${detail.customer.address}` : ''}
                     </p>
                     <div className="mt-2 flex flex-wrap gap-2">
                       <Button type="button" variant="outline" size="sm" onClick={openEditModal}>
                         <Edit3 className="h-3.5 w-3.5" />
-                        Edit
+                        {t('common.edit')}
                       </Button>
                       {isOwner && !detail.customer.is_archived && (
                         <Button
@@ -557,7 +564,7 @@ export function R3CustomersTab({
                           onClick={() => setConfirmArchive(true)}
                         >
                           <Archive className="h-3.5 w-3.5" />
-                          Archive
+                          {t('common.archive')}
                         </Button>
                       )}
                     </div>
@@ -565,22 +572,22 @@ export function R3CustomersTab({
                 </div>
 
                 <div className="rounded-2xl bg-[#F8FAF9] px-4 py-3 text-right">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
-                    Outstanding Balance
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[#475569]">
+                    {t('customers.currentBalance')}
                   </div>
                   <div className="mt-0.5 text-2xl font-bold text-amber-700 tabular-nums">
-                    {detail.customer.balance_display}
+                    {formatCurrency(detail.customer.balance_paise)}
                   </div>
-                  <div className="mt-1 flex justify-end gap-3 text-[11px] text-[#64748B]">
-                    <span>Credit: {formatPaiseInr(totalCreditPaise)}</span>
-                    <span>Paid: {formatPaiseInr(totalPaidPaise)}</span>
+                  <div className="mt-1 flex justify-end gap-3 text-[11px] text-[#475569]">
+                    <span>{t('customers.totalCredit')}: {formatCurrency(totalCreditPaise)}</span>
+                    <span>{t('customers.totalRepaid')}: {formatCurrency(totalPaidPaise)}</span>
                   </div>
                 </div>
               </div>
 
               {isOwner && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-[#F8FAF9] px-4 py-3 text-xs">
-                  <span className="font-bold text-[#0F172A]">Reminder Consents</span>
+                  <span className="font-bold text-[#0F172A]">{t('customers.consentTitle')}</span>
                   <div className="flex flex-wrap gap-4">
                     <label className="inline-flex items-center gap-1.5 font-semibold text-[#0F172A]">
                       <input
@@ -590,7 +597,7 @@ export function R3CustomersTab({
                           void handleConsentToggle('whatsapp_opted_in', e.target.checked)
                         }
                       />
-                      WhatsApp
+                      {t('customers.whatsappConsent')}
                     </label>
                     <label className="inline-flex items-center gap-1.5 font-semibold text-[#0F172A]">
                       <input
@@ -598,7 +605,7 @@ export function R3CustomersTab({
                         checked={detail.customer.sms_opted_in}
                         onChange={(e) => void handleConsentToggle('sms_opted_in', e.target.checked)}
                       />
-                      SMS
+                      {t('customers.smsConsent')}
                     </label>
                   </div>
                 </div>
@@ -613,7 +620,7 @@ export function R3CustomersTab({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs font-semibold uppercase tracking-wider text-[#0F172A]">
-                      Record Credit or Repayment
+                      {txType === 'CREDIT' ? t('customers.recordCredit') : t('customers.recordRepayment')}
                     </div>
                     <div className="flex gap-1.5">
                       <button
@@ -625,11 +632,11 @@ export function R3CustomersTab({
                         className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold ${
                           txType === 'CREDIT'
                             ? 'bg-amber-600 text-white'
-                            : 'bg-white text-[#64748B] ring-1 ring-slate-200'
+                            : 'bg-white text-[#475569] ring-1 ring-slate-200'
                         }`}
                       >
                         <ArrowUpRight className="h-3.5 w-3.5" />
-                        Credit
+                        {t('tx.credit')}
                       </button>
                       <button
                         type="button"
@@ -640,11 +647,11 @@ export function R3CustomersTab({
                         className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold ${
                           txType === 'PAYMENT'
                             ? 'bg-[#059669] text-white'
-                            : 'bg-white text-[#64748B] ring-1 ring-slate-200'
+                            : 'bg-white text-[#475569] ring-1 ring-slate-200'
                         }`}
                       >
                         <ArrowDownLeft className="h-3.5 w-3.5" />
-                        Repayment
+                        {t('tx.payment')}
                       </button>
                     </div>
                   </div>
@@ -654,7 +661,8 @@ export function R3CustomersTab({
                       type="number"
                       step="0.01"
                       min="1"
-                      placeholder="Amount (₹)"
+                      placeholder={t('customers.amountLabel')}
+                      aria-label={t('customers.amountLabel')}
                       value={amountRupees}
                       onChange={(e) => {
                         setAmountRupees(e.target.value);
@@ -665,7 +673,8 @@ export function R3CustomersTab({
                     />
                     <input
                       type="text"
-                      placeholder="Note (optional)"
+                      placeholder={t('customers.noteLabel')}
+                      aria-label={t('customers.noteLabel')}
                       value={txNote}
                       onChange={(e) => setTxNote(e.target.value)}
                       className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-sm"
@@ -674,19 +683,19 @@ export function R3CustomersTab({
 
                   {!preview ? (
                     <Button type="submit" size="sm" loading={txBusy}>
-                      Preview Transaction
+                      {t('customers.previewEntry')}
                     </Button>
                   ) : (
                     <div className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs">
                       <div className="flex items-center justify-between">
                         <span className="font-semibold text-amber-950">
-                          Confirm {preview.amount_display} for {preview.customer_name}
+                          {formatCurrency(preview.amount_paise)} • {preview.customer_name}
                         </span>
                         <TxTypeBadge txType={preview.tx_type} />
                       </div>
                       <div className="text-amber-900">
-                        Resulting Balance:{' '}
-                        <strong className="tabular-nums">{preview.projected_balance_display}</strong>
+                        {t('customers.expectedBalance')}:{' '}
+                        <strong className="tabular-nums">{formatCurrency(preview.projected_balance_paise)}</strong>
                       </div>
                       <div className="flex gap-2">
                         <Button
@@ -695,7 +704,7 @@ export function R3CustomersTab({
                           loading={txBusy}
                           onClick={() => void handleCommitTx()}
                         >
-                          Confirm & Save
+                          {t('customers.confirmAndSave')}
                         </Button>
                         <Button
                           type="button"
@@ -704,7 +713,7 @@ export function R3CustomersTab({
                           disabled={txBusy}
                           onClick={() => void handleCancelPreview()}
                         >
-                          Cancel
+                          {t('customers.cancelEntry')}
                         </Button>
                       </div>
                     </div>
@@ -713,12 +722,12 @@ export function R3CustomersTab({
               )}
 
               <div>
-                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-[#64748B]">
-                  Passbook Timeline
+                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-[#475569]">
+                  {t('customers.passbookHistory')}
                 </h3>
                 {detail.transactions.length === 0 ? (
-                  <p className="py-6 text-center text-xs text-[#64748B]">
-                    No transactions recorded yet for this customer.
+                  <p className="py-6 text-center text-xs text-[#475569]">
+                    {t('customers.noTxYet')}
                   </p>
                 ) : (
                   <ul className="divide-y divide-slate-100">
@@ -734,10 +743,10 @@ export function R3CustomersTab({
       </div>
 
       {/* Add Customer Modal */}
-      <Modal open={showCreate} title="Add New Customer" onClose={() => setShowCreate(false)}>
+      <Modal open={showCreate} title={t('customers.createModalTitle')} onClose={() => setShowCreate(false)}>
         <form onSubmit={handleCreateCustomer} className="space-y-3.5">
           <div>
-            <label className="mb-1 block text-xs font-bold text-[#0F172A]">Customer Name *</label>
+            <label className="mb-1 block text-xs font-bold text-[#0F172A]">{t('customers.nameLabel')}</label>
             <input
               type="text"
               value={newName}
@@ -749,31 +758,30 @@ export function R3CustomersTab({
           </div>
           <div>
             <label className="mb-1 block text-xs font-bold text-[#0F172A]">
-              Mobile Number (optional)
+              {t('customers.phoneLabel')}
             </label>
             <input
               type="tel"
               value={newPhone}
               onChange={(e) => setNewPhone(e.target.value)}
-              placeholder="10-digit Indian mobile"
+              placeholder={t('auth.phonePlaceholder')}
               className="min-h-[42px] w-full rounded-xl border border-slate-300 px-3 text-sm"
             />
           </div>
           <div>
             <label className="mb-1 block text-xs font-bold text-[#0F172A]">
-              Address (optional)
+              {t('customers.addressLabel')}
             </label>
             <input
               type="text"
               value={newAddress}
               onChange={(e) => setNewAddress(e.target.value)}
-              placeholder="Area or street"
               className="min-h-[42px] w-full rounded-xl border border-slate-300 px-3 text-sm"
             />
           </div>
           <div>
             <label className="mb-1 block text-xs font-bold text-[#0F172A]">
-              Preferred Language
+              {t('customers.preferredLanguageLabel')}
             </label>
             <select
               value={newLang}
@@ -781,28 +789,28 @@ export function R3CustomersTab({
               className="min-h-[42px] w-full rounded-xl border border-slate-300 px-3 text-sm"
             >
               <option value="en-IN">English (India)</option>
-              <option value="hi-IN">Hindi</option>
-              <option value="te-IN">Telugu</option>
-              <option value="kn-IN">Kannada</option>
-              <option value="ta-IN">Tamil</option>
+              <option value="hi-IN">हिन्दी</option>
+              <option value="te-IN">తెలుగు</option>
+              <option value="kn-IN">ಕನ್ನಡ</option>
+              <option value="ta-IN">தமிழ்</option>
             </select>
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="outline" size="sm" onClick={() => setShowCreate(false)}>
-              Cancel
+              {t('common.cancel')}
             </Button>
             <Button type="submit" size="sm" loading={creating}>
-              Save Customer
+              {t('common.save')}
             </Button>
           </div>
         </form>
       </Modal>
 
       {/* Edit Customer Modal */}
-      <Modal open={showEdit} title="Edit Customer" onClose={() => setShowEdit(false)}>
+      <Modal open={showEdit} title={t('customers.editModalTitle')} onClose={() => setShowEdit(false)}>
         <form onSubmit={handleSaveEdit} className="space-y-3.5">
           <div>
-            <label className="mb-1 block text-xs font-bold text-[#0F172A]">Customer Name *</label>
+            <label className="mb-1 block text-xs font-bold text-[#0F172A]">{t('customers.nameLabel')}</label>
             <input
               type="text"
               value={editName}
@@ -813,7 +821,7 @@ export function R3CustomersTab({
           </div>
           <div>
             <label className="mb-1 block text-xs font-bold text-[#0F172A]">
-              Mobile Number (optional)
+              {t('customers.phoneLabel')}
             </label>
             <input
               type="tel"
@@ -824,7 +832,7 @@ export function R3CustomersTab({
           </div>
           <div>
             <label className="mb-1 block text-xs font-bold text-[#0F172A]">
-              Address (optional)
+              {t('customers.addressLabel')}
             </label>
             <input
               type="text"
@@ -835,7 +843,7 @@ export function R3CustomersTab({
           </div>
           <div>
             <label className="mb-1 block text-xs font-bold text-[#0F172A]">
-              Preferred Language
+              {t('customers.preferredLanguageLabel')}
             </label>
             <select
               value={editLang}
@@ -843,18 +851,18 @@ export function R3CustomersTab({
               className="min-h-[42px] w-full rounded-xl border border-slate-300 px-3 text-sm"
             >
               <option value="en-IN">English (India)</option>
-              <option value="hi-IN">Hindi</option>
-              <option value="te-IN">Telugu</option>
-              <option value="kn-IN">Kannada</option>
-              <option value="ta-IN">Tamil</option>
+              <option value="hi-IN">हिन्दी</option>
+              <option value="te-IN">తెలుగు</option>
+              <option value="kn-IN">ಕನ್ನಡ</option>
+              <option value="ta-IN">தமிழ்</option>
             </select>
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="outline" size="sm" onClick={() => setShowEdit(false)}>
-              Cancel
+              {t('common.cancel')}
             </Button>
             <Button type="submit" size="sm" loading={savingEdit}>
-              Save Changes
+              {t('customers.saveChanges')}
             </Button>
           </div>
         </form>
@@ -862,9 +870,9 @@ export function R3CustomersTab({
 
       <ConfirmDialog
         open={confirmArchive}
-        title="Archive Customer?"
-        description="Archiving hides this customer from active lists and blocks new transactions, while preserving their complete passbook history and outstanding balance."
-        confirmLabel="Archive Customer"
+        title={t('customers.archiveConfirmTitle', { name: detail?.customer.name ?? '' })}
+        description={t('customers.archiveConfirmDesc')}
+        confirmLabel={t('customers.archiveCustomer')}
         danger
         loading={archiving}
         onConfirm={() => void handleArchive()}

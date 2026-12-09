@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { BellRing, Send } from 'lucide-react';
+import { useTranslation } from '../../hooks/useTranslation';
 import { R3ApiError, r3Api } from '../../services/r3Api';
 import type {
   R3ChannelKind,
@@ -24,6 +25,7 @@ interface Props {
 }
 
 export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Props) {
+  const { t, formatCurrency, formatDateTime, mapError } = useTranslation();
   const [channel, setChannel] = useState<R3ChannelKind>('WHATSAPP');
   const [previews, setPreviews] = useState<R3ReminderPreviewItem[]>([]);
   const [logs, setLogs] = useState<R3ReminderLog[]>([]);
@@ -46,7 +48,7 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
         setLogs(l);
       } catch (err) {
         if (signal?.aborted) return;
-        setError(err instanceof R3ApiError ? err.detail : 'Failed to load reminders.');
+        setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
       } finally {
         if (!signal?.aborted) setLoading(false);
       }
@@ -75,7 +77,7 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
         await loadData();
       }
     } catch (err) {
-      setError(err instanceof R3ApiError ? err.detail : 'Failed to simulate reminders.');
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
     } finally {
       setSending(false);
     }
@@ -88,18 +90,18 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Payment Reminders"
-        subtitle={`${eligibleCount} opted-in customer(s) eligible for ${channel}`}
+        title={t('reminders.title')}
+        subtitle={t('reminders.subtitle', { count: eligibleCount, channel })}
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <select
-              aria-label="Reminder channel"
+              aria-label={t('reminders.channelLabel')}
               value={channel}
               onChange={(e) => setChannel(e.target.value as R3ChannelKind)}
               className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-[#0F172A]"
             >
-              <option value="WHATSAPP">WhatsApp (Simulated)</option>
-              <option value="SMS">SMS (Simulated)</option>
+              <option value="WHATSAPP">{t('reminders.whatsappSimulated')}</option>
+              <option value="SMS">{t('reminders.smsSimulated')}</option>
             </select>
             <Button
               type="button"
@@ -108,7 +110,9 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
               onClick={() => void handleDispatch()}
             >
               <Send className="h-3.5 w-3.5" />
-              {sending ? 'Simulating...' : `Simulate ${channel} Batch`}
+              {sending
+                ? t('reminders.simulating')
+                : t('reminders.simulateBatch', { channel })}
             </Button>
           </div>
         }
@@ -116,8 +120,8 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
 
       <InlineBanner
         tone="info"
-        title="Simulated Reminder Mode"
-        message="Reminders are currently simulated locally and recorded in your shop's reminder log. No real WhatsApp or SMS messages are sent yet."
+        title={t('reminders.simModeTitle')}
+        message={`${t('reminders.simModeDesc')} ${t('reminders.recipientLangNote')}`}
       />
 
       {error && <InlineBanner tone="error" message={error} />}
@@ -125,8 +129,11 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
       {dispatchResult && (
         <InlineBanner
           tone="success"
-          title={`Simulated Batch #${dispatchResult.job_id} (${dispatchResult.billing_period})`}
-          message={`${dispatchResult.sent_count} simulated, ${dispatchResult.skipped_count} skipped.`}
+          title={`#${dispatchResult.job_id} (${dispatchResult.billing_period})`}
+          message={t('reminders.dispatchDone', {
+            sent: dispatchResult.sent_count,
+            skipped: dispatchResult.skipped_count,
+          })}
         />
       )}
 
@@ -139,13 +146,13 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <Card className="p-5">
             <h2 className="mb-3 text-sm font-semibold text-[#0F172A]">
-              Reminder Previews ({previews.length})
+              {t('reminders.eligiblePreview')} ({previews.length})
             </h2>
             {previews.length === 0 ? (
               <EmptyState
                 icon={<BellRing className="h-6 w-6" />}
-                title="No pending dues"
-                description="Customers with outstanding balances will appear here for reminder previews."
+                title={t('reminders.noEligible')}
+                description={t('reminders.recipientLangNote')}
               />
             ) : (
               <ul className="space-y-3">
@@ -160,15 +167,15 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-[#0F172A]">{item.customer_name}</span>
                         <span className="font-bold text-amber-700 tabular-nums">
-                          {item.balance_display}
+                          {formatCurrency(item.balance_paise)}
                         </span>
                       </div>
-                      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-[#64748B]">
-                        <span>{item.phone || 'No phone'}</span>
-                        <span>• WA: {item.whatsapp_opted_in ? 'On' : 'Off'}</span>
-                        <span>• SMS: {item.sms_opted_in ? 'On' : 'Off'}</span>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-[#475569]">
+                        <span>{item.phone || '—'}</span>
+                        <span>• WA: {item.whatsapp_opted_in ? t('reminders.optedIn') : t('reminders.notOptedIn')}</span>
+                        <span>• SMS: {item.sms_opted_in ? t('reminders.optedIn') : t('reminders.notOptedIn')}</span>
                         <StatusBadge
-                          label={isEligible ? `Eligible (${channel})` : 'Not eligible'}
+                          label={isEligible ? channel : t('reminders.notOptedIn')}
                           tone={isEligible ? 'emerald' : 'slate'}
                         />
                       </div>
@@ -184,11 +191,11 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
 
           <Card className="p-5">
             <h2 className="mb-3 text-sm font-semibold text-[#0F172A]">
-              Reminder Logs ({logs.length})
+              {t('reminders.deliveryLogs')} ({logs.length})
             </h2>
             {logs.length === 0 ? (
-              <p className="py-8 text-center text-xs text-[#64748B]">
-                No simulated reminder logs recorded yet.
+              <p className="py-8 text-center text-xs text-[#475569]">
+                {t('reminders.noLogs')}
               </p>
             ) : (
               <ul className="divide-y divide-slate-100">
@@ -201,8 +208,8 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
                         <AccountStatusBadge status={log.status} />
                       </div>
                     </div>
-                    <div className="mt-1 text-[11px] text-[#64748B]">
-                      Period {log.billing_period} • {new Date(log.created_at).toLocaleString()}
+                    <div className="mt-1 text-[11px] text-[#475569]">
+                      {log.billing_period} • {formatDateTime(log.created_at)}
                     </div>
                   </li>
                 ))}

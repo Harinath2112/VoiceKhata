@@ -11,6 +11,7 @@ import {
   Users,
 } from 'lucide-react';
 import { validateIndianMobileInput } from '../../services/authApi';
+import { useTranslation } from '../../hooks/useTranslation';
 import { R3ApiError, r3Api } from '../../services/r3Api';
 import type { R3TeamActivity, R3TeamOverview } from '../../types/r3';
 import { Avatar } from '../ui/Avatar';
@@ -31,31 +32,8 @@ interface Props {
   shopContextVersion: number;
 }
 
-function formatActivityLabel(action: string): string {
-  const labels: Record<string, string> = {
-    LOGIN_SUCCESS: 'Successful sign-in',
-    REGISTER_SUCCESS: 'Shop registered',
-    SHOP_SWITCHED: 'Switched active shop',
-    EMPLOYEE_INVITE_CREATED: 'Employee invitation sent',
-    INVITE_CREATED: 'Employee invitation sent',
-    EMPLOYEE_INVITE_ACCEPTED: 'Employee joined shop',
-    INVITE_ACCEPTED: 'Employee joined shop',
-    EMPLOYEE_INVITE_REVOKED: 'Invitation revoked',
-    INVITE_REVOKED: 'Invitation revoked',
-    EMPLOYEE_REVOKED: 'Employee access deactivated',
-    MEMBER_DEACTIVATED: 'Employee access deactivated',
-    EMPLOYEE_REACTIVATED: 'Employee access reactivated',
-    MEMBER_REACTIVATED: 'Employee access reactivated',
-  };
-  if (labels[action]) return labels[action];
-  return action
-    .toLowerCase()
-    .split('_')
-    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
-    .join(' ');
-}
-
 export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
+  const { t, formatDate, formatDateTime, translateActivity, mapError } = useTranslation();
   const [overview, setOverview] = useState<R3TeamOverview | null>(null);
   const [activity, setActivity] = useState<R3TeamActivity[]>([]);
   const [loading, setLoading] = useState(true);
@@ -160,10 +138,10 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
     try {
       await r3Api.deactivateMember(accessToken, confirmTarget.id, { shopId, shopContextVersion });
       setConfirmTarget(null);
-      setNotice('Employee access deactivated immediately.');
+      setNotice(t('activity.EMPLOYEE_REVOKED'));
       await loadData();
     } catch (err) {
-      setError(err instanceof R3ApiError ? err.detail : 'Failed to deactivate member.');
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
     } finally {
       setBusy(false);
     }
@@ -175,10 +153,10 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
     setNotice(null);
     try {
       await r3Api.reactivateMember(accessToken, membershipId, { shopId, shopContextVersion });
-      setNotice('Employee access reactivated.');
+      setNotice(t('activity.EMPLOYEE_REACTIVATED'));
       await loadData();
     } catch (err) {
-      setError(err instanceof R3ApiError ? err.detail : 'Failed to reactivate member.');
+      setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
     } finally {
       setBusy(false);
     }
@@ -196,12 +174,12 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Team Management"
-        subtitle="Invite employees with independent mobile accounts and manage shop permissions."
+        title={t('team.title')}
+        subtitle={t('team.subtitle', { shopName: '' })}
         actions={
           <Button type="button" variant="outline" size="sm" onClick={() => void loadData()}>
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
+            {t('common.refresh')}
           </Button>
         }
       />
@@ -218,19 +196,19 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
       ) : (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <SummaryCard
-            label="Total Members"
+            label={t('team.totalMembers')}
             value={overview?.total_members ?? 0}
             tone="slate"
             icon={<Users className="h-4 w-4" />}
           />
           <SummaryCard
-            label="Active Members"
+            label={t('team.activeMembers')}
             value={overview?.active_members ?? 0}
             tone="emerald"
             icon={<ShieldCheck className="h-4 w-4" />}
           />
           <SummaryCard
-            label="Pending Invitations"
+            label={t('team.pendingInvites')}
             value={overview?.pending_invitations ?? 0}
             tone="amber"
             icon={<Clock className="h-4 w-4" />}
@@ -242,17 +220,17 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
         <form onSubmit={handleInvite}>
           <div className="mb-3 flex items-center gap-2">
             <UserPlus className="h-4 w-4 text-[#059669]" />
-            <h2 className="text-sm font-semibold text-[#0F172A]">Invite Employee</h2>
+            <h2 className="text-sm font-semibold text-[#0F172A]">{t('team.inviteTitle')}</h2>
           </div>
           <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-3">
             <div>
               <label htmlFor="invite-emp-name" className="mb-1 block text-xs font-semibold text-[#0F172A]">
-                Employee Name *
+                {t('team.empNameLabel')}
               </label>
               <input
                 id="invite-emp-name"
                 type="text"
-                placeholder="e.g. Ravi Teja"
+                placeholder={t('team.empNamePlaceholder')}
                 value={empName}
                 onChange={(e) => setEmpName(e.target.value)}
                 required
@@ -261,12 +239,12 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
             </div>
             <div>
               <label htmlFor="invite-emp-phone" className="mb-1 block text-xs font-semibold text-[#0F172A]">
-                Mobile Number *
+                {t('team.empPhoneLabel')}
               </label>
               <input
                 id="invite-emp-phone"
                 type="tel"
-                placeholder="10-digit mobile number"
+                placeholder={t('team.empPhonePlaceholder')}
                 value={empPhone}
                 onChange={(e) => setEmpPhone(e.target.value)}
                 required
@@ -275,7 +253,7 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
             </div>
             <Button type="submit" loading={busy}>
               <UserPlus className="h-4 w-4" />
-              Send Employee Invite
+              {t('team.sendInvite')}
             </Button>
           </div>
           {formError && <p className="mt-2 text-xs font-semibold text-red-700">{formError}</p>}
@@ -285,27 +263,27 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <Card className="p-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-[#0F172A]">Team Members</h2>
+            <h2 className="text-sm font-semibold text-[#0F172A]">{t('team.membersTitle')}</h2>
             <div className="flex items-center gap-2">
               <div className="relative">
-                <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[#64748B]" />
+                <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[#475569]" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search..."
+                  placeholder={t('team.searchPlaceholder')}
                   className="w-36 rounded-xl border border-slate-200 bg-[#F8FAF9] py-1.5 pl-8 pr-2 text-xs"
                 />
               </div>
               <select
-                aria-label="Filter team status"
+                aria-label={t('common.status')}
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value as 'ALL' | 'ACTIVE' | 'REVOKED')}
                 className="rounded-xl border border-slate-200 bg-[#F8FAF9] px-2.5 py-1.5 text-xs font-semibold"
               >
-                <option value="ALL">All</option>
-                <option value="ACTIVE">Active</option>
-                <option value="REVOKED">Deactivated</option>
+                <option value="ALL">{t('team.filterAll')}</option>
+                <option value="ACTIVE">{t('team.filterActive')}</option>
+                <option value="REVOKED">{t('team.filterRevoked')}</option>
               </select>
             </div>
           </div>
@@ -348,7 +326,7 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
                       className="border-rose-200 text-rose-700 hover:bg-rose-50"
                     >
                       <UserX className="h-3.5 w-3.5" />
-                      Deactivate
+                      {t('team.deactivate')}
                     </Button>
                   )}
 
@@ -362,7 +340,7 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
                       className="border-emerald-200 text-[#064E3B] hover:bg-[#D1FAE5]/50"
                     >
                       <UserCheck className="h-3.5 w-3.5" />
-                      Reactivate
+                      {t('team.reactivate')}
                     </Button>
                   )}
                 </li>
@@ -373,19 +351,19 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
 
         <div className="space-y-6">
           <Card className="p-5">
-            <h2 className="mb-3 text-sm font-semibold text-[#0F172A]">Invitations</h2>
+            <h2 className="mb-3 text-sm font-semibold text-[#0F172A]">{t('team.invitationsTitle')}</h2>
             {!overview || overview.invitations.length === 0 ? (
-              <p className="py-6 text-center text-xs text-[#64748B]">No invitations sent yet.</p>
+              <p className="py-6 text-center text-xs text-[#475569]">{t('team.noInvitations')}</p>
             ) : (
               <ul className="divide-y divide-slate-100">
                 {overview.invitations.map((inv) => (
                   <li key={inv.id} className="flex items-center justify-between gap-2 py-2.5 text-xs">
                     <div>
                       <div className="font-bold text-[#0F172A]">{inv.employee_name}</div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[#64748B]">
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[#475569]">
                         <span>{inv.masked_phone}</span>
                         <AccountStatusBadge status={inv.status} />
-                        <span>Expires {new Date(inv.expires_at).toLocaleDateString()}</span>
+                        <span>{t('team.expiresOn', { date: formatDate(inv.expires_at) })}</span>
                       </div>
                     </div>
                     {inv.status === 'PENDING' && (
@@ -397,7 +375,7 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
                         onClick={() => void handleRevoke(inv.id)}
                       >
                         <Ban className="h-3 w-3" />
-                        Revoke
+                        {t('team.revoke')}
                       </Button>
                     )}
                   </li>
@@ -407,16 +385,16 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
           </Card>
 
           <Card className="p-5">
-            <h2 className="mb-3 text-sm font-semibold text-[#0F172A]">Recent Team Activity</h2>
+            <h2 className="mb-3 text-sm font-semibold text-[#0F172A]">{t('team.recentActivity')}</h2>
             {activity.length === 0 ? (
-              <p className="py-4 text-center text-xs text-[#64748B]">No recent activity.</p>
+              <p className="py-4 text-center text-xs text-[#475569]">{t('team.noActivity')}</p>
             ) : (
               <ul className="divide-y divide-slate-100">
                 {activity.slice(0, 10).map((ev) => (
                   <li key={ev.id} className="py-2.5 text-xs">
-                    <div className="font-semibold text-[#0F172A]">{formatActivityLabel(ev.action)}</div>
+                    <div className="font-semibold text-[#0F172A]">{translateActivity(ev.action)}</div>
                     <div className="text-xs text-[#475569]">
-                      By {ev.actor_name} • {new Date(ev.created_at).toLocaleString()}
+                      {t('common.by')} {ev.actor_name} • {formatDateTime(ev.created_at)}
                     </div>
                   </li>
                 ))}
@@ -428,9 +406,9 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
 
       <ConfirmDialog
         open={confirmTarget !== null}
-        title="Deactivate Employee Access?"
-        description={`Revoke ${confirmTarget?.name ?? 'this employee'}'s access to this shop immediately? Existing transactions and attribution will remain intact.`}
-        confirmLabel="Deactivate Access"
+        title={t('team.deactivateConfirmTitle')}
+        description={t('team.deactivateConfirmDesc', { name: confirmTarget?.name ?? '' })}
+        confirmLabel={t('team.deactivateConfirmBtn')}
         danger
         loading={busy}
         onConfirm={() => void handleDeactivate()}

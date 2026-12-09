@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, Info, RefreshCw } from 'lucide-react';
+import { useTranslation } from '../../hooks/useTranslation';
 import { authApi, AuthApiError } from '../../services/authApi';
 import type { AuthSessionOut, OtpRequestOut } from '../../types/auth';
 import { Button } from '../ui/Button';
@@ -22,6 +23,7 @@ export function OtpVerifyView({
   onVerified,
   onChangeNumber,
 }: OtpVerifyViewProps) {
+  const { t, mapError } = useTranslation();
   const [challenge, setChallenge] = useState<OtpRequestOut>(initialChallenge);
   const [otp, setOtp] = useState('');
   const [cooldown, setCooldown] = useState<number>(initialChallenge.resend_cooldown_seconds);
@@ -47,7 +49,7 @@ export function OtpVerifyView({
     e.preventDefault();
     if (verifying) return;
     if (otp.length !== 6) {
-      setError('Enter the 6-digit verification code.');
+      setError(t('auth.invalidOtp'));
       return;
     }
 
@@ -74,7 +76,9 @@ export function OtpVerifyView({
               });
       onVerified(session);
     } catch (err) {
-      setError(err instanceof AuthApiError ? err.detail : 'OTP verification failed.');
+      setError(
+        err instanceof AuthApiError ? mapError(err.status, err.detail) : mapError(undefined),
+      );
     } finally {
       setVerifying(false);
     }
@@ -90,7 +94,9 @@ export function OtpVerifyView({
       setCooldown(next.resend_cooldown_seconds);
       setOtp('');
     } catch (err) {
-      setError(err instanceof AuthApiError ? err.detail : 'Could not resend OTP.');
+      setError(
+        err instanceof AuthApiError ? mapError(err.status, err.detail) : mapError(undefined),
+      );
     } finally {
       setResending(false);
     }
@@ -101,31 +107,24 @@ export function OtpVerifyView({
       <button
         type="button"
         onClick={onChangeNumber}
-        className="inline-flex items-center gap-1.5 text-xs font-bold text-[#64748B] hover:text-[#0F172A]"
+        className="inline-flex items-center gap-1.5 text-xs font-bold text-[#475569] hover:text-[#0F172A]"
       >
         <ArrowLeft className="h-3.5 w-3.5" />
-        <span>Change mobile number</span>
+        <span>{t('auth.changeNumber')}</span>
       </button>
 
       <h2 className="mt-3 text-2xl font-semibold tracking-tight text-[#0F172A]">
-        Enter 6-digit OTP
+        {t('auth.otpTitle')}
       </h2>
-      <p className="mt-1 text-sm text-[#64748B]">
-        Sent to <span className="font-bold text-[#0F172A]">{challenge.masked_phone}</span>
+      <p className="mt-1 text-sm text-[#475569]">
+        {t('auth.otpSubtitle', { phone: challenge.masked_phone })}
       </p>
 
       {challenge.is_simulated && (
         <div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
           <div className="flex items-start gap-2">
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
-            <div>
-              <p className="font-bold">Development Simulation Mode (No Real SMS Sent)</p>
-              <p className="mt-0.5">
-                Retrieve the simulated OTP using the local{' '}
-                <code className="rounded bg-amber-100 px-1 py-0.5 font-mono">dev_otp_cli</code>{' '}
-                command.
-              </p>
-            </div>
+            <p className="font-medium">{t('auth.devInboxNote')}</p>
           </div>
         </div>
       )}
@@ -133,7 +132,7 @@ export function OtpVerifyView({
       <form onSubmit={handleVerify} className="mt-5 space-y-4" noValidate>
         <div>
           <label htmlFor="otp-code" className="block text-xs font-bold uppercase tracking-wider text-[#0F172A]">
-            Verification Code
+            {t('auth.otpLabel')}
           </label>
           <input
             id="otp-code"
@@ -165,19 +164,13 @@ export function OtpVerifyView({
           className="w-full"
         >
           {!verifying && <CheckCircle2 className="h-4 w-4" />}
-          <span>
-            {verifying
-              ? 'Verifying...'
-              : mode === 'register'
-                ? 'Verify & Open Shop'
-                : 'Verify & Sign In'}
-          </span>
+          <span>{verifying ? t('auth.verifyingOtp') : t('auth.verifyOtp')}</span>
         </Button>
       </form>
 
       <div className="mt-5 flex items-center justify-between border-t border-slate-200 pt-4 text-xs">
-        <span className="text-[#64748B]">
-          {cooldown > 0 ? `Resend available in ${cooldown}s` : 'Did not receive the code?'}
+        <span className="text-[#475569]">
+          {cooldown > 0 ? t('auth.resendIn', { seconds: cooldown }) : t('auth.resendOtp')}
         </span>
         <button
           type="button"
@@ -186,7 +179,7 @@ export function OtpVerifyView({
           className="inline-flex items-center gap-1 font-bold text-[#064E3B] disabled:text-slate-400"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${resending ? 'animate-spin' : ''}`} />
-          <span>Resend OTP</span>
+          <span>{t('auth.resendOtp')}</span>
         </button>
       </div>
     </div>

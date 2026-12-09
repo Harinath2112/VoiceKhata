@@ -7,6 +7,7 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
+import { useTranslation } from '../../hooks/useTranslation';
 import type { R3DashboardSummary, R3Tab } from '../../types/r3';
 import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
@@ -37,6 +38,8 @@ export function R3DashboardTab({
   onNavigate,
   onSelectCustomer,
 }: Props) {
+  const { t, formatCurrency } = useTranslation();
+
   if (loading && !summary) {
     return (
       <div className="space-y-5">
@@ -57,7 +60,7 @@ export function R3DashboardTab({
   return (
     <div className="space-y-6">
       <PageHeader
-        title={summary?.shop_name ?? 'Shop Dashboard'}
+        title={summary?.shop_name ?? t('dashboard.title')}
         subtitle={
           summary?.shop_location
             ? `${summary.shop_location} • ${summary.timezone}`
@@ -68,7 +71,7 @@ export function R3DashboardTab({
             {summary?.role && <RoleBadge role={summary.role} />}
             <Button type="button" variant="outline" size="sm" onClick={onRefresh}>
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Refresh
+              {t('common.refresh')}
             </Button>
           </>
         }
@@ -83,14 +86,14 @@ export function R3DashboardTab({
           <div>
             <div className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1 text-[11px] font-bold text-[#D1FAE5]">
               <Wallet className="h-3.5 w-3.5" />
-              Total Outstanding Receivable
+              {t('dashboard.totalOutstanding')}
             </div>
             <div className="mt-3 text-3xl font-bold tracking-tight tabular-nums sm:text-4xl">
-              {summary?.total_outstanding_display ?? '₹0'}
+              {formatCurrency(summary?.total_outstanding_paise ?? 0)}
             </div>
             <p className="mt-1.5 text-xs text-emerald-100/90">
-              {summary?.customers_with_dues_count ?? 0} customer(s) with pending dues •{' '}
-              {summary?.transactions_today_count ?? 0} transaction(s) today
+              {t('dashboard.customersWithDues', { count: summary?.customers_with_dues_count ?? 0 })} •{' '}
+              {t('dashboard.txToday', { count: summary?.transactions_today_count ?? 0 })}
             </p>
           </div>
 
@@ -102,7 +105,7 @@ export function R3DashboardTab({
               onClick={() => onNavigate('voice')}
             >
               <Mic className="h-4 w-4 text-[#064E3B]" aria-hidden="true" />
-              Speak Entry
+              {t('dashboard.speakEntry')}
             </Button>
             <Button
               type="button"
@@ -111,7 +114,7 @@ export function R3DashboardTab({
               onClick={() => onNavigate('customers')}
             >
               <UserPlus className="h-4 w-4 text-white" aria-hidden="true" />
-              Customers
+              {t('dashboard.customersBtn')}
             </Button>
           </div>
         </div>
@@ -120,23 +123,23 @@ export function R3DashboardTab({
       {/* Supporting Summary Cards */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <SummaryCard
-          label="Credit Given Today"
-          value={summary?.total_credit_today_display ?? '₹0'}
-          subtext="Udhaar added today"
+          label={t('dashboard.creditToday')}
+          value={formatCurrency(summary?.total_credit_today_paise ?? 0)}
+          subtext={t('dashboard.creditTodaySub')}
           tone="amber"
           icon={<ArrowUpRight className="h-4 w-4" />}
         />
         <SummaryCard
-          label="Collected Today"
-          value={summary?.total_payments_today_display ?? '₹0'}
-          subtext="Repayments received today"
+          label={t('dashboard.collectedToday')}
+          value={formatCurrency(summary?.total_payments_today_paise ?? 0)}
+          subtext={t('dashboard.collectedTodaySub')}
           tone="emerald"
           icon={<ArrowDownLeft className="h-4 w-4" />}
         />
         <SummaryCard
-          label="Active Customers"
+          label={t('dashboard.activeCustomers')}
           value={summary?.customers_count ?? 0}
-          subtext={`${summary?.customers_with_dues_count ?? 0} with dues`}
+          subtext={t('dashboard.withDuesSub', { count: summary?.customers_with_dues_count ?? 0 })}
           tone="slate"
           icon={<Users className="h-4 w-4" />}
         />
@@ -145,17 +148,17 @@ export function R3DashboardTab({
       {summary && summary.customers_count === 0 ? (
         <EmptyState
           icon={<Users className="h-6 w-6" />}
-          title="Your shop khata is ready"
-          description="Add your first customer or open the Voice Assistant to start recording credit and repayments."
+          title={t('dashboard.emptyTitle')}
+          description={t('dashboard.emptyDesc')}
           action={
             <div className="flex flex-wrap justify-center gap-2.5">
               <Button type="button" onClick={() => onNavigate('customers')}>
                 <UserPlus className="h-4 w-4" />
-                Add First Customer
+                {t('dashboard.addFirstCustomer')}
               </Button>
               <Button type="button" variant="outline" onClick={() => onNavigate('voice')}>
                 <Mic className="h-4 w-4" />
-                Open Voice Assistant
+                {t('dashboard.speakEntry')}
               </Button>
             </div>
           }
@@ -164,18 +167,18 @@ export function R3DashboardTab({
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <Card className="p-5">
             <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-[#0F172A]">Top Pending Dues</h2>
+              <h2 className="text-sm font-semibold text-[#0F172A]">{t('dashboard.topPendingDues')}</h2>
               <button
                 type="button"
                 onClick={() => onNavigate('customers')}
                 className="text-xs font-bold text-[#059669] hover:underline"
               >
-                View all →
+                {t('dashboard.viewAll')} →
               </button>
             </div>
             {!summary || summary.top_dues.length === 0 ? (
-              <p className="py-6 text-center text-xs text-[#64748B]">
-                No pending customer dues in this shop.
+              <p className="py-6 text-center text-xs text-[#475569]">
+                {t('dashboard.noPendingDues')}
               </p>
             ) : (
               <ul className="divide-y divide-slate-100">
@@ -191,11 +194,11 @@ export function R3DashboardTab({
                         >
                           {c.name}
                         </button>
-                        <div className="text-[11px] text-[#64748B]">{c.phone || 'No phone'}</div>
+                        <div className="text-[11px] text-[#475569]">{c.phone || '—'}</div>
                       </div>
                     </div>
                     <span className="shrink-0 text-sm font-bold text-amber-700 tabular-nums">
-                      {c.balance_display}
+                      {formatCurrency(c.balance_paise)}
                     </span>
                   </li>
                 ))}
@@ -204,10 +207,10 @@ export function R3DashboardTab({
           </Card>
 
           <Card className="p-5">
-            <h2 className="mb-3 text-sm font-semibold text-[#0F172A]">Recent Activity</h2>
+            <h2 className="mb-3 text-sm font-semibold text-[#0F172A]">{t('dashboard.recentActivity')}</h2>
             {!summary || summary.recent_transactions.length === 0 ? (
-              <p className="py-6 text-center text-xs text-[#64748B]">
-                No transactions recorded yet for this shop.
+              <p className="py-6 text-center text-xs text-[#475569]">
+                {t('dashboard.noRecentTx')}
               </p>
             ) : (
               <ul className="divide-y divide-slate-100">
