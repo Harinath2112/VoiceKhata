@@ -221,7 +221,7 @@ def test_p10_directory_duplicates_passbook_archive_restore_and_voice_context(
         c_on = client.patch(
             f"/api/r3/customers/{cid_ramesh}/consents",
             headers=headers_a,
-            json={"whatsapp_opted_in": True, "sms_opted_in": True},
+            json={"whatsapp_opted_in": True, "sms_opted_in": True, "expected_phone": "9876509999"},
         )
         assert c_on.status_code == 200
         assert c_on.json()["messaging_eligible"] is True
@@ -238,7 +238,7 @@ def test_p10_directory_duplicates_passbook_archive_restore_and_voice_context(
         c_on_again = client.patch(
             f"/api/r3/customers/{cid_ramesh}/consents",
             headers=headers_a,
-            json={"whatsapp_opted_in": True, "sms_opted_in": True},
+            json={"whatsapp_opted_in": True, "sms_opted_in": True, "expected_phone": "9876509999"},
         )
         assert c_on_again.status_code == 200
         assert c_on_again.json()["whatsapp_opted_in"] is True
@@ -260,7 +260,7 @@ def test_p10_directory_duplicates_passbook_archive_restore_and_voice_context(
             client.patch(
                 f"/api/r3/customers/{cid_ramesh}/consents",
                 headers=headers_a,
-                json={"sms_opted_in": True},
+                json={"sms_opted_in": True, "expected_phone": "9876508888"},
             ).json()["sms_opted_in"]
             is True
         )

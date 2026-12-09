@@ -104,48 +104,60 @@ def normalize_speech_language(language: Optional[str]) -> str:
 def format_spoken_amount(paise: int, language: str = "en-IN") -> str:
     """Format integer paise into natural spoken text without currency symbols."""
     lang = normalize_speech_language(language)
-    safe_paise = max(0, int(paise))
+    raw_paise = int(paise)
+    is_negative = raw_paise < 0
+    safe_paise = abs(raw_paise)
     rupees = safe_paise // 100
     rem_paise = safe_paise % 100
+
+    prefix = ""
+    if is_negative:
+        prefix = {
+            "en-IN": "minus ",
+            "hi-IN": "माइनस ",
+            "te-IN": "మైనస్ ",
+            "ta-IN": "மைனஸ் ",
+            "kn-IN": "ಮೈನಸ್ ",
+        }.get(lang, "minus ")
 
     if lang == "en-IN":
         rupee_words = _int_to_english_words(rupees)
         rupee_unit = "rupee" if rupees == 1 else "rupees"
         if rem_paise == 0:
-            return f"{rupee_words} {rupee_unit}"
+            return f"{prefix}{rupee_words} {rupee_unit}"
         paise_words = _int_to_english_words(rem_paise)
         paise_unit = "paisa" if rem_paise == 1 else "paise"
         if rupees == 0:
-            return f"{paise_words} {paise_unit}"
-        return f"{rupee_words} {rupee_unit} and {paise_words} {paise_unit}"
+            return f"{prefix}{paise_words} {paise_unit}"
+        return f"{prefix}{rupee_words} {rupee_unit} and {paise_words} {paise_unit}"
 
     if lang == "hi-IN":
         if rem_paise == 0:
-            return f"{rupees} रुपये"
+            return f"{prefix}{rupees} रुपये"
         if rupees == 0:
-            return f"{rem_paise} पैसे"
-        return f"{rupees} रुपये और {rem_paise} पैसे"
+            return f"{prefix}{rem_paise} पैसे"
+        return f"{prefix}{rupees} रुपये और {rem_paise} पैसे"
 
     if lang == "te-IN":
         if rem_paise == 0:
-            return f"{rupees} రూపాయలు"
+            return f"{prefix}{rupees} రూపాయలు"
         if rupees == 0:
-            return f"{rem_paise} పైసలు"
-        return f"{rupees} రూపాయలు {rem_paise} పైసలు"
+            return f"{prefix}{rem_paise} పైసలు"
+        return f"{prefix}{rupees} రూపాయలు {rem_paise} పైసలు"
 
     if lang == "ta-IN":
         if rem_paise == 0:
-            return f"{rupees} ரூபாய்"
+            return f"{prefix}{rupees} ரூபாய்"
         if rupees == 0:
-            return f"{rem_paise} பைசா"
-        return f"{rupees} ரூபாய் {rem_paise} பைசா"
+            return f"{prefix}{rem_paise} பைசா"
+        return f"{prefix}{rupees} ரூபாய் {rem_paise} பைசா"
 
     # kn-IN
     if rem_paise == 0:
-        return f"{rupees} ರೂಪಾಯಿ"
+        return f"{prefix}{rupees} ರೂಪಾಯಿ"
     if rupees == 0:
-        return f"{rem_paise} ಪೈಸೆ"
-    return f"{rupees} ರೂಪಾಯಿ {rem_paise} ಪೈಸೆ"
+        return f"{prefix}{rem_paise} ಪೈಸೆ"
+    return f"{prefix}{rupees} ರೂಪಾಯಿ {rem_paise} ಪೈಸೆ"
 
 
 def build_spoken_response(

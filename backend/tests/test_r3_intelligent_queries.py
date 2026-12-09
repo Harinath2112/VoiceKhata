@@ -428,3 +428,114 @@ def test_p12_preflight_question_vs_mutation_and_bounds(tmp_path: Path) -> None:
         )
         assert huge_days.status_code == 200
         assert huge_days.json()["can_commit"] is False
+
+
+def test_p12_selected_customer_context_and_malformed_thresholds(tmp_path: Path) -> None:
+    """Selected customer fallback only on omitted/contextual refs; reject malformed/negative thresholds."""
+    app, provider, _ = _make_app(tmp_path, "r3_p12_sel_thresh.db")
+    with TestClient(app) as client:
+        headers_a, _ = _register_owner(client, provider, "9876525500", "Shop Alpha")
+        headers_b, _ = _register_owner(client, provider, "9876525501", "Shop Beta")
+
+        ramesh = client.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": "Ramesh", "phone": "9876500030"},
+        ).json()
+        suresh = client.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": "Suresh", "phone": "9876500031"},
+        ).json()
+        shop_b_cust = client.post(
+            "/api/r3/customers",
+            headers=headers_b,
+            json={"name": "Vikram", "phone": "9876500032"},
+        ).json()
+
+        _commit_tx(client, headers_a, ramesh["id"], "CREDIT", "700", "Ramesh bill")
+        _commit_tx(client, headers_a, suresh["id"], "CREDIT", "300", "Suresh bill")
+        _commit_tx(client, headers_b, shop_b_cust["id"], "CREDIT", "999", "Beta bill")
+
+        # 1. Selected Ramesh, enquiry explicitly naming unknown customer -> CLARIFICATION_NEEDED (never Ramesh!)
+        unk = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={
+                "transcript": "How much does Vikram owe?",
+                "language": "en-IN",
+                "selected_customer_id": ramesh["id"],
+            },
+        )
+        assert unk.status_code == 200
+        unk_body = unk.json()
+        assert unk_body["can_commit"] is False
+        assert unk_body["query_result"]["query_intent"] == "CLARIFICATION_NEEDED"
+        assert unk_body["query_result"]["customer_ids"] == []
+
+        # 2. Selected Ramesh, enquiry explicitly naming another existing customer -> Suresh's balance
+        other = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={
+                "transcript": "How much does Suresh owe?",
+                "language": "en-IN",
+                "selected_customer_id": ramesh["id"],
+            },
+        )
+        assert other.status_code == 200
+        other_body = other.json()
+        assert other_body["can_commit"] is False
+        assert other_body["query_result"]["query_intent"] == "CUSTOMER_BALANCE"
+        assert other_body["query_result"]["customer_ids"] == [suresh["id"]]
+        assert other_body["query_result"]["amount_paise"] == 30000
+
+        # 3. Selected Ramesh, valid enquiry omitting customer name -> uses Ramesh
+        omitted = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={
+                "transcript": "What is the balance?",
+                "language": "en-IN",
+                "selected_customer_id": ramesh["id"],
+            },
+        )
+        assert omitted.status_code == 200
+        om_body = omitted.json()
+        assert om_body["can_commit"] is False
+        assert om_body["query_result"]["query_intent"] == "CUSTOMER_BALANCE"
+        assert om_body["query_result"]["customer_ids"] == [ramesh["id"]]
+        assert om_body["query_result"]["amount_paise"] == 70000
+
+        # 4. Invalid or cross-shop selected_customer_id -> CLARIFICATION_NEEDED, never leaks Shop B
+        for bad_id in (999999, shop_b_cust["id"]):
+            bad_sel = client.post(
+                "/api/r3/voice/parse",
+                headers=headers_a,
+                json={
+                    "transcript": "Show passbook",
+                    "language": "en-IN",
+                    "selected_customer_id": bad_id,
+                },
+            )
+            assert bad_sel.status_code == 200
+            bad_body = bad_sel.json()
+            assert bad_body["can_commit"] is False
+            assert bad_body["query_result"]["query_intent"] == "CLARIFICATION_NEEDED"
+            assert bad_body["query_result"]["customer_ids"] == []
+
+        # 5. Malformed fractional & negative monetary thresholds -> CLARIFICATION_NEEDED
+        for bad_thresh in (
+            "Show customers who owe more than -500 rupees",
+            "Show customers who owe more than 500.123 rupees",
+            "Show customers who owe between 100.1.2 and 500 rupees",
+        ):
+            t_resp = client.post(
+                "/api/r3/voice/parse",
+                headers=headers_a,
+                json={"transcript": bad_thresh, "language": "en-IN"},
+            )
+            assert t_resp.status_code == 200
+            t_body = t_resp.json()
+            assert t_body["can_commit"] is False
+            assert t_body["query_result"]["query_intent"] == "CLARIFICATION_NEEDED"

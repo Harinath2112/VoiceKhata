@@ -464,7 +464,7 @@ def test_voice_reminders_consents_archive_and_role_settings(tmp_path: Path) -> N
         cons = client_owner.patch(
             f"/api/r3/customers/{cid}/consents",
             headers=headers_owner,
-            json={"whatsapp_opted_in": True},
+            json={"whatsapp_opted_in": True, "expected_phone": "9876511111"},
         )
         assert cons.status_code == 200
         assert cons.json()["whatsapp_opted_in"] is True

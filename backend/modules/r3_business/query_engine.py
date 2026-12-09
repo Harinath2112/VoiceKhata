@@ -242,9 +242,20 @@ def is_explicit_query(transcript: str) -> bool:
     return False
 
 
-def _extract_amounts_paise(text: str) -> list[int]:
-    """Extract all valid positive rupee/number values in order, returned as integer paise."""
+def _extract_amounts_paise(text: str) -> tuple[list[int], bool]:
+    """Extract valid non-negative rupee amounts in order; flag malformed/negative numbers."""
     cleaned = re.sub(r"(\d),(\d)", r"\1\2", text)
+    # Detect negative amounts, >2 decimal places, multiple dots, or trailing dot
+    if re.search(
+        r"(?:^|[\s(])-\s*(?:₹|rs\.?|inr)?\s*\d"
+        r"|(?:₹|rs\.?|inr)\s*-\s*\d"
+        r"|\b\d+\.\d{3,}\b"
+        r"|\b\d+\.\d*\.\d*"
+        r"|\b\d+\.(?!\d)",
+        cleaned,
+        flags=re.IGNORECASE,
+    ):
+        return [], True
     matches = re.findall(r"(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d{1,2})?)", cleaned, flags=re.IGNORECASE)
     out: list[int] = []
     for m in matches:
@@ -253,8 +264,8 @@ def _extract_amounts_paise(text: str) -> list[int]:
             if p >= 0:
                 out.append(p)
         except Exception:
-            continue
-    return out
+            return [], True
+    return out, False
 
 
 def _extract_explicit_dates(text: str) -> tuple[Optional[str], Optional[str]]:
@@ -314,10 +325,95 @@ def _detect_period(low: str) -> tuple[Optional[str], Optional[int], Optional[str
     return None, None, None, None
 
 
+_CONTEXTUAL_CUSTOMER_REFS = (
+    "this customer",
+    "selected customer",
+    "current customer",
+    "his ",
+    "her ",
+    "their ",
+    "is grahak",
+    "इस ग्राहक",
+    "ee customer",
+    "ఈ కస్టమర్",
+    "intha customer",
+    "இந்த வாடிக்கையாளர்",
+    "ee grahaka",
+    "ಈ ಗ್ರಾಹಕ",
+)
+
+_GENERIC_CUSTOMER_QUERY_STOPWORDS = frozenset(
+    {
+        "what",
+        "is",
+        "the",
+        "a",
+        "an",
+        "my",
+        "check",
+        "show",
+        "tell",
+        "me",
+        "give",
+        "get",
+        "how",
+        "much",
+        "many",
+        "balance",
+        "due",
+        "pending",
+        "owe",
+        "owes",
+        "passbook",
+        "history",
+        "transaction",
+        "transactions",
+        "statement",
+        "last",
+        "latest",
+        "recent",
+        "payment",
+        "repayment",
+        "credit",
+        "count",
+        "total",
+        "repaid",
+        "paid",
+        "so",
+        "far",
+        "status",
+        "customer",
+        "details",
+        "of",
+        "for",
+        "please",
+        "today",
+        "yesterday",
+        "this",
+        "week",
+        "month",
+        "archived",
+        "active",
+    }
+)
+
+
+def _uses_contextual_customer_reference(low: str) -> bool:
+    return any(ref in low for ref in _CONTEXTUAL_CUSTOMER_REFS)
+
+
+def _is_generic_selected_customer_query(low: str) -> bool:
+    """True only when the query omits a customer name (no unrecognized name tokens)."""
+    tokens = re.findall(r"[a-zA-Z0-9\u0900-\u0d7f]+", low)
+    if not tokens:
+        return False
+    return all(tok in _GENERIC_CUSTOMER_QUERY_STOPWORDS for tok in tokens)
+
+
 def _match_customer_in_text(
     transcript: str, customer_rows: list[dict], selected_customer_id: Optional[int]
 ) -> tuple[Optional[int], Optional[str], list[dict]]:
-    """Match a customer from transcript; never override an explicitly named unknown customer."""
+    """Match a customer from transcript; only fall back to selected_customer_id when omitted or contextual."""
     norm_text = normalize_name(transcript)
     low = transcript.casefold()
     exact_matches: list[dict] = []
@@ -327,7 +423,8 @@ def _match_customer_in_text(
         if not cnorm:
             continue
         if re.search(rf"(?<!\w){re.escape(cnorm)}(?!\w)", norm_text) or (
-            cname.strip() and cname.casefold() in low
+            cname.strip()
+            and re.search(rf"(?:^|\s){re.escape(cname.strip().casefold())}(?=$|[\s?.!,':;])", low)
         ):
             exact_matches.append(c)
     if len(exact_matches) == 1:
@@ -335,7 +432,9 @@ def _match_customer_in_text(
     if len(exact_matches) > 1:
         return None, None, exact_matches
 
-    if selected_customer_id is not None:
+    if selected_customer_id is not None and (
+        _uses_contextual_customer_reference(low) or _is_generic_selected_customer_query(low)
+    ):
         sel = next((c for c in customer_rows if int(c["id"]) == selected_customer_id), None)
         if sel is not None:
             return int(sel["id"]), str(sel["name"]), [sel]
@@ -424,7 +523,35 @@ def classify_financial_query(
         )
 
     # B. Customer rankings & thresholds
-    amounts = _extract_amounts_paise(raw)
+    amounts, has_malformed_amount = _extract_amounts_paise(raw)
+    is_threshold_query = any(
+        k in low
+        for k in (
+            "between",
+            "more than",
+            "above",
+            "greater than",
+            "over ",
+            "kanna ekkuva",
+            "se zyada",
+            "से ज्यादा",
+            "less than",
+            "below",
+            "under ",
+            "kanna takkuva",
+            "se kam",
+            "से कम",
+            "exactly",
+            "equal to",
+            "barabar",
+        )
+    )
+    if is_threshold_query and has_malformed_amount:
+        return ParsedFinancialQuery(
+            intent="CLARIFICATION_NEEDED",
+            language=lang,
+            clarification_reason="invalid_amount",
+        )
     if any(k in low for k in ("between", "and")) and len(amounts) >= 2:
         lo, hi = min(amounts[0], amounts[1]), max(amounts[0], amounts[1])
         return ParsedFinancialQuery(
@@ -524,6 +651,27 @@ def classify_financial_query(
         return ParsedFinancialQuery(intent="SHOP_OVERVIEW", language=lang)
     if any(k in low for k in ("total outstanding", "total due", "total pending", "how much is owed", "kitna baaki")):
         return ParsedFinancialQuery(intent="TOTAL_OUTSTANDING", language=lang)
+
+    if any(
+        w in low
+        for w in (
+            "balance",
+            "owe",
+            "passbook",
+            "history",
+            "transactions",
+            "last payment",
+            "last credit",
+            "last transaction",
+            "did i give",
+            "paid so far",
+        )
+    ):
+        return ParsedFinancialQuery(
+            intent="CLARIFICATION_NEEDED",
+            language=lang,
+            clarification_reason="unknown_customer",
+        )
 
     return ParsedFinancialQuery(intent="UNSUPPORTED_QUERY", language=lang)
 
