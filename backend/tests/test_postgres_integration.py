@@ -616,6 +616,32 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert vb_body["parsed"]["matched_customer_id"] is None
         assert vb_body["current_balance_paise"] is None
 
+        # Phase 10 PostgreSQL checks: directory summary/pagination, duplicates, running balance, archive/restore, consent
+        pg_dir = client_a.get(
+            "/api/r3/customers/directory",
+            headers=headers_a,
+            params={"sort_by": "balance_desc", "page": 1, "page_size": 10},
+        )
+        assert pg_dir.status_code == 200
+        assert pg_dir.json()["summary"]["total_outstanding_paise"] >= 50000
+
+        pg_dup_b = client_b.get(
+            "/api/r3/customers/check-duplicate",
+            headers=headers_b,
+            params={"name": "Ramesh"},
+        )
+        assert pg_dup_b.status_code == 200
+        assert pg_dup_b.json() == []
+
+        pg_det = client_a.get(f"/api/r3/customers/{ramesh_id}", headers=headers_a).json()
+        assert pg_det["financial_summary"]["current_balance_paise"] == before_bal + 50000
+        assert pg_det["transactions"][0]["running_balance_paise"] == before_bal + 50000
+
+        assert client_a.post(f"/api/r3/customers/{ramesh_id}/archive", headers=headers_a).status_code == 200
+        pg_dash_arch = client_a.get("/api/r3/dashboard", headers=headers_a).json()
+        assert pg_dash_arch["total_outstanding_paise"] >= before_bal + 50000
+        assert client_a.post(f"/api/r3/customers/{ramesh_id}/restore", headers=headers_a).status_code == 200
+
 
 @pytest.mark.postgres
 def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> None:

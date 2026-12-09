@@ -26,6 +26,10 @@ export function AuthenticatedHomeView() {
   const { t, mapError } = useTranslation();
   const [activeTab, setActiveTab] = useState<R3Tab>('dashboard');
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(null);
+  const [voiceCustomerContext, setVoiceCustomerContext] = useState<{
+    id: number;
+    name: string;
+  } | null>(null);
   const [summary, setSummary] = useState<R3DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -160,6 +164,8 @@ export function AuthenticatedHomeView() {
           shopContextVersion={shopContextVersion}
           shopName={activeShop.name}
           defaultLanguage={activeShop.default_language}
+          selectedCustomerContext={voiceCustomerContext}
+          onClearCustomerContext={() => setVoiceCustomerContext(null)}
           onDataChanged={() => void loadDashboard()}
         />
       )}
@@ -171,6 +177,10 @@ export function AuthenticatedHomeView() {
           shopContextVersion={shopContextVersion}
           userRole={activeShop.role}
           initialCustomerId={selectedCustomerId}
+          onOpenVoiceForCustomer={(cust) => {
+            setVoiceCustomerContext(cust);
+            setActiveTab('voice');
+          }}
           onDataChanged={() => void loadDashboard()}
         />
       )}

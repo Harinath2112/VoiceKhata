@@ -47,6 +47,8 @@ interface Props {
   shopContextVersion: number;
   shopName: string;
   defaultLanguage: string;
+  selectedCustomerContext?: { id: number; name: string } | null;
+  onClearCustomerContext?: () => void;
   onDataChanged: () => void;
 }
 
@@ -81,6 +83,8 @@ export function R3VoiceTab({
   shopContextVersion,
   shopName,
   defaultLanguage,
+  selectedCustomerContext = null,
+  onClearCustomerContext,
   onDataChanged,
 }: Props) {
   const { user } = useAuth();
@@ -169,6 +173,11 @@ export function R3VoiceTab({
   uiStateRef.current = uiState;
   const invalidationBlockedRef = useRef<boolean>(invalidationBlocked);
   invalidationBlockedRef.current = invalidationBlocked;
+  const latestLifecycleHandlersRef = useRef<{
+    speak: (text: string, lang: R3Language, force?: boolean, onCompleteCb?: () => void) => void;
+    onCommit: (targetResult: R3VoiceParseResult | null) => Promise<void>;
+    onCancel: (targetResult: R3VoiceParseResult | null) => Promise<void>;
+  } | null>(null);
 
   const ensurePendingCancelled = async (): Promise<boolean> => {
     if (!hasExecutablePending(result)) {
@@ -268,7 +277,7 @@ export function R3VoiceTab({
     const isDev = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
     const controller = new ConfirmationLifecycleController({
       speak: (text, lang, onComplete) => {
-        speakAssistantResponse(text, lang as R3Language, false, onComplete);
+        latestLifecycleHandlersRef.current?.speak(text, lang as R3Language, false, onComplete);
       },
       stopSpeak: () => {
         stopSpeaking();
@@ -286,10 +295,11 @@ export function R3VoiceTab({
         !unmountedRef.current &&
         !invalidationBlockedRef.current &&
         !invalidationRef.current.isCancelling() &&
-        hasExecutablePending(resultRef.current),
-      onCommit: () => handleConfirm(resultRef.current),
+        hasExecutablePending(resultRef.current) &&
+        resultRef.current?.shop_id === shopIdRef.current,
+      onCommit: () => latestLifecycleHandlersRef.current?.onCommit(resultRef.current),
       onCancel: () => {
-        void handleCancel(resultRef.current);
+        void latestLifecycleHandlersRef.current?.onCancel(resultRef.current);
       },
       onChange: (snap) => {
         if (!unmountedRef.current) {
@@ -309,6 +319,7 @@ export function R3VoiceTab({
 
   // Clear all voice state and stop mic/speech whenever shopId changes
   useEffect(() => {
+    onClearCustomerContext?.();
     confirmLifecycleRef.current?.reset();
     confirmLockRef.current = false;
     setConfirmSnapshot(null);
@@ -371,7 +382,11 @@ export function R3VoiceTab({
     try {
       const res = await r3Api.parseVoice(
         accessToken,
-        { transcript: clean, language: interactionLang },
+        {
+          transcript: clean,
+          language: interactionLang,
+          selected_customer_id: selectedCustomerContext?.id,
+        },
         controller.signal,
         { shopId, shopContextVersion },
       );
@@ -561,6 +576,13 @@ export function R3VoiceTab({
     }
   };
 
+  // Keep cached ConfirmationLifecycleController callbacks bound to the latest render's tokens/shop context
+  latestLifecycleHandlersRef.current = {
+    speak: speakAssistantResponse,
+    onCommit: handleConfirm,
+    onCancel: handleCancel,
+  };
+
   const stateTone =
     uiState === 'Transaction saved'
       ? 'emerald'
@@ -595,6 +617,21 @@ export function R3VoiceTab({
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {speaking && <StatusBadge label={t('voice.speaking')} tone="emerald" />}
+            {selectedCustomerContext && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-900">
+                {selectedCustomerContext.name}
+                {onClearCustomerContext && (
+                  <button
+                    type="button"
+                    onClick={onClearCustomerContext}
+                    aria-label={t('common.clear')}
+                    className="rounded-full p-0.5 hover:bg-emerald-200/70"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </span>
+            )}
             <StatusBadge label={stateLabelMap[uiState]} tone={stateTone} />
             <Button
               type="button"

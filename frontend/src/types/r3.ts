@@ -23,9 +23,54 @@ export interface R3Customer {
   balance_display: string;
   whatsapp_opted_in: boolean;
   sms_opted_in: boolean;
+  messaging_eligible?: boolean;
   is_archived: boolean;
+  last_tx_at?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface R3DuplicateWarning {
+  customer_id: number;
+  name: string;
+  phone: string;
+  balance_paise: number;
+  balance_display: string;
+  is_archived: boolean;
+  match_reason: 'EXACT_PHONE' | 'EXACT_NAME' | 'SIMILAR_NAME';
+}
+
+export interface R3CustomerDirectorySummary {
+  total_active_customers: number;
+  total_archived_customers: number;
+  outstanding_customers_count: number;
+  settled_customers_count: number;
+  total_outstanding_paise: number;
+  total_outstanding_display: string;
+  archived_outstanding_paise: number;
+  archived_outstanding_display: string;
+}
+
+export interface R3CustomerDirectory {
+  items: R3Customer[];
+  total_count: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  summary: R3CustomerDirectorySummary;
+}
+
+export interface R3CustomerFinancialSummary {
+  total_credit_paise: number;
+  total_credit_display: string;
+  total_payment_paise: number;
+  total_payment_display: string;
+  current_balance_paise: number;
+  current_balance_display: string;
+  transaction_count: number;
+  last_credit_at: string | null;
+  last_payment_at: string | null;
+  last_tx_at: string | null;
 }
 
 export interface R3Transaction {
@@ -43,6 +88,8 @@ export interface R3Transaction {
   reverses_tx_id: number | null;
   created_by_user_id: number | null;
   created_by_name?: string;
+  running_balance_paise?: number | null;
+  running_balance_display?: string;
   created_at: string;
   duplicate_prevented: boolean;
 }
@@ -50,6 +97,12 @@ export interface R3Transaction {
 export interface R3CustomerDetail {
   customer: R3Customer;
   transactions: R3Transaction[];
+  financial_summary?: R3CustomerFinancialSummary | null;
+  total_transactions?: number;
+  page?: number;
+  page_size?: number;
+  total_pages?: number;
+  duplicate_warnings?: R3DuplicateWarning[];
 }
 
 export interface R3DashboardSummary {

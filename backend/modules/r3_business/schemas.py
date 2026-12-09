@@ -17,6 +17,8 @@ class R3CustomerCreate(BaseModel):
     phone: str = Field(default="", max_length=20)
     address: str = Field(default="", max_length=240)
     preferred_language: SupportedLang = "en-IN"
+    whatsapp_opted_in: bool = False
+    sms_opted_in: bool = False
 
 
 class R3CustomerUpdate(BaseModel):
@@ -43,9 +45,54 @@ class R3CustomerOut(BaseModel):
     balance_display: str
     whatsapp_opted_in: bool
     sms_opted_in: bool
+    messaging_eligible: bool = False
     is_archived: bool
+    last_tx_at: Optional[str] = None
     created_at: str
     updated_at: str
+
+
+class R3DuplicateWarningOut(BaseModel):
+    customer_id: int
+    name: str
+    phone: str
+    balance_paise: int
+    balance_display: str
+    is_archived: bool
+    match_reason: Literal["EXACT_PHONE", "EXACT_NAME", "SIMILAR_NAME"]
+
+
+class R3CustomerDirectorySummaryOut(BaseModel):
+    total_active_customers: int
+    total_archived_customers: int
+    outstanding_customers_count: int
+    settled_customers_count: int
+    total_outstanding_paise: int
+    total_outstanding_display: str
+    archived_outstanding_paise: int
+    archived_outstanding_display: str
+
+
+class R3CustomerDirectoryOut(BaseModel):
+    items: list[R3CustomerOut]
+    total_count: int
+    page: int
+    page_size: int
+    total_pages: int
+    summary: R3CustomerDirectorySummaryOut
+
+
+class R3CustomerFinancialSummaryOut(BaseModel):
+    total_credit_paise: int
+    total_credit_display: str
+    total_payment_paise: int
+    total_payment_display: str
+    current_balance_paise: int
+    current_balance_display: str
+    transaction_count: int
+    last_credit_at: Optional[str] = None
+    last_payment_at: Optional[str] = None
+    last_tx_at: Optional[str] = None
 
 
 class R3TransactionOut(BaseModel):
@@ -63,6 +110,8 @@ class R3TransactionOut(BaseModel):
     reverses_tx_id: Optional[int] = None
     created_by_user_id: Optional[int] = None
     created_by_name: str = ""
+    running_balance_paise: Optional[int] = None
+    running_balance_display: str = ""
     created_at: str
     duplicate_prevented: bool = False
 
@@ -70,6 +119,12 @@ class R3TransactionOut(BaseModel):
 class R3CustomerDetailOut(BaseModel):
     customer: R3CustomerOut
     transactions: list[R3TransactionOut]
+    financial_summary: Optional[R3CustomerFinancialSummaryOut] = None
+    total_transactions: int = 0
+    page: int = 1
+    page_size: int = 25
+    total_pages: int = 1
+    duplicate_warnings: list[R3DuplicateWarningOut] = []
 
 
 class R3TransactionPreviewRequest(BaseModel):
@@ -145,6 +200,7 @@ class R3DashboardSummaryOut(BaseModel):
 class R3VoiceParseRequest(BaseModel):
     transcript: str = Field(..., min_length=1, max_length=500)
     language: str = Field(default="en-IN", max_length=16)
+    selected_customer_id: Optional[int] = Field(default=None, ge=1)
 
 
 class R3VoiceParseOut(BaseModel):

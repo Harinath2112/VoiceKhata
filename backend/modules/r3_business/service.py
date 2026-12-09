@@ -7,11 +7,12 @@ import json
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from types import SimpleNamespace
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.auth.config import AuthConfig
@@ -20,6 +21,7 @@ from backend.auth.permissions import (
     PERM_CONSENT_UPDATE,
     PERM_CUSTOMER_ARCHIVE,
     PERM_CUSTOMER_CREATE,
+    PERM_CUSTOMER_RESTORE,
     PERM_CUSTOMER_UPDATE,
     PERM_CUSTOMER_VIEW,
     PERM_DASHBOARD_VIEW,
@@ -63,9 +65,13 @@ from .schemas import (
     R3ConsentUpdate,
     R3CustomerCreate,
     R3CustomerDetailOut,
+    R3CustomerDirectoryOut,
+    R3CustomerDirectorySummaryOut,
+    R3CustomerFinancialSummaryOut,
     R3CustomerOut,
     R3CustomerUpdate,
     R3DashboardSummaryOut,
+    R3DuplicateWarningOut,
     R3ReminderDispatchOut,
     R3ReminderDispatchRequest,
     R3ReminderLogOut,
@@ -224,6 +230,21 @@ class R3BusinessService:
                 flags[1] = bool(row.is_consented)
         return {cid: (flags[0], flags[1]) for cid, flags in result.items()}
 
+    def _compute_last_tx_dates(
+        self, session: Session, *, shop_id: int, customer_ids: Optional[list[int]] = None
+    ) -> dict[int, datetime]:
+        stmt = (
+            select(LedgerTransaction.customer_id, func.max(LedgerTransaction.created_at))
+            .where(LedgerTransaction.shop_id == shop_id)
+            .group_by(LedgerTransaction.customer_id)
+        )
+        if customer_ids is not None:
+            if not customer_ids:
+                return {}
+            stmt = stmt.where(LedgerTransaction.customer_id.in_(customer_ids))
+        rows = session.execute(stmt).all()
+        return {int(cid): _ensure_utc(dt) for cid, dt in rows if dt is not None}
+
     def _to_customer_out(
         self,
         customer: Customer,
@@ -231,20 +252,24 @@ class R3BusinessService:
         balance_paise: int,
         whatsapp_opted_in: bool,
         sms_opted_in: bool,
+        last_tx_at: Optional[datetime] = None,
     ) -> R3CustomerOut:
+        clean_phone = customer.phone or ""
         return R3CustomerOut(
             id=customer.id,
             shop_id=customer.shop_id,
             name=customer.name,
             normalized_name=customer.normalized_name,
-            phone=customer.phone or "",
+            phone=clean_phone,
             address=customer.address or "",
             preferred_language=customer.preferred_language or "en-IN",
             balance_paise=balance_paise,
             balance_display=format_inr(balance_paise),
             whatsapp_opted_in=whatsapp_opted_in,
             sms_opted_in=sms_opted_in,
+            messaging_eligible=bool(clean_phone) and (whatsapp_opted_in or sms_opted_in),
             is_archived=bool(customer.is_archived),
+            last_tx_at=_ensure_utc(last_tx_at).isoformat() if last_tx_at is not None else None,
             created_at=_ensure_utc(customer.created_at).isoformat(),
             updated_at=_ensure_utc(customer.updated_at).isoformat(),
         )
@@ -255,6 +280,7 @@ class R3BusinessService:
         *,
         customer_name: str,
         created_by_name: str = "",
+        running_balance_paise: Optional[int] = None,
         duplicate_prevented: bool = False,
     ) -> R3TransactionOut:
         return R3TransactionOut(
@@ -272,6 +298,10 @@ class R3BusinessService:
             reverses_tx_id=tx.reverses_tx_id,
             created_by_user_id=tx.created_by_user_id,
             created_by_name=created_by_name,
+            running_balance_paise=running_balance_paise,
+            running_balance_display=(
+                format_inr(running_balance_paise) if running_balance_paise is not None else ""
+            ),
             created_at=_ensure_utc(tx.created_at).isoformat(),
             duplicate_prevented=duplicate_prevented,
         )
@@ -323,7 +353,7 @@ class R3BusinessService:
                 )
                 for c in customers
             ]
-            total_outstanding_paise = sum(c.balance_paise for c in active_outs)
+            total_outstanding_paise = sum(balances.values())
             customers_with_dues_count = sum(1 for c in active_outs if c.balance_paise > 0)
             top_dues = sorted(
                 [c for c in active_outs if c.balance_paise > 0],
@@ -388,6 +418,206 @@ class R3BusinessService:
         finally:
             session.close()
 
+    def _find_duplicate_warnings(
+        self,
+        session: Session,
+        *,
+        shop_id: int,
+        name: str,
+        phone: str,
+        exclude_customer_id: Optional[int] = None,
+        balances: Optional[dict[int, int]] = None,
+    ) -> list[R3DuplicateWarningOut]:
+        norm_q = normalize_name(name) if name.strip() else ""
+        clean_phone = _normalize_optional_phone(phone) if phone.strip() else ""
+        if not norm_q and not clean_phone:
+            return []
+
+        customers = session.scalars(
+            select(Customer).where(Customer.shop_id == shop_id)
+        ).all()
+        bal_map = (
+            balances
+            if balances is not None
+            else self._compute_shop_balances(
+                session, shop_id=shop_id, customer_ids=[c.id for c in customers]
+            )
+        )
+        warnings: list[R3DuplicateWarningOut] = []
+        for c in customers:
+            if exclude_customer_id is not None and c.id == exclude_customer_id:
+                continue
+            reason: Optional[str] = None
+            if clean_phone and (c.phone or "") == clean_phone:
+                reason = "EXACT_PHONE"
+            elif norm_q and c.normalized_name == norm_q:
+                reason = "EXACT_NAME"
+            elif norm_q and c.normalized_name:
+                ratio = SequenceMatcher(None, norm_q, c.normalized_name).ratio()
+                if ratio >= 0.82 or (
+                    len(norm_q) >= 4
+                    and len(c.normalized_name) >= 4
+                    and (norm_q in c.normalized_name or c.normalized_name in norm_q)
+                ):
+                    reason = "SIMILAR_NAME"
+            if reason is not None:
+                bal = bal_map.get(c.id, 0)
+                warnings.append(
+                    R3DuplicateWarningOut(
+                        customer_id=c.id,
+                        name=c.name,
+                        phone=c.phone or "",
+                        balance_paise=bal,
+                        balance_display=format_inr(bal),
+                        is_archived=bool(c.is_archived),
+                        match_reason=reason,  # type: ignore[arg-type]
+                    )
+                )
+        return warnings
+
+    def check_duplicate_customers(
+        self,
+        ctx: ShopContext,
+        *,
+        name: str = "",
+        phone: str = "",
+        exclude_customer_id: Optional[int] = None,
+    ) -> list[R3DuplicateWarningOut]:
+        assert_shop_permission(ctx, PERM_CUSTOMER_VIEW)
+        session = self.session_factory()
+        try:
+            return self._find_duplicate_warnings(
+                session,
+                shop_id=ctx.shop_id,
+                name=name,
+                phone=phone,
+                exclude_customer_id=exclude_customer_id,
+            )
+        finally:
+            session.close()
+
+    def list_customer_directory(
+        self,
+        ctx: ShopContext,
+        *,
+        query: Optional[str] = None,
+        status_filter: str = "active",
+        balance_filter: str = "all",
+        sort_by: str = "name_asc",
+        page: int = 1,
+        page_size: int = 25,
+    ) -> R3CustomerDirectoryOut:
+        assert_shop_permission(ctx, PERM_CUSTOMER_VIEW)
+        safe_page = max(1, page)
+        safe_page_size = max(1, min(100, page_size))
+
+        session = self.session_factory()
+        try:
+            customers = session.scalars(
+                select(Customer).where(Customer.shop_id == ctx.shop_id)
+            ).all()
+            cids = [c.id for c in customers]
+            balances = self._compute_shop_balances(session, shop_id=ctx.shop_id, customer_ids=cids)
+            consents = self._get_consents_map(session, shop_id=ctx.shop_id, customer_ids=cids)
+            last_tx_map = self._compute_last_tx_dates(session, shop_id=ctx.shop_id, customer_ids=cids)
+
+            total_active = 0
+            total_archived = 0
+            outstanding_count = 0
+            settled_count = 0
+            active_outstanding_paise = 0
+            archived_outstanding_paise = 0
+
+            all_outs: list[R3CustomerOut] = []
+            for c in customers:
+                bal = balances.get(c.id, 0)
+                if c.is_archived:
+                    total_archived += 1
+                    if bal > 0:
+                        archived_outstanding_paise += bal
+                else:
+                    total_active += 1
+                    if bal > 0:
+                        outstanding_count += 1
+                        active_outstanding_paise += bal
+                    else:
+                        settled_count += 1
+
+                wa, sms = consents.get(c.id, (False, False))
+                all_outs.append(
+                    self._to_customer_out(
+                        c,
+                        balance_paise=bal,
+                        whatsapp_opted_in=wa,
+                        sms_opted_in=sms,
+                        last_tx_at=last_tx_map.get(c.id),
+                    )
+                )
+
+            q_raw = (query or "").strip()
+            q_casefold = q_raw.casefold()
+            q_norm = normalize_name(q_raw) if q_raw else ""
+            q_digits = re.sub(r"\D", "", q_raw)
+
+            filtered: list[R3CustomerOut] = []
+            for item in all_outs:
+                if status_filter == "active" and item.is_archived:
+                    continue
+                if status_filter == "archived" and not item.is_archived:
+                    continue
+                if balance_filter == "outstanding" and item.balance_paise <= 0:
+                    continue
+                if balance_filter == "settled" and item.balance_paise != 0:
+                    continue
+                if q_raw:
+                    phone_digits = re.sub(r"\D", "", item.phone or "")
+                    name_match = q_casefold in item.name.casefold() or (
+                        bool(q_norm) and q_norm in item.normalized_name
+                    )
+                    phone_match = bool(q_digits) and q_digits in phone_digits
+                    if not (name_match or phone_match):
+                        continue
+                filtered.append(item)
+
+            if sort_by == "balance_desc":
+                filtered.sort(key=lambda x: (-x.balance_paise, x.name.casefold(), x.id))
+            elif sort_by == "latest_activity":
+                filtered.sort(
+                    key=lambda x: (x.last_tx_at or x.created_at, x.id),
+                    reverse=True,
+                )
+            elif sort_by == "newest":
+                filtered.sort(key=lambda x: (x.created_at, x.id), reverse=True)
+            else:
+                filtered.sort(key=lambda x: (x.name.casefold(), x.id))
+
+            total_count = len(filtered)
+            total_pages = max(1, (total_count + safe_page_size - 1) // safe_page_size)
+            clamped_page = min(safe_page, total_pages)
+            start = (clamped_page - 1) * safe_page_size
+            paged = filtered[start : start + safe_page_size]
+
+            total_outstanding = active_outstanding_paise + archived_outstanding_paise
+            return R3CustomerDirectoryOut(
+                items=paged,
+                total_count=total_count,
+                page=clamped_page,
+                page_size=safe_page_size,
+                total_pages=total_pages,
+                summary=R3CustomerDirectorySummaryOut(
+                    total_active_customers=total_active,
+                    total_archived_customers=total_archived,
+                    outstanding_customers_count=outstanding_count,
+                    settled_customers_count=settled_count,
+                    total_outstanding_paise=total_outstanding,
+                    total_outstanding_display=format_inr(total_outstanding),
+                    archived_outstanding_paise=archived_outstanding_paise,
+                    archived_outstanding_display=format_inr(archived_outstanding_paise),
+                ),
+            )
+        finally:
+            session.close()
+
     def list_customers(
         self,
         ctx: ShopContext,
@@ -396,6 +626,7 @@ class R3BusinessService:
         due_only: bool = False,
         include_archived: bool = False,
     ) -> list[R3CustomerOut]:
+        assert_shop_permission(ctx, PERM_CUSTOMER_VIEW)
         session = self.session_factory()
         try:
             stmt = select(Customer).where(Customer.shop_id == ctx.shop_id)
@@ -405,15 +636,24 @@ class R3BusinessService:
             cids = [c.id for c in customers]
             balances = self._compute_shop_balances(session, shop_id=ctx.shop_id, customer_ids=cids)
             consents = self._get_consents_map(session, shop_id=ctx.shop_id, customer_ids=cids)
+            last_tx_map = self._compute_last_tx_dates(session, shop_id=ctx.shop_id, customer_ids=cids)
 
-            q_norm = (query or "").strip().lower()
+            q_raw = (query or "").strip()
+            q_norm = q_raw.casefold()
+            q_digits = re.sub(r"\D", "", q_raw)
             items: list[R3CustomerOut] = []
             for c in customers:
                 bal = balances.get(c.id, 0)
                 if due_only and bal <= 0:
                     continue
-                if q_norm and q_norm not in c.name.lower() and q_norm not in c.phone.lower():
-                    continue
+                if q_raw:
+                    phone_digits = re.sub(r"\D", "", c.phone or "")
+                    if (
+                        q_norm not in c.name.casefold()
+                        and q_norm not in c.normalized_name
+                        and not (q_digits and q_digits in phone_digits)
+                    ):
+                        continue
                 wa, sms = consents.get(c.id, (False, False))
                 items.append(
                     self._to_customer_out(
@@ -421,6 +661,7 @@ class R3BusinessService:
                         balance_paise=bal,
                         whatsapp_opted_in=wa,
                         sms_opted_in=sms,
+                        last_tx_at=last_tx_map.get(c.id),
                     )
                 )
             return items
@@ -428,11 +669,21 @@ class R3BusinessService:
             session.close()
 
     def create_customer(self, ctx: ShopContext, payload: R3CustomerCreate) -> R3CustomerOut:
+        assert_shop_permission(ctx, PERM_CUSTOMER_CREATE)
         clean_name = " ".join(payload.name.strip().split())
         if not clean_name:
             raise R3BusinessError("Customer name is required.", status_code=400)
         clean_phone = _normalize_optional_phone(payload.phone)
         clean_address = payload.address.strip()
+        wa_consent = bool(payload.whatsapp_opted_in)
+        sms_consent = bool(payload.sms_opted_in)
+        if wa_consent or sms_consent:
+            assert_shop_permission(ctx, PERM_CONSENT_UPDATE)
+            if not clean_phone:
+                raise R3BusinessError(
+                    "A valid mobile number is required to enable SMS or WhatsApp consent.",
+                    status_code=400,
+                )
 
         now = utc_now()
         session = self.session_factory()
@@ -457,14 +708,18 @@ class R3BusinessService:
                         shop_id=ctx.shop_id,
                         customer_id=customer.id,
                         channel="WHATSAPP",
-                        is_consented=False,
+                        is_consented=wa_consent,
+                        consented_at=now if wa_consent else None,
+                        consent_source="manual",
                         updated_at=now,
                     ),
                     CustomerConsent(
                         shop_id=ctx.shop_id,
                         customer_id=customer.id,
                         channel="SMS",
-                        is_consented=False,
+                        is_consented=sms_consent,
+                        consented_at=now if sms_consent else None,
+                        consent_source="manual",
                         updated_at=now,
                     ),
                 ]
@@ -482,8 +737,8 @@ class R3BusinessService:
             return self._to_customer_out(
                 customer,
                 balance_paise=0,
-                whatsapp_opted_in=False,
-                sms_opted_in=False,
+                whatsapp_opted_in=wa_consent,
+                sms_opted_in=sms_consent,
             )
         except Exception:
             session.rollback()
@@ -491,34 +746,115 @@ class R3BusinessService:
         finally:
             session.close()
 
-    def get_customer_detail(self, ctx: ShopContext, customer_id: int) -> R3CustomerDetailOut:
+    def get_customer_detail(
+        self,
+        ctx: ShopContext,
+        customer_id: int,
+        *,
+        tx_type: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        note_q: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 25,
+    ) -> R3CustomerDetailOut:
+        assert_shop_permission(ctx, PERM_CUSTOMER_VIEW)
+        assert_shop_permission(ctx, PERM_TRANSACTION_VIEW)
+        safe_page = max(1, page)
+        safe_page_size = max(1, min(100, page_size))
+
         session = self.session_factory()
         try:
             customer = self._get_scoped_customer(session, shop_id=ctx.shop_id, customer_id=customer_id)
-            balances = self._compute_shop_balances(
-                session, shop_id=ctx.shop_id, customer_ids=[customer.id]
-            )
             consents = self._get_consents_map(
                 session, shop_id=ctx.shop_id, customer_ids=[customer.id]
             )
             wa, sms = consents.get(customer.id, (False, False))
-            txs = session.scalars(
+            chrono_txs = session.scalars(
                 select(LedgerTransaction)
                 .where(
                     LedgerTransaction.shop_id == ctx.shop_id,
                     LedgerTransaction.customer_id == customer.id,
                 )
-                .order_by(desc(LedgerTransaction.created_at), desc(LedgerTransaction.id))
+                .order_by(LedgerTransaction.created_at.asc(), LedgerTransaction.id.asc())
             ).all()
+
+            tx_by_id = {t.id: t for t in chrono_txs}
+            running = 0
+            total_credit_paise = 0
+            total_payment_paise = 0
+            last_credit_at: Optional[str] = None
+            last_payment_at: Optional[str] = None
+            last_tx_dt: Optional[datetime] = None
+            running_map: dict[int, int] = {}
+
+            for t in chrono_txs:
+                amt = int(t.amount_paise)
+                ts_iso = _ensure_utc(t.created_at).isoformat()
+                last_tx_dt = _ensure_utc(t.created_at)
+                if t.tx_type == "CREDIT":
+                    running += amt
+                    total_credit_paise += amt
+                    last_credit_at = ts_iso
+                elif t.tx_type == "PAYMENT":
+                    running -= amt
+                    total_payment_paise += amt
+                    last_payment_at = ts_iso
+                elif t.tx_type == "REVERSAL" and t.reverses_tx_id in tx_by_id:
+                    orig = tx_by_id[t.reverses_tx_id]
+                    if orig.tx_type == "CREDIT":
+                        running -= amt
+                        total_credit_paise -= amt
+                    elif orig.tx_type == "PAYMENT":
+                        running += amt
+                        total_payment_paise -= amt
+                running_map[t.id] = running
+
+            try:
+                shop_tz = ZoneInfo(ctx.timezone)
+            except ZoneInfoNotFoundError:
+                shop_tz = ZoneInfo("Asia/Kolkata")
+
+            note_norm = (note_q or "").strip().casefold()
+            tx_filter = (tx_type or "all").strip().upper()
+            filtered_desc: list[LedgerTransaction] = []
+            for t in reversed(chrono_txs):
+                if tx_filter in ("CREDIT", "PAYMENT", "REVERSAL") and t.tx_type != tx_filter:
+                    continue
+                if note_norm and note_norm not in (t.note or "").casefold() and note_norm not in (t.raw_transcript or "").casefold():
+                    continue
+                if date_from or date_to:
+                    local_date_str = _ensure_utc(t.created_at).astimezone(shop_tz).date().isoformat()
+                    if date_from and local_date_str < date_from:
+                        continue
+                    if date_to and local_date_str > date_to:
+                        continue
+                filtered_desc.append(t)
+
+            total_tx = len(filtered_desc)
+            total_pages = max(1, (total_tx + safe_page_size - 1) // safe_page_size)
+            clamped_page = min(safe_page, total_pages)
+            start = (clamped_page - 1) * safe_page_size
+            paged_txs = filtered_desc[start : start + safe_page_size]
+
             actor_names = self._get_user_names(
-                session, [t.created_by_user_id for t in txs]
+                session, [t.created_by_user_id for t in paged_txs]
             )
+            dup_warnings = self._find_duplicate_warnings(
+                session,
+                shop_id=ctx.shop_id,
+                name=customer.name,
+                phone=customer.phone or "",
+                exclude_customer_id=customer.id,
+            )
+
             return R3CustomerDetailOut(
                 customer=self._to_customer_out(
                     customer,
-                    balance_paise=balances.get(customer.id, 0),
+                    balance_paise=running,
                     whatsapp_opted_in=wa,
                     sms_opted_in=sms,
+                    last_tx_at=last_tx_dt,
                 ),
                 transactions=[
                     self._to_tx_out(
@@ -527,9 +863,27 @@ class R3BusinessService:
                         created_by_name=actor_names.get(t.created_by_user_id, "")
                         if t.created_by_user_id is not None
                         else "",
+                        running_balance_paise=running_map.get(t.id),
                     )
-                    for t in txs
+                    for t in paged_txs
                 ],
+                financial_summary=R3CustomerFinancialSummaryOut(
+                    total_credit_paise=total_credit_paise,
+                    total_credit_display=format_inr(total_credit_paise),
+                    total_payment_paise=total_payment_paise,
+                    total_payment_display=format_inr(total_payment_paise),
+                    current_balance_paise=running,
+                    current_balance_display=format_inr(running),
+                    transaction_count=len(chrono_txs),
+                    last_credit_at=last_credit_at,
+                    last_payment_at=last_payment_at,
+                    last_tx_at=last_tx_dt.isoformat() if last_tx_dt is not None else None,
+                ),
+                total_transactions=total_tx,
+                page=clamped_page,
+                page_size=safe_page_size,
+                total_pages=total_pages,
+                duplicate_warnings=dup_warnings,
             )
         finally:
             session.close()
@@ -537,6 +891,7 @@ class R3BusinessService:
     def update_customer(
         self, ctx: ShopContext, customer_id: int, payload: R3CustomerUpdate
     ) -> R3CustomerOut:
+        assert_shop_permission(ctx, PERM_CUSTOMER_UPDATE)
         session = self.session_factory()
         try:
             customer = self._get_scoped_customer(session, shop_id=ctx.shop_id, customer_id=customer_id)
@@ -546,13 +901,38 @@ class R3BusinessService:
                     raise R3BusinessError("Customer name cannot be empty.", status_code=400)
                 customer.name = clean_name
                 customer.normalized_name = normalize_name(clean_name)
+            now = utc_now()
             if payload.phone is not None:
-                customer.phone = _normalize_optional_phone(payload.phone)
+                prev_phone = customer.phone or ""
+                next_phone = _normalize_optional_phone(payload.phone)
+                customer.phone = next_phone
+                if next_phone != prev_phone:
+                    active_consents = session.scalars(
+                        select(CustomerConsent).where(
+                            CustomerConsent.shop_id == ctx.shop_id,
+                            CustomerConsent.customer_id == customer.id,
+                            CustomerConsent.is_consented.is_(True),
+                        )
+                    ).all()
+                    if active_consents:
+                        for c_row in active_consents:
+                            c_row.is_consented = False
+                            c_row.revoked_at = now
+                            c_row.updated_at = now
+                        self._log_audit(
+                            session,
+                            shop_id=ctx.shop_id,
+                            actor_user_id=ctx.user_id,
+                            action="CONSENT_REVOKED_ON_PHONE_CHANGE",
+                            entity_type="customer",
+                            entity_id=str(customer.id),
+                            metadata={"had_prev_phone": bool(prev_phone), "has_next_phone": bool(next_phone)},
+                        )
             if payload.address is not None:
                 customer.address = payload.address.strip()
             if payload.preferred_language is not None:
                 customer.preferred_language = payload.preferred_language
-            customer.updated_at = utc_now()
+            customer.updated_at = now
 
             self._log_audit(
                 session,
@@ -630,6 +1010,53 @@ class R3BusinessService:
         finally:
             session.close()
 
+    def restore_customer(self, ctx: ShopContext, customer_id: int) -> R3CustomerOut:
+        assert_shop_permission(ctx, PERM_CUSTOMER_RESTORE)
+        session = self.session_factory()
+        try:
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            mem_stmt = select(ShopMembership).where(
+                ShopMembership.user_id == ctx.user_id,
+                ShopMembership.shop_id == ctx.shop_id,
+                ShopMembership.status == "ACTIVE",
+            )
+            if dialect_name == "postgresql":
+                mem_stmt = mem_stmt.with_for_update()
+            if session.scalar(mem_stmt) is None:
+                raise R3BusinessError("Membership is no longer active.", status_code=403)
+            customer = self._get_scoped_customer(session, shop_id=ctx.shop_id, customer_id=customer_id)
+            customer.is_archived = False
+            customer.updated_at = utc_now()
+            self._log_audit(
+                session,
+                shop_id=ctx.shop_id,
+                actor_user_id=ctx.user_id,
+                action="CUSTOMER_RESTORED",
+                entity_type="customer",
+                entity_id=str(customer.id),
+            )
+            session.commit()
+            balances = self._compute_shop_balances(
+                session, shop_id=ctx.shop_id, customer_ids=[customer.id]
+            )
+            consents = self._get_consents_map(
+                session, shop_id=ctx.shop_id, customer_ids=[customer.id]
+            )
+            wa, sms = consents.get(customer.id, (False, False))
+            return self._to_customer_out(
+                customer,
+                balance_paise=balances.get(customer.id, 0),
+                whatsapp_opted_in=wa,
+                sms_opted_in=sms,
+            )
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
     def update_consents(
         self, ctx: ShopContext, customer_id: int, payload: R3ConsentUpdate
     ) -> R3CustomerOut:
@@ -650,6 +1077,13 @@ class R3BusinessService:
             if session.scalar(mem_stmt) is None:
                 raise R3BusinessError("Membership is no longer active.", status_code=403)
             customer = self._get_scoped_customer(session, shop_id=ctx.shop_id, customer_id=customer_id)
+            if (payload.whatsapp_opted_in is True or payload.sms_opted_in is True) and not (
+                customer.phone or ""
+            ).strip():
+                raise R3BusinessError(
+                    "A valid mobile number is required to enable SMS or WhatsApp consent.",
+                    status_code=400,
+                )
             existing = {
                 c.channel: c
                 for c in session.scalars(
@@ -1178,6 +1612,32 @@ class R3BusinessService:
             matched_id = resp.parsed.matched_customer_id
             reply_lang = payload.language
             matched_name = resp.parsed.customer_name or "Customer"
+
+            # Optional selected_customer_id context from Customer Profile -> Voice Assistant:
+            # Must belong to this active shop and never override an explicitly spoken different customer name.
+            if (
+                payload.selected_customer_id is not None
+                and matched_id is None
+                and not (resp.parsed.customer_name or "").strip()
+            ):
+                selected_cust = next(
+                    (c for c in customers if c.id == payload.selected_customer_id),
+                    None,
+                )
+                if selected_cust is not None:
+                    matched_id = selected_cust.id
+                    matched_name = selected_cust.name
+                    resp.parsed.matched_customer_id = selected_cust.id
+                    resp.parsed.customer_name = selected_cust.name
+                    if (
+                        resp.intent in (VoiceIntent.CREDIT, VoiceIntent.PAYMENT)
+                        and resp.parsed.amount_paise is not None
+                        and resp.parsed.amount_paise > 0
+                    ):
+                        can_commit = True
+                    elif resp.intent in (VoiceIntent.CHECK_BALANCE, VoiceIntent.CUSTOMER_HISTORY):
+                        can_commit = False
+
             if matched_id is None and resp.intent in (VoiceIntent.CREDIT, VoiceIntent.PAYMENT):
                 can_commit = False
                 confirmation_prompt = None

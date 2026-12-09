@@ -21,9 +21,11 @@ from .schemas import (
     R3ConsentUpdate,
     R3CustomerCreate,
     R3CustomerDetailOut,
+    R3CustomerDirectoryOut,
     R3CustomerOut,
     R3CustomerUpdate,
     R3DashboardSummaryOut,
+    R3DuplicateWarningOut,
     R3ReminderDispatchOut,
     R3ReminderDispatchRequest,
     R3ReminderLogOut,
@@ -72,6 +74,46 @@ def create_r3_business_router(
         except R3BusinessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
+    @router.get("/customers/directory", response_model=R3CustomerDirectoryOut)
+    def list_customer_directory(
+        q: Optional[str] = Query(default=None),
+        status_filter: str = Query(default="active"),
+        balance_filter: str = Query(default="all"),
+        sort_by: str = Query(default="name_asc"),
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=25, ge=1, le=100),
+        ctx: ShopContext = Depends(get_current_shop),
+    ) -> R3CustomerDirectoryOut:
+        try:
+            return service.list_customer_directory(
+                ctx,
+                query=q,
+                status_filter=status_filter,
+                balance_filter=balance_filter,
+                sort_by=sort_by,
+                page=page,
+                page_size=page_size,
+            )
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.get("/customers/check-duplicate", response_model=list[R3DuplicateWarningOut])
+    def check_duplicate_customers(
+        name: str = Query(default=""),
+        phone: str = Query(default=""),
+        exclude_customer_id: Optional[int] = Query(default=None, ge=1),
+        ctx: ShopContext = Depends(get_current_shop),
+    ) -> list[R3DuplicateWarningOut]:
+        try:
+            return service.check_duplicate_customers(
+                ctx,
+                name=name,
+                phone=phone,
+                exclude_customer_id=exclude_customer_id,
+            )
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
     @router.post(
         "/customers",
         response_model=R3CustomerOut,
@@ -89,10 +131,25 @@ def create_r3_business_router(
     @router.get("/customers/{customer_id}", response_model=R3CustomerDetailOut)
     def get_customer_detail(
         customer_id: int,
+        tx_type: Optional[str] = Query(default=None),
+        date_from: Optional[str] = Query(default=None),
+        date_to: Optional[str] = Query(default=None),
+        note_q: Optional[str] = Query(default=None),
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=25, ge=1, le=100),
         ctx: ShopContext = Depends(get_current_shop),
     ) -> R3CustomerDetailOut:
         try:
-            return service.get_customer_detail(ctx, customer_id)
+            return service.get_customer_detail(
+                ctx,
+                customer_id,
+                tx_type=tx_type,
+                date_from=date_from,
+                date_to=date_to,
+                note_q=note_q,
+                page=page,
+                page_size=page_size,
+            )
         except R3BusinessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
@@ -114,6 +171,16 @@ def create_r3_business_router(
     ) -> R3CustomerOut:
         try:
             return service.archive_customer(ctx, customer_id)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post("/customers/{customer_id}/restore", response_model=R3CustomerOut)
+    def restore_customer(
+        customer_id: int,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> R3CustomerOut:
+        try:
+            return service.restore_customer(ctx, customer_id)
         except R3BusinessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 

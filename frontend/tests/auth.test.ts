@@ -528,3 +528,73 @@ test('Phase 8 PendingInvalidationController deduplicates rapid edits and fails c
   assert.equal(rMismatch.ok, false);
   assert.equal(rMismatch.error, mapErr(409, 'Active shop context switched'));
 });
+
+test('Phase 10 customer directory, duplicate check, restore, passbook filters, and voice context APIs', async () => {
+  const calls: Array<{ url: string; method: string; body?: string; headers: Headers }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      headers: new Headers(init?.headers),
+    });
+    return new Response(
+      JSON.stringify({
+        items: [],
+        total_count: 0,
+        page: 1,
+        page_size: 25,
+        total_pages: 1,
+        summary: {
+          total_active_customers: 0,
+          total_archived_customers: 0,
+          outstanding_customers_count: 0,
+          settled_customers_count: 0,
+          total_outstanding_paise: 0,
+          total_outstanding_display: '₹0.00',
+          archived_outstanding_paise: 0,
+          archived_outstanding_display: '₹0.00',
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    await r3Api.listCustomerDirectory('tok', {
+      q: 'Ramesh',
+      statusFilter: 'active',
+      balanceFilter: 'outstanding',
+      sortBy: 'balance_desc',
+      page: 2,
+      pageSize: 25,
+    });
+    assert.ok(calls[0].url.includes('/api/r3/customers/directory'));
+    assert.ok(calls[0].url.includes('sort_by=balance_desc'));
+    assert.ok(calls[0].url.includes('page=2'));
+
+    await r3Api.checkDuplicateCustomer('tok', { name: 'Ramesh', phone: '9876500001' });
+    assert.ok(calls[1].url.includes('/api/r3/customers/check-duplicate'));
+
+    await r3Api.restoreCustomer('tok', 12, { shopId: 5, shopContextVersion: 2 });
+    assert.equal(calls[2].url, '/api/r3/customers/12/restore');
+    assert.equal(calls[2].method, 'POST');
+    assert.equal(calls[2].headers.get('X-Shop-Id'), '5');
+    assert.equal(calls[2].headers.get('X-Shop-Context-Version'), '2');
+
+    await r3Api.getCustomerDetail('tok', 12, { txType: 'PAYMENT', dateFrom: '2026-12-01', page: 1 });
+    assert.ok(calls[3].url.includes('/api/r3/customers/12?'));
+    assert.ok(calls[3].url.includes('tx_type=PAYMENT'));
+
+    await r3Api.parseVoice(
+      'tok',
+      { transcript: 'Add 100 credit', language: 'en-IN', selected_customer_id: 12 },
+      undefined,
+      { shopId: 5, shopContextVersion: 2 },
+    );
+    assert.ok(calls[4].body?.includes('"selected_customer_id":12'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

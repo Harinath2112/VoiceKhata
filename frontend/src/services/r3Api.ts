@@ -3,7 +3,9 @@ import type {
   R3ChannelKind,
   R3Customer,
   R3CustomerDetail,
+  R3CustomerDirectory,
   R3DashboardSummary,
+  R3DuplicateWarning,
   R3Invitation,
   R3ReminderDispatchResult,
   R3ReminderLog,
@@ -101,6 +103,49 @@ export const r3Api = {
     });
   },
 
+  listCustomerDirectory(
+    accessToken: string,
+    params: {
+      q?: string;
+      statusFilter?: 'active' | 'archived' | 'all';
+      balanceFilter?: 'outstanding' | 'settled' | 'all';
+      sortBy?: 'name_asc' | 'balance_desc' | 'latest_activity' | 'newest';
+      page?: number;
+      pageSize?: number;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<R3CustomerDirectory> {
+    const search = new URLSearchParams();
+    if (params.q) search.set('q', params.q);
+    if (params.statusFilter) search.set('status_filter', params.statusFilter);
+    if (params.balanceFilter) search.set('balance_filter', params.balanceFilter);
+    if (params.sortBy) search.set('sort_by', params.sortBy);
+    if (params.page) search.set('page', String(params.page));
+    if (params.pageSize) search.set('page_size', String(params.pageSize));
+    const qs = search.toString();
+    return r3Request<R3CustomerDirectory>(
+      `/api/r3/customers/directory${qs ? `?${qs}` : ''}`,
+      accessToken,
+      { signal },
+    );
+  },
+
+  checkDuplicateCustomer(
+    accessToken: string,
+    params: { name?: string; phone?: string; excludeCustomerId?: number },
+    signal?: AbortSignal,
+  ): Promise<R3DuplicateWarning[]> {
+    const search = new URLSearchParams();
+    if (params.name) search.set('name', params.name);
+    if (params.phone) search.set('phone', params.phone);
+    if (params.excludeCustomerId) search.set('exclude_customer_id', String(params.excludeCustomerId));
+    return r3Request<R3DuplicateWarning[]>(
+      `/api/r3/customers/check-duplicate?${search.toString()}`,
+      accessToken,
+      { signal },
+    );
+  },
+
   createCustomer(
     accessToken: string,
     body: {
@@ -108,6 +153,8 @@ export const r3Api = {
       phone?: string;
       address?: string;
       preferred_language?: R3SupportedLang;
+      whatsapp_opted_in?: boolean;
+      sms_opted_in?: boolean;
     },
     shopContext?: R3ShopContextHeader,
   ): Promise<R3Customer> {
@@ -125,11 +172,34 @@ export const r3Api = {
   getCustomerDetail(
     accessToken: string,
     customerId: number,
-    signal?: AbortSignal,
+    signalOrParams?:
+      | AbortSignal
+      | {
+          txType?: string;
+          dateFrom?: string;
+          dateTo?: string;
+          noteQ?: string;
+          page?: number;
+          pageSize?: number;
+          signal?: AbortSignal;
+        },
   ): Promise<R3CustomerDetail> {
-    return r3Request<R3CustomerDetail>(`/api/r3/customers/${customerId}`, accessToken, {
-      signal,
-    });
+    const isSignal = signalOrParams instanceof AbortSignal;
+    const params = isSignal || !signalOrParams ? {} : signalOrParams;
+    const signal = isSignal ? signalOrParams : params.signal;
+    const search = new URLSearchParams();
+    if (params.txType && params.txType !== 'all') search.set('tx_type', params.txType);
+    if (params.dateFrom) search.set('date_from', params.dateFrom);
+    if (params.dateTo) search.set('date_to', params.dateTo);
+    if (params.noteQ) search.set('note_q', params.noteQ);
+    if (params.page) search.set('page', String(params.page));
+    if (params.pageSize) search.set('page_size', String(params.pageSize));
+    const qs = search.toString();
+    return r3Request<R3CustomerDetail>(
+      `/api/r3/customers/${customerId}${qs ? `?${qs}` : ''}`,
+      accessToken,
+      { signal },
+    );
   },
 
   updateCustomer(
@@ -161,6 +231,21 @@ export const r3Api = {
   ): Promise<R3Customer> {
     return r3Request<R3Customer>(
       `/api/r3/customers/${customerId}/archive`,
+      accessToken,
+      {
+        method: 'POST',
+      },
+      shopContext,
+    );
+  },
+
+  restoreCustomer(
+    accessToken: string,
+    customerId: number,
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3Customer> {
+    return r3Request<R3Customer>(
+      `/api/r3/customers/${customerId}/restore`,
       accessToken,
       {
         method: 'POST',
@@ -251,7 +336,7 @@ export const r3Api = {
 
   parseVoice(
     accessToken: string,
-    body: { transcript: string; language: string },
+    body: { transcript: string; language: string; selected_customer_id?: number },
     signal?: AbortSignal,
     shopContext?: R3ShopContextHeader,
   ): Promise<R3VoiceParseResult> {

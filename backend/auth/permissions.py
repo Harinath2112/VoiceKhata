@@ -12,6 +12,7 @@ PERM_CUSTOMER_VIEW = "customer:view"
 PERM_CUSTOMER_CREATE = "customer:create"
 PERM_CUSTOMER_UPDATE = "customer:update"
 PERM_CUSTOMER_ARCHIVE = "customer:archive"
+PERM_CUSTOMER_RESTORE = "customer:restore"
 PERM_CONSENT_UPDATE = "consent:update"
 PERM_TRANSACTION_VIEW = "transaction:view"
 PERM_TRANSACTION_WRITE = "transaction:write"
@@ -31,6 +32,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             PERM_CUSTOMER_CREATE,
             PERM_CUSTOMER_UPDATE,
             PERM_CUSTOMER_ARCHIVE,
+            PERM_CUSTOMER_RESTORE,
             PERM_CONSENT_UPDATE,
             PERM_TRANSACTION_VIEW,
             PERM_TRANSACTION_WRITE,
