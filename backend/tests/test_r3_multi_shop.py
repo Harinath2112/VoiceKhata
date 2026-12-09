@@ -68,6 +68,14 @@ def _register_shop(client: TestClient, provider: SimulatedDevOtpProvider, *, pho
     return data["access_token"], data["user"]["id"], data["active_shop_id"]
 
 
+def _ctx_headers(token: str, shop_id: int, scv: int = 1) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "X-Shop-Id": str(shop_id),
+        "X-Shop-Context-Version": str(scv),
+    }
+
+
 def test_multi_shop_isolation_empty_shop_and_stale_jwt_override(tmp_path: Path) -> None:
     app, factory, provider = _build_app(tmp_path)
     with TestClient(app) as client_a, TestClient(app) as client_b:
@@ -77,8 +85,8 @@ def test_multi_shop_isolation_empty_shop_and_stale_jwt_override(tmp_path: Path) 
         tok_b, _user_b, shop_b = _register_shop(
             client_b, provider, phone="9876543211", shop_name="Beta Stores"
         )
-        headers_a = {"Authorization": f"Bearer {tok_a}"}
-        headers_b = {"Authorization": f"Bearer {tok_b}"}
+        headers_a = _ctx_headers(tok_a, shop_a, 1)
+        headers_b = _ctx_headers(tok_b, shop_b, 1)
 
         # Newly registered shop starts completely empty
         dash_a = client_a.get("/api/r3/dashboard", headers=headers_a)
@@ -164,8 +172,9 @@ def test_multi_shop_isolation_empty_shop_and_stale_jwt_override(tmp_path: Path) 
 
         # Even if user_a replays the OLD tok_a (which has JWT claim shop_id=shop_a),
         # server-side auth_sessions.active_shop_id is shop_b, so Shop A customer is 404 and Shop B customer is 200!
-        assert client_a.get(f"/api/r3/customers/{cid_a}", headers=headers_a).status_code == 404
-        assert client_a.get(f"/api/r3/customers/{cid_b}", headers=headers_a).status_code == 200
+        old_jwt_only = {"Authorization": f"Bearer {tok_a}"}
+        assert client_a.get(f"/api/r3/customers/{cid_a}", headers=old_jwt_only).status_code == 404
+        assert client_a.get(f"/api/r3/customers/{cid_b}", headers=old_jwt_only).status_code == 200
 
 
 def test_confirmation_binding_shop_switch_idempotency_overpayment_and_concurrency(
@@ -176,7 +185,7 @@ def test_confirmation_binding_shop_switch_idempotency_overpayment_and_concurrenc
         tok_a, user_a, shop_a = _register_shop(
             client, provider, phone="9876543220", shop_name="Shop One"
         )
-        headers = {"Authorization": f"Bearer {tok_a}"}
+        headers = _ctx_headers(tok_a, shop_a, 1)
 
         # Create a second shop for user_a so we can switch A -> B -> A
         with factory() as s:
@@ -243,7 +252,11 @@ def test_confirmation_binding_shop_switch_idempotency_overpayment_and_concurrenc
         assert client.post("/api/auth/select-shop", headers=headers, json={"shop_id": shop_b_id}).status_code == 200
         sel_back = client.post("/api/auth/select-shop", headers=headers, json={"shop_id": shop_a})
         assert sel_back.status_code == 200
-        headers = {"Authorization": f"Bearer {sel_back.json()['access_token']}"}
+        headers = _ctx_headers(
+            sel_back.json()["access_token"],
+            shop_a,
+            sel_back.json()["shop_context_version"],
+        )
 
         stale_confirm = client.post(
             "/api/r3/transactions",
@@ -365,7 +378,7 @@ def test_voice_reminders_consents_archive_and_role_settings(tmp_path: Path) -> N
         tok_owner, _uid, shop_id = _register_shop(
             client_owner, provider, phone="9876543230", shop_name="Lakshmi Mart"
         )
-        headers_owner = {"Authorization": f"Bearer {tok_owner}"}
+        headers_owner = _ctx_headers(tok_owner, shop_id, 1)
 
         # Register employee user and add EMPLOYEE membership to shop_id
         tok_emp, emp_uid, _emp_shop = _register_shop(
@@ -388,7 +401,11 @@ def test_voice_reminders_consents_archive_and_role_settings(tmp_path: Path) -> N
             headers={"Authorization": f"Bearer {tok_emp}"},
             json={"shop_id": shop_id},
         )
-        headers_emp = {"Authorization": f"Bearer {sel_emp.json()['access_token']}"}
+        headers_emp = _ctx_headers(
+            sel_emp.json()["access_token"],
+            shop_id,
+            sel_emp.json()["shop_context_version"],
+        )
 
         # Employee can read settings but cannot update them (403)
         assert client_emp.get("/api/r3/settings", headers=headers_emp).status_code == 200
@@ -579,7 +596,7 @@ def test_cancelled_confirmation_creates_no_ledger_record_and_cannot_execute(tmp_
         tok, _uid, _shop_id = _register_shop(
             client, provider, phone="9876543240", shop_name="Cancel Test Shop"
         )
-        headers = {"Authorization": f"Bearer {tok}"}
+        headers = _ctx_headers(tok, _shop_id, 1)
 
         cust = client.post(
             "/api/r3/customers",
@@ -652,7 +669,7 @@ def test_concurrent_cancel_vs_commit_and_stale_tab_headers(tmp_path: Path) -> No
         tok, uid, shop_a = _register_shop(
             client, provider, phone="9876543250", shop_name="Race Shop A"
         )
-        headers = {"Authorization": f"Bearer {tok}"}
+        headers = _ctx_headers(tok, shop_a, 1)
 
         with factory() as s:
             shop_b = Shop(name="Race Shop B", status="ACTIVE", created_at=utc_now())
@@ -734,4 +751,112 @@ def test_concurrent_cancel_vs_commit_and_stale_tab_headers(tmp_path: Path) -> No
             json={"name": "Wrong Shop Customer"},
         )
         assert stale_create.status_code == 409
-        assert client.get("/api/r3/customers", headers=headers).json() == []
+        assert client.get("/api/r3/customers", headers={"Authorization": f"Bearer {sel.json()['access_token']}"}).json() == []
+
+
+def test_missing_context_headers_stale_ab_switch_and_concurrent_shop_switch(
+    tmp_path: Path,
+) -> None:
+    app, factory, provider = _build_app(tmp_path)
+    with TestClient(app) as client:
+        tok, uid, shop_a = _register_shop(
+            client, provider, phone="9876543260", shop_name="Ctx Shop A"
+        )
+        headers_a_v1 = _ctx_headers(tok, shop_a, 1)
+
+        with factory() as s:
+            shop_b = Shop(name="Ctx Shop B", status="ACTIVE", created_at=utc_now())
+            s.add(shop_b)
+            s.flush()
+            s.add(
+                ShopMembership(
+                    shop_id=shop_b.id,
+                    user_id=uid,
+                    role="OWNER",
+                    status="ACTIVE",
+                    created_at=utc_now(),
+                )
+            )
+            s.commit()
+            shop_b_id = shop_b.id
+
+        # Missing X-Shop-Id / X-Shop-Context-Version on mutations rejected (400)
+        assert (
+            client.post(
+                "/api/r3/customers",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={"name": "Missing Both"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/r3/customers",
+                headers={"Authorization": f"Bearer {tok}", "X-Shop-Id": str(shop_a)},
+                json={"name": "Missing Version"},
+            ).status_code
+            == 400
+        )
+
+        cid = client.post(
+            "/api/r3/customers",
+            headers=headers_a_v1,
+            json={"name": "Ctx Customer", "phone": "9876577777"},
+        ).json()["id"]
+
+        # Switch A -> B -> A: old v1 context header on A must be rejected with 409
+        assert client.post("/api/auth/select-shop", headers={"Authorization": f"Bearer {tok}"}, json={"shop_id": shop_b_id}).status_code == 200
+        sel_back = client.post("/api/auth/select-shop", headers={"Authorization": f"Bearer {tok}"}, json={"shop_id": shop_a})
+        assert sel_back.status_code == 200
+        scv_now = sel_back.json()["shop_context_version"]
+        assert scv_now == 3
+
+        assert (
+            client.post(
+                "/api/r3/transactions/preview",
+                headers=headers_a_v1,
+                json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": 100},
+            ).status_code
+            == 409
+        )
+
+        # Fresh preview at v3, then race select_shop(shop_b) vs commit_transaction(shop_a)
+        headers_a_v3 = _ctx_headers(sel_back.json()["access_token"], shop_a, scv_now)
+        prev = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a_v3,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": 150},
+        ).json()
+
+        def _switch_to_b():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/auth/select-shop",
+                    headers={"Authorization": f"Bearer {sel_back.json()['access_token']}"},
+                    json={"shop_id": shop_b_id},
+                )
+
+        def _commit_on_a():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/transactions",
+                    headers=headers_a_v3,
+                    json={
+                        "customer_id": cid,
+                        "tx_type": "CREDIT",
+                        "amount_paise": 15000,
+                        "client_tx_id": prev["client_tx_id"],
+                        "confirmation_token": prev["confirmation_token"],
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fs = pool.submit(_switch_to_b)
+            fc = pool.submit(_commit_on_a)
+            rs = fs.result()
+            rc = fc.result()
+
+        assert rs.status_code == 200
+        assert rc.status_code in (201, 409)
+        # Never creates anything in shop_b
+        assert client.get("/api/r3/customers", headers={"Authorization": f"Bearer {rs.json()['access_token']}"}).json() == []

@@ -187,9 +187,12 @@ test('r3Api uses /api/r3/* endpoints with Bearer token and protects against stal
     await r3Api.cancelTransaction(
       'token-123',
       { client_tx_id: 'tx-123', confirmation_token: 'signed.tok' },
-      { shopId: 2 },
+      { shopId: 2, shopContextVersion: 3 },
     );
     assert.equal(calls[2].url, '/api/r3/transactions/cancel');
+    const cancelHeaders = calls[2].init?.headers as Headers;
+    assert.equal(cancelHeaders.get('X-Shop-Id'), '2');
+    assert.equal(cancelHeaders.get('X-Shop-Context-Version'), '3');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -322,9 +325,12 @@ test('r3Api uses /api/r3/* endpoints with Bearer token and protects against stal
     await r3Api.cancelTransaction(
       'token-123',
       { client_tx_id: 'tx-123', confirmation_token: 'signed.tok' },
-      { shopId: 2 },
+      { shopId: 2, shopContextVersion: 3 },
     );
     assert.equal(calls[2].url, '/api/r3/transactions/cancel');
+    const cancelHeaders = calls[2].init?.headers as Headers;
+    assert.equal(cancelHeaders.get('X-Shop-Id'), '2');
+    assert.equal(cancelHeaders.get('X-Shop-Context-Version'), '3');
   } finally {
     globalThis.fetch = origFetch;
   }

@@ -278,7 +278,12 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         tok_a = v1.json()["access_token"]
         user_a = v1.json()["user"]["id"]
         shop_a = v1.json()["active_shop_id"]
-        headers_a = {"Authorization": f"Bearer {tok_a}"}
+        scv_a = v1.json().get("shop_context_version", 1)
+        headers_a = {
+            "Authorization": f"Bearer {tok_a}",
+            "X-Shop-Id": str(shop_a),
+            "X-Shop-Context-Version": str(scv_a),
+        }
 
         r2 = client_b.post(
             "/api/auth/register/request-otp",
@@ -303,7 +308,23 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         )
         assert v2.status_code in (200, 201)
         tok_b = v2.json()["access_token"]
-        headers_b = {"Authorization": f"Bearer {tok_b}"}
+        shop_b_own = v2.json()["active_shop_id"]
+        scv_b = v2.json().get("shop_context_version", 1)
+        headers_b = {
+            "Authorization": f"Bearer {tok_b}",
+            "X-Shop-Id": str(shop_b_own),
+            "X-Shop-Context-Version": str(scv_b),
+        }
+
+        # Missing context headers on mutation rejected
+        assert (
+            client_a.post(
+                "/api/r3/customers",
+                headers={"Authorization": f"Bearer {tok_a}"},
+                json={"name": "No Headers"},
+            ).status_code
+            == 400
+        )
 
         # Create customer in Shop A & verify Shop B gets 404
         c_a = client_a.post(
@@ -340,7 +361,12 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert client_a.post("/api/auth/select-shop", headers=headers_a, json={"shop_id": shop_b_id}).status_code == 200
         sel_back = client_a.post("/api/auth/select-shop", headers=headers_a, json={"shop_id": shop_a})
         assert sel_back.status_code == 200
-        headers_a = {"Authorization": f"Bearer {sel_back.json()['access_token']}"}
+        scv_a = sel_back.json().get("shop_context_version", 3)
+        headers_a = {
+            "Authorization": f"Bearer {sel_back.json()['access_token']}",
+            "X-Shop-Id": str(shop_a),
+            "X-Shop-Context-Version": str(scv_a),
+        }
 
         stale = client_a.post(
             "/api/r3/transactions",

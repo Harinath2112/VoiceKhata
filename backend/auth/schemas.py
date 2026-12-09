@@ -111,6 +111,7 @@ class AuthSessionOut(BaseModel):
     user: UserOut
     shops: list[ShopSummaryOut]
     active_shop_id: Optional[int] = None
+    shop_context_version: int = 1
 
 
 class EmptyShopSummaryOut(BaseModel):

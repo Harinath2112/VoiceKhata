@@ -27,7 +27,7 @@ export class R3ApiError extends Error {
 
 export interface R3ShopContextHeader {
   shopId: number;
-  shopContextVersion?: number;
+  shopContextVersion: number;
 }
 
 export function isMatchingShopContext(

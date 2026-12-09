@@ -178,10 +178,16 @@ def create_app(
         config=resolved_auth,
         session_factory=r3_session_factory,
     )
+    get_current_shop_mutation = make_current_shop_dependency(
+        config=resolved_auth,
+        session_factory=r3_session_factory,
+        require_context_headers=True,
+    )
     app.include_router(
         create_r3_business_router(
             service=r3_business_service,
             get_current_shop=get_current_shop,
+            get_current_shop_mutation=get_current_shop_mutation,
         )
     )
 

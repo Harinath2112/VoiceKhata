@@ -17,7 +17,15 @@ import { R3SettingsTab } from '../r3/R3SettingsTab';
 import { R3VoiceTab } from '../r3/R3VoiceTab';
 
 export function AuthenticatedHomeView() {
-  const { accessToken, user, shops, activeShop, logout, selectShop } = useAuth();
+  const {
+    accessToken,
+    user,
+    shops,
+    activeShop,
+    shopContextVersion,
+    logout,
+    selectShop,
+  } = useAuth();
   const [activeTab, setActiveTab] = useState<R3Tab>('dashboard');
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(null);
   const [summary, setSummary] = useState<R3DashboardSummary | null>(null);
@@ -180,6 +188,7 @@ export function AuthenticatedHomeView() {
           <R3VoiceTab
             accessToken={accessToken}
             shopId={activeShop.id}
+            shopContextVersion={shopContextVersion}
             shopName={activeShop.name}
             defaultLanguage={activeShop.default_language}
             onDataChanged={() => void loadDashboard()}
@@ -190,19 +199,25 @@ export function AuthenticatedHomeView() {
           <R3CustomersTab
             accessToken={accessToken}
             shopId={activeShop.id}
+            shopContextVersion={shopContextVersion}
             initialCustomerId={selectedCustomerId}
             onDataChanged={() => void loadDashboard()}
           />
         )}
 
         {activeTab === 'reminders' && (
-          <R3RemindersTab accessToken={accessToken} shopId={activeShop.id} />
+          <R3RemindersTab
+            accessToken={accessToken}
+            shopId={activeShop.id}
+            shopContextVersion={shopContextVersion}
+          />
         )}
 
         {activeTab === 'settings' && (
           <R3SettingsTab
             accessToken={accessToken}
             shopId={activeShop.id}
+            shopContextVersion={shopContextVersion}
             onShopUpdated={() => {
               void loadDashboard();
               void selectShop(activeShop.id);

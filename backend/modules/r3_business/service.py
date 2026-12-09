@@ -757,21 +757,17 @@ class R3BusinessService:
             if dialect_name == "sqlite":
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
-            # Acquire customer row lock first on PostgreSQL so commit and cancel serialize
-            stmt = select(Customer).where(
-                Customer.id == payload.customer_id,
-                Customer.shop_id == ctx.shop_id,
-            )
+            # Lock order: AuthSession -> Customer (coordinated with select_shop/logout)
+            sess_stmt = select(AuthSession).where(AuthSession.id == ctx.session_id)
             if dialect_name == "postgresql":
-                stmt = stmt.with_for_update()
-            customer = session.scalar(stmt)
-
-            # Revalidate live session, user, shop, and membership state inside transaction lock
-            auth_sess = session.get(AuthSession, ctx.session_id)
+                sess_stmt = sess_stmt.with_for_update()
+            auth_sess = session.scalar(sess_stmt)
+            now = utc_now()
             if (
                 auth_sess is None
                 or auth_sess.user_id != ctx.user_id
                 or auth_sess.revoked_at is not None
+                or _ensure_utc(auth_sess.expires_at) <= now
                 or auth_sess.active_shop_id != ctx.shop_id
                 or (auth_sess.shop_context_version or 1) != ctx.shop_context_version
             ):
@@ -779,6 +775,14 @@ class R3BusinessService:
                     "Confirmation is no longer valid for the current shop or session.",
                     status_code=409,
                 )
+
+            stmt = select(Customer).where(
+                Customer.id == payload.customer_id,
+                Customer.shop_id == ctx.shop_id,
+            )
+            if dialect_name == "postgresql":
+                stmt = stmt.with_for_update()
+            customer = session.scalar(stmt)
 
             live_user = session.get(User, ctx.user_id)
             live_shop = session.get(Shop, ctx.shop_id)
@@ -924,6 +928,47 @@ class R3BusinessService:
             if dialect_name == "sqlite":
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
+            # Lock order: AuthSession -> Customer (coordinated with select_shop/logout)
+            sess_stmt = select(AuthSession).where(AuthSession.id == ctx.session_id)
+            if dialect_name == "postgresql":
+                sess_stmt = sess_stmt.with_for_update()
+            auth_sess = session.scalar(sess_stmt)
+            now = utc_now()
+            if (
+                auth_sess is None
+                or auth_sess.user_id != ctx.user_id
+                or auth_sess.revoked_at is not None
+                or _ensure_utc(auth_sess.expires_at) <= now
+                or auth_sess.active_shop_id != ctx.shop_id
+                or (auth_sess.shop_context_version or 1) != ctx.shop_context_version
+            ):
+                raise R3BusinessError(
+                    "Confirmation is no longer valid for the current shop or session.",
+                    status_code=409,
+                )
+
+            live_user = session.get(User, ctx.user_id)
+            live_shop = session.get(Shop, ctx.shop_id)
+            live_membership = session.scalar(
+                select(ShopMembership).where(
+                    ShopMembership.user_id == ctx.user_id,
+                    ShopMembership.shop_id == ctx.shop_id,
+                    ShopMembership.status == "ACTIVE",
+                )
+            )
+            if (
+                live_user is None
+                or live_user.status != "ACTIVE"
+                or not live_user.is_verified
+                or live_shop is None
+                or live_shop.status != "ACTIVE"
+                or live_membership is None
+            ):
+                raise R3BusinessError(
+                    "User, shop, or membership is no longer active.",
+                    status_code=403,
+                )
+
             stmt = select(Customer).where(
                 Customer.id == token_data.customer_id,
                 Customer.shop_id == ctx.shop_id,
@@ -933,19 +978,6 @@ class R3BusinessService:
             customer = session.scalar(stmt)
             if customer is None:
                 raise R3BusinessError("Customer not found.", status_code=404)
-
-            auth_sess = session.get(AuthSession, ctx.session_id)
-            if (
-                auth_sess is None
-                or auth_sess.user_id != ctx.user_id
-                or auth_sess.revoked_at is not None
-                or auth_sess.active_shop_id != ctx.shop_id
-                or (auth_sess.shop_context_version or 1) != ctx.shop_context_version
-            ):
-                raise R3BusinessError(
-                    "Confirmation is no longer valid for the current shop or session.",
-                    status_code=409,
-                )
 
             existing_tx = session.scalar(
                 select(LedgerTransaction).where(

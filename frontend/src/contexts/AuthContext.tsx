@@ -16,6 +16,7 @@ interface AuthContextValue {
   shops: ShopSummaryOut[];
   activeShopId: number | null;
   activeShop: ShopSummaryOut | null;
+  shopContextVersion: number;
   isRestoring: boolean;
   isAuthenticated: boolean;
   applySession: (session: AuthSessionOut) => void;
@@ -32,6 +33,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UserOut | null>(null);
   const [shops, setShops] = useState<ShopSummaryOut[]>([]);
   const [activeShopId, setActiveShopId] = useState<number | null>(null);
+  const [shopContextVersion, setShopContextVersion] = useState<number>(1);
   const [isRestoring, setIsRestoring] = useState<boolean>(true);
   const epochRef = useRef<number>(0);
   const channelRef = useRef<BroadcastChannel | null>(null);
@@ -42,6 +44,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(session.user);
     setShops(session.shops);
     setActiveShopId(session.active_shop_id);
+    setShopContextVersion(session.shop_context_version ?? 1);
   }, []);
 
   const clearSession = useCallback(() => {
@@ -50,6 +53,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null);
     setShops([]);
     setActiveShopId(null);
+    setShopContextVersion(1);
   }, []);
 
   useEffect(() => {
@@ -119,6 +123,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         shops,
         activeShopId,
         activeShop,
+        shopContextVersion,
         isRestoring,
         isAuthenticated: Boolean(accessToken && user),
         applySession,

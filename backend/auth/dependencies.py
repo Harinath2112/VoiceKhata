@@ -148,6 +148,7 @@ def make_current_shop_dependency(
     *,
     config: AuthConfig,
     session_factory: sessionmaker[Session],
+    require_context_headers: bool = False,
 ):
     """Derive active shop solely from server-side session state, membership, and shop status."""
 
@@ -232,13 +233,18 @@ def make_current_shop_dependency(
                     detail="You do not have active access to this shop.",
                 )
             current_scv = auth_sess.shop_context_version or 1
+            if require_context_headers and (x_shop_id is None or x_shop_context_version is None):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="X-Shop-Id and X-Shop-Context-Version headers are required for mutations.",
+                )
             if x_shop_id is not None:
                 try:
                     expected_shop = int(x_shop_id)
                 except ValueError as exc:
                     raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail="Invalid shop context header.",
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Invalid X-Shop-Id header.",
                     ) from exc
                 if expected_shop != shop.id:
                     raise HTTPException(
@@ -250,8 +256,8 @@ def make_current_shop_dependency(
                     expected_scv = int(x_shop_context_version)
                 except ValueError as exc:
                     raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail="Invalid shop context version header.",
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Invalid X-Shop-Context-Version header.",
                     ) from exc
                 if expected_scv != current_scv:
                     raise HTTPException(

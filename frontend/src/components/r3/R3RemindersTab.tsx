@@ -11,9 +11,10 @@ import type {
 interface Props {
   accessToken: string;
   shopId: number;
+  shopContextVersion: number;
 }
 
-export function R3RemindersTab({ accessToken, shopId }: Props) {
+export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Props) {
   const [channel, setChannel] = useState<R3ChannelKind>('WHATSAPP');
   const [previews, setPreviews] = useState<R3ReminderPreviewItem[]>([]);
   const [logs, setLogs] = useState<R3ReminderLog[]>([]);
@@ -55,7 +56,11 @@ export function R3RemindersTab({ accessToken, shopId }: Props) {
     setSending(true);
     setError(null);
     try {
-      const res = await r3Api.dispatchReminders(accessToken, { channel }, { shopId });
+      const res = await r3Api.dispatchReminders(
+        accessToken,
+        { channel },
+        { shopId, shopContextVersion },
+      );
       if (res.shop_id === shopId) {
         setDispatchResult(res);
         await loadData();

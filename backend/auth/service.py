@@ -207,6 +207,7 @@ class AuthService:
             family_id=resolved_family,
             parent_session_id=parent_session_id,
             active_shop_id=active_shop_id,
+            shop_context_version=1,
             expires_at=now + timedelta(seconds=self.config.refresh_token_ttl_seconds),
             created_at=now,
             last_used_at=now,
@@ -231,6 +232,7 @@ class AuthService:
             user=self._build_user_out(user),
             shops=shops,
             active_shop_id=active_shop_id,
+            shop_context_version=auth_sess.shop_context_version,
         )
         return out, refresh_token
 
@@ -655,9 +657,13 @@ class AuthService:
         now = self._now()
         session = self.session_factory()
         try:
-            auth_sess = session.scalar(
-                select(AuthSession).where(AuthSession.refresh_token_digest == digest)
-            )
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            stmt = select(AuthSession).where(AuthSession.refresh_token_digest == digest)
+            if dialect_name == "postgresql":
+                stmt = stmt.with_for_update()
+            auth_sess = session.scalar(stmt)
             if auth_sess is not None and auth_sess.revoked_at is None:
                 auth_sess.revoked_at = now
                 self._log_audit(
@@ -687,6 +693,17 @@ class AuthService:
     ) -> AuthSessionOut:
         session = self.session_factory()
         try:
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+            sess_stmt = select(AuthSession).where(AuthSession.id == session_id)
+            if dialect_name == "postgresql":
+                sess_stmt = sess_stmt.with_for_update()
+            auth_sess = session.scalar(sess_stmt)
+            if auth_sess is None or auth_sess.revoked_at is not None or auth_sess.user_id != user_id:
+                raise AuthServiceError("Session has been revoked.", status_code=401)
+
             user = session.get(User, user_id)
             if user is None or user.status != "ACTIVE":
                 raise AuthServiceError("User not found or disabled.", status_code=401)
@@ -704,10 +721,6 @@ class AuthService:
             shop = session.get(Shop, shop_id)
             if shop is None or shop.status != "ACTIVE":
                 raise AuthServiceError("Shop is inactive or unavailable.", status_code=403)
-
-            auth_sess = session.get(AuthSession, session_id)
-            if auth_sess is None or auth_sess.revoked_at is not None or auth_sess.user_id != user_id:
-                raise AuthServiceError("Session has been revoked.", status_code=401)
 
             auth_sess.active_shop_id = shop_id
             auth_sess.shop_context_version = (auth_sess.shop_context_version or 1) + 1
@@ -738,6 +751,7 @@ class AuthService:
                 user=self._build_user_out(user),
                 shops=shops,
                 active_shop_id=shop_id,
+                shop_context_version=auth_sess.shop_context_version,
             )
         except Exception:
             session.rollback()

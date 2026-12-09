@@ -19,6 +19,7 @@ import type {
 interface Props {
   accessToken: string;
   shopId: number;
+  shopContextVersion: number;
   initialCustomerId?: number | null;
   onDataChanged: () => void;
 }
@@ -26,6 +27,7 @@ interface Props {
 export function R3CustomersTab({
   accessToken,
   shopId,
+  shopContextVersion,
   initialCustomerId = null,
   onDataChanged,
 }: Props) {
@@ -128,7 +130,7 @@ export function R3CustomersTab({
           address: newAddress,
           preferred_language: newLang,
         },
-        { shopId },
+        { shopId, shopContextVersion },
       );
       setNewName('');
       setNewPhone('');
@@ -165,7 +167,7 @@ export function R3CustomersTab({
           note: txNote,
           source: 'MANUAL',
         },
-        { shopId },
+        { shopId, shopContextVersion },
       );
       if (res.shop_id === shopId) {
         setPreview(res);
@@ -193,7 +195,7 @@ export function R3CustomersTab({
           client_tx_id: preview.client_tx_id,
           confirmation_token: preview.confirmation_token,
         },
-        { shopId },
+        { shopId, shopContextVersion },
       );
       setPreview(null);
       setAmountRupees('');
@@ -221,7 +223,7 @@ export function R3CustomersTab({
         {
           [channel]: nextValue,
         },
-        { shopId },
+        { shopId, shopContextVersion },
       );
       await Promise.all([loadDetail(detail.customer.id), loadCustomers()]);
     } catch (err) {
@@ -233,7 +235,10 @@ export function R3CustomersTab({
     if (!detail) return;
     setError(null);
     try {
-      await r3Api.archiveCustomer(accessToken, detail.customer.id, { shopId });
+      await r3Api.archiveCustomer(accessToken, detail.customer.id, {
+        shopId,
+        shopContextVersion,
+      });
       setPreview(null);
       await Promise.all([loadDetail(detail.customer.id), loadCustomers()]);
       onDataChanged();
@@ -557,7 +562,7 @@ export function R3CustomersTab({
                                   client_tx_id: preview.client_tx_id,
                                   confirmation_token: preview.confirmation_token,
                                 },
-                                { shopId },
+                                { shopId, shopContextVersion },
                               );
                               if (res.cancelled) {
                                 setPreview(null);

@@ -49,6 +49,7 @@ export interface AuthSessionOut {
   user: UserOut;
   shops: ShopSummaryOut[];
   active_shop_id: number | null;
+  shop_context_version?: number;
 }
 
 export interface EmptyShopSummaryOut {

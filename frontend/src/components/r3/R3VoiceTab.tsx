@@ -12,6 +12,7 @@ import type { R3Transaction, R3TxKind, R3VoiceParseResult } from '../../types/r3
 interface Props {
   accessToken: string;
   shopId: number;
+  shopContextVersion: number;
   shopName: string;
   defaultLanguage: string;
   onDataChanged: () => void;
@@ -20,6 +21,7 @@ interface Props {
 export function R3VoiceTab({
   accessToken,
   shopId,
+  shopContextVersion,
   shopName,
   defaultLanguage,
   onDataChanged,
@@ -74,7 +76,7 @@ export function R3VoiceTab({
         accessToken,
         { transcript: clean, language },
         controller.signal,
-        { shopId },
+        { shopId, shopContextVersion },
       );
       if (controller.signal.aborted || res.shop_id !== shopId) return;
       setResult(res);
@@ -151,7 +153,7 @@ export function R3VoiceTab({
           client_tx_id: result.client_tx_id,
           confirmation_token: result.confirmation_token,
         },
-        { shopId },
+        { shopId, shopContextVersion },
       );
       setCommittedTx(tx);
       setResult(null);
@@ -275,7 +277,7 @@ export function R3VoiceTab({
                           client_tx_id: result.client_tx_id,
                           confirmation_token: result.confirmation_token,
                         },
-                        { shopId },
+                        { shopId, shopContextVersion },
                       );
                       if (res.cancelled) {
                         setResult({

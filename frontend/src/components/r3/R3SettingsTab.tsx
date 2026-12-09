@@ -6,10 +6,16 @@ import type { R3ShopSettings, R3SupportedLang } from '../../types/r3';
 interface Props {
   accessToken: string;
   shopId: number;
+  shopContextVersion: number;
   onShopUpdated: () => void;
 }
 
-export function R3SettingsTab({ accessToken, shopId, onShopUpdated }: Props) {
+export function R3SettingsTab({
+  accessToken,
+  shopId,
+  shopContextVersion,
+  onShopUpdated,
+}: Props) {
   const [settings, setSettings] = useState<R3ShopSettings | null>(null);
   const [name, setName] = useState('');
   const [location, setLocation] = useState('');
@@ -57,7 +63,7 @@ export function R3SettingsTab({ accessToken, shopId, onShopUpdated }: Props) {
           default_language: defaultLanguage,
           timezone,
         },
-        { shopId },
+        { shopId, shopContextVersion },
       );
       setSettings(updated);
       setMessage('Shop settings saved.');

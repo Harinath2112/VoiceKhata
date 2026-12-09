@@ -38,7 +38,9 @@ def create_r3_business_router(
     *,
     service: R3BusinessService,
     get_current_shop,
+    get_current_shop_mutation=None,
 ) -> APIRouter:
+    mutation_dep = get_current_shop_mutation or get_current_shop
     router = APIRouter(prefix="/api/r3", tags=["r3-business"])
 
     @router.get("/dashboard", response_model=R3DashboardSummaryOut)
@@ -69,7 +71,7 @@ def create_r3_business_router(
     )
     def create_customer(
         payload: R3CustomerCreate,
-        ctx: ShopContext = Depends(get_current_shop),
+        ctx: ShopContext = Depends(mutation_dep),
     ) -> R3CustomerOut:
         try:
             return service.create_customer(ctx, payload)
@@ -90,7 +92,7 @@ def create_r3_business_router(
     def update_customer(
         customer_id: int,
         payload: R3CustomerUpdate,
-        ctx: ShopContext = Depends(get_current_shop),
+        ctx: ShopContext = Depends(mutation_dep),
     ) -> R3CustomerOut:
         try:
             return service.update_customer(ctx, customer_id, payload)
@@ -100,7 +102,7 @@ def create_r3_business_router(
     @router.post("/customers/{customer_id}/archive", response_model=R3CustomerOut)
     def archive_customer(
         customer_id: int,
-        ctx: ShopContext = Depends(get_current_shop),
+        ctx: ShopContext = Depends(mutation_dep),
     ) -> R3CustomerOut:
         try:
             return service.archive_customer(ctx, customer_id)
@@ -111,7 +113,7 @@ def create_r3_business_router(
     def update_consents(
         customer_id: int,
         payload: R3ConsentUpdate,
-        ctx: ShopContext = Depends(get_current_shop),
+        ctx: ShopContext = Depends(mutation_dep),
     ) -> R3CustomerOut:
         try:
             return service.update_consents(ctx, customer_id, payload)
@@ -132,7 +134,7 @@ def create_r3_business_router(
     @router.post("/transactions/preview", response_model=R3TransactionPreviewOut)
     def preview_transaction(
         payload: R3TransactionPreviewRequest,
-        ctx: ShopContext = Depends(get_current_shop),
+        ctx: ShopContext = Depends(mutation_dep),
     ) -> R3TransactionPreviewOut:
         try:
             return service.preview_transaction(ctx, payload)
@@ -146,7 +148,7 @@ def create_r3_business_router(
     )
     def commit_transaction(
         payload: R3TransactionCommitRequest,
-        ctx: ShopContext = Depends(get_current_shop),
+        ctx: ShopContext = Depends(mutation_dep),
     ) -> JSONResponse | R3TransactionOut:
         try:
             result = service.commit_transaction(ctx, payload)
@@ -162,7 +164,7 @@ def create_r3_business_router(
     @router.post("/transactions/cancel", response_model=R3TransactionCancelOut)
     def cancel_transaction(
         payload: R3TransactionCancelRequest,
-        ctx: ShopContext = Depends(get_current_shop),
+        ctx: ShopContext = Depends(mutation_dep),
     ) -> R3TransactionCancelOut:
         try:
             return service.cancel_transaction(ctx, payload)
@@ -172,7 +174,7 @@ def create_r3_business_router(
     @router.post("/voice/parse", response_model=R3VoiceParseOut)
     def parse_voice(
         payload: R3VoiceParseRequest,
-        ctx: ShopContext = Depends(get_current_shop),
+        ctx: ShopContext = Depends(mutation_dep),
     ) -> R3VoiceParseOut:
         try:
             return service.parse_voice(ctx, payload)
@@ -191,7 +193,7 @@ def create_r3_business_router(
     @router.post("/reminders/dispatch", response_model=R3ReminderDispatchOut)
     def dispatch_reminders(
         payload: R3ReminderDispatchRequest,
-        ctx: ShopContext = Depends(get_current_shop),
+        ctx: ShopContext = Depends(mutation_dep),
     ) -> R3ReminderDispatchOut:
         try:
             return service.dispatch_reminders(ctx, payload)
@@ -215,7 +217,7 @@ def create_r3_business_router(
     @router.patch("/settings", response_model=R3ShopSettingsOut)
     def update_settings(
         payload: R3ShopSettingsUpdate,
-        ctx: ShopContext = Depends(get_current_shop),
+        ctx: ShopContext = Depends(mutation_dep),
     ) -> R3ShopSettingsOut:
         try:
             return service.update_settings(ctx, payload)
