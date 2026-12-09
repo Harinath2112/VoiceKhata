@@ -143,6 +143,24 @@ export const authApi = {
     });
   },
 
+  requestJoinOtp(phone: string): Promise<OtpRequestOut> {
+    return authRequest<OtpRequestOut>('/api/auth/join/request-otp', {
+      method: 'POST',
+      body: JSON.stringify({ phone }),
+    });
+  },
+
+  verifyJoinOtp(payload: {
+    challenge_id: number;
+    phone: string;
+    otp: string;
+  }): Promise<AuthSessionOut> {
+    return authRequest<AuthSessionOut>('/api/auth/join/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   refreshSession(): Promise<AuthSessionOut> {
     if (!inflightRefreshPromise) {
       inflightRefreshPromise = runLockedRefresh().finally(() => {

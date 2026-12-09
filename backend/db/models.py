@@ -76,7 +76,10 @@ class OtpChallenge(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
     __table_args__ = (
-        CheckConstraint("purpose IN ('REGISTER', 'LOGIN', 'RECOVERY')", name="ck_otp_purpose"),
+        CheckConstraint(
+            "purpose IN ('REGISTER', 'LOGIN', 'RECOVERY', 'JOIN_INVITE')",
+            name="ck_otp_purpose",
+        ),
         CheckConstraint("failed_attempts >= 0", name="ck_otp_failed_attempts"),
         Index("ix_otp_challenges_phone_created", "phone", "created_at"),
     )
@@ -377,4 +380,47 @@ class AuditEvent(Base):
 
     __table_args__ = (
         Index("ix_audit_events_shop_created", "shop_id", "created_at"),
+    )
+
+
+class EmployeeInvitation(Base):
+    __tablename__ = "employee_invitations"
+
+    id: Mapped[int] = mapped_column(PKBigInt, primary_key=True, autoincrement=True)
+    shop_id: Mapped[int] = mapped_column(
+        PKBigInt, ForeignKey("shops.id", ondelete="RESTRICT"), nullable=False
+    )
+    invited_phone: Mapped[str] = mapped_column(String(20), nullable=False)
+    employee_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    intended_role: Mapped[str] = mapped_column(String(20), nullable=False, default="EMPLOYEE")
+    invited_by_user_id: Mapped[int] = mapped_column(
+        PKBigInt, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    accepted_by_user_id: Mapped[Optional[int]] = mapped_column(
+        PKBigInt, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    __table_args__ = (
+        CheckConstraint("intended_role IN ('EMPLOYEE')", name="ck_emp_invitations_role"),
+        CheckConstraint(
+            "status IN ('PENDING', 'ACCEPTED', 'EXPIRED', 'REVOKED')",
+            name="ck_emp_invitations_status",
+        ),
+        Index(
+            "uq_emp_invitations_pending_shop_phone",
+            "shop_id",
+            "invited_phone",
+            unique=True,
+            sqlite_where=text("status = 'PENDING'"),
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+        Index("ix_emp_invitations_phone_status", "invited_phone", "status"),
     )

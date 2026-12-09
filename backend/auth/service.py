@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from backend.db.models import (
     AuditEvent,
     AuthSession,
+    EmployeeInvitation,
     OtpChallenge,
     Shop,
     ShopMembership,
@@ -27,6 +28,8 @@ from .config import AuthConfig
 from .otp_provider import OtpDeliveryProvider
 from .schemas import (
     AuthSessionOut,
+    JoinRequestOtpIn,
+    JoinVerifyOtpIn,
     LoginRequestOtpIn,
     LoginVerifyOtpIn,
     OtpRequestOut,
@@ -546,6 +549,147 @@ class AuthService:
             self._log_audit(
                 session,
                 action="LOGIN_SUCCESS",
+                entity_type="user",
+                entity_id=str(user.id),
+                shop_id=active_shop_id,
+                actor_user_id=user.id,
+            )
+            session.commit()
+            return out, refresh_token
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def request_join_otp(
+        self, payload: JoinRequestOtpIn, *, client_ip: str = "127.0.0.1"
+    ) -> OtpRequestOut:
+        self._check_and_record_rate_limit(phone=payload.phone, client_ip=client_ip)
+        now = self._now()
+        session = self.session_factory()
+        try:
+            pending_inv = session.scalar(
+                select(EmployeeInvitation)
+                .where(
+                    EmployeeInvitation.invited_phone == payload.phone,
+                    EmployeeInvitation.status == "PENDING",
+                    EmployeeInvitation.expires_at > now,
+                )
+                .order_by(EmployeeInvitation.created_at.desc(), EmployeeInvitation.id.desc())
+                .limit(1)
+            )
+            if pending_inv is None:
+                raise AuthServiceError(
+                    "No active shop invitation found for this mobile number.",
+                    status_code=404,
+                )
+
+            self._enforce_resend_cooldown(session, phone=payload.phone, purpose="JOIN_INVITE")
+            self._invalidate_previous_challenges(session, phone=payload.phone, purpose="JOIN_INVITE")
+
+            otp = generate_otp_code()
+            digest = compute_otp_digest(
+                secret=self.config.otp_secret,
+                phone=payload.phone,
+                purpose="JOIN_INVITE",
+                otp=otp,
+            )
+            challenge = OtpChallenge(
+                phone=payload.phone,
+                otp_digest=digest,
+                purpose="JOIN_INVITE",
+                payload_json=None,
+                expires_at=now + timedelta(seconds=self.config.otp_ttl_seconds),
+                failed_attempts=0,
+                created_at=now,
+            )
+            session.add(challenge)
+            session.flush()
+
+            delivery = self.otp_provider.send_otp(
+                phone=payload.phone, otp=otp, purpose="JOIN_INVITE"
+            )
+            session.commit()
+
+            return OtpRequestOut(
+                challenge_id=challenge.id,
+                masked_phone=mask_indian_mobile(payload.phone),
+                expires_in_seconds=self.config.otp_ttl_seconds,
+                resend_cooldown_seconds=self.config.otp_resend_cooldown_seconds,
+                is_simulated=delivery.is_simulated,
+                message=(
+                    "Development mode: simulated OTP generated."
+                    if delivery.is_simulated
+                    else "OTP sent to your mobile number."
+                ),
+                dev_otp=None,
+            )
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def verify_join_otp(self, payload: JoinVerifyOtpIn) -> tuple[AuthSessionOut, str]:
+        self._verify_challenge(
+            challenge_id=payload.challenge_id,
+            phone=payload.phone,
+            otp=payload.otp,
+            purpose="JOIN_INVITE",
+        )
+        now = self._now()
+        session = self.session_factory()
+        try:
+            pending_inv = session.scalar(
+                select(EmployeeInvitation)
+                .where(
+                    EmployeeInvitation.invited_phone == payload.phone,
+                    EmployeeInvitation.status == "PENDING",
+                    EmployeeInvitation.expires_at > now,
+                )
+                .order_by(EmployeeInvitation.created_at.desc(), EmployeeInvitation.id.desc())
+                .limit(1)
+            )
+            if pending_inv is None:
+                raise AuthServiceError(
+                    "No active shop invitation found for this mobile number.",
+                    status_code=404,
+                )
+
+            user = session.scalar(select(User).where(User.phone == payload.phone))
+            if user is None:
+                user = User(
+                    phone=payload.phone,
+                    display_name=pending_inv.employee_name,
+                    preferred_language="en-IN",
+                    is_verified=True,
+                    status="ACTIVE",
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(user)
+                try:
+                    session.flush()
+                except IntegrityError:
+                    session.rollback()
+                    user = session.scalar(select(User).where(User.phone == payload.phone))
+                    if user is None:
+                        raise
+            elif user.status != "ACTIVE":
+                raise AuthServiceError("Account is disabled.", status_code=403)
+            elif not user.is_verified:
+                user.is_verified = True
+                user.updated_at = now
+
+            shops = self._get_user_shops(session, user.id)
+            active_shop_id = shops[0].id if len(shops) == 1 else None
+            out, refresh_token = self._issue_session(
+                session, user=user, active_shop_id=active_shop_id
+            )
+            self._log_audit(
+                session,
+                action="JOIN_OTP_VERIFIED",
                 entity_type="user",
                 entity_id=str(user.id),
                 shop_id=active_shop_id,

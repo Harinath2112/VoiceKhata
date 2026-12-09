@@ -62,6 +62,7 @@ class R3TransactionOut(BaseModel):
     client_tx_id: Optional[str] = None
     reverses_tx_id: Optional[int] = None
     created_by_user_id: Optional[int] = None
+    created_by_name: str = ""
     created_at: str
     duplicate_prevented: bool = False
 

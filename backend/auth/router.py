@@ -16,6 +16,8 @@ from .dependencies import AuthContext, make_current_auth_dependency, make_origin
 from .schemas import (
     AuthSessionOut,
     EmptyShopSummaryOut,
+    JoinRequestOtpIn,
+    JoinVerifyOtpIn,
     LoginRequestOtpIn,
     LoginVerifyOtpIn,
     OtpRequestOut,
@@ -91,6 +93,23 @@ def create_auth_router(
     def login_verify_otp(payload: LoginVerifyOtpIn, response: Response) -> AuthSessionOut:
         try:
             out, refresh_token = auth_service.verify_login_otp(payload)
+        except AuthServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        _set_refresh_cookie(response, config, refresh_token)
+        return out
+
+    @router.post("/join/request-otp", response_model=OtpRequestOut)
+    def join_request_otp(payload: JoinRequestOtpIn, request: Request) -> OtpRequestOut:
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        try:
+            return auth_service.request_join_otp(payload, client_ip=client_ip)
+        except AuthServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @router.post("/join/verify-otp", response_model=AuthSessionOut)
+    def join_verify_otp(payload: JoinVerifyOtpIn, response: Response) -> AuthSessionOut:
+        try:
+            out, refresh_token = auth_service.verify_join_otp(payload)
         except AuthServiceError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
         _set_refresh_cookie(response, config, refresh_token)

@@ -1,4 +1,4 @@
-export type R3Tab = 'dashboard' | 'voice' | 'customers' | 'reminders' | 'settings';
+export type R3Tab = 'dashboard' | 'voice' | 'customers' | 'reminders' | 'team' | 'settings';
 
 export type R3SupportedLang = 'en-IN' | 'hi-IN' | 'te-IN' | 'kn-IN' | 'ta-IN';
 export type R3TxKind = 'CREDIT' | 'PAYMENT';
@@ -35,6 +35,7 @@ export interface R3Transaction {
   client_tx_id: string | null;
   reverses_tx_id: number | null;
   created_by_user_id: number | null;
+  created_by_name?: string;
   created_at: string;
   duplicate_prevented: boolean;
 }
@@ -171,4 +172,67 @@ export interface R3ShopSettings {
   timezone: string;
   status: string;
   role: string;
+}
+
+export interface R3TeamMember {
+  membership_id: number;
+  user_id: number;
+  display_name: string;
+  masked_phone: string;
+  role: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface R3Invitation {
+  id: number;
+  shop_id: number;
+  shop_name: string;
+  employee_name: string;
+  masked_phone: string;
+  intended_role: string;
+  status: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface R3UserInvitation {
+  id: number;
+  shop_id: number;
+  shop_name: string;
+  shop_location: string;
+  employee_name: string;
+  intended_role: string;
+  status: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface R3TeamActivity {
+  id: number;
+  action: string;
+  entity_type: string;
+  entity_id: string;
+  actor_name: string;
+  metadata_json: string;
+  created_at: string;
+}
+
+export interface R3TeamOverview {
+  shop_id: number;
+  shop_name: string;
+  total_members: number;
+  active_members: number;
+  pending_invitations: number;
+  members: R3TeamMember[];
+  invitations: R3Invitation[];
+}
+
+export interface R3AcceptInvitationResult {
+  accepted: boolean;
+  shop_id: number;
+  shop_name: string;
+  role: string;
+  membership_id: number;
 }

@@ -26,8 +26,9 @@ from .auth import (
     create_r3_shop_router,
     get_auth_config,
 )
-from .auth.dependencies import make_current_shop_dependency
+from .auth.dependencies import make_current_auth_dependency, make_current_shop_dependency
 from .modules.r3_business import R3BusinessService, create_r3_business_router
+from .modules.r3_team import R3TeamService, create_r3_team_router
 from .database import Database
 from .db.config import DatabaseConfig, get_database_config
 from .db.session import create_db_engine, create_session_factory
@@ -186,6 +187,19 @@ def create_app(
     app.include_router(
         create_r3_business_router(
             service=r3_business_service,
+            get_current_shop=get_current_shop,
+            get_current_shop_mutation=get_current_shop_mutation,
+        )
+    )
+    r3_team_service = R3TeamService(session_factory=r3_session_factory)
+    get_current_auth = make_current_auth_dependency(
+        config=resolved_auth,
+        session_factory=r3_session_factory,
+    )
+    app.include_router(
+        create_r3_team_router(
+            service=r3_team_service,
+            get_current_auth=get_current_auth,
             get_current_shop=get_current_shop,
             get_current_shop_mutation=get_current_shop_mutation,
         )

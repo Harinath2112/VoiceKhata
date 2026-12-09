@@ -70,6 +70,26 @@ class LoginVerifyOtpIn(BaseModel):
         return normalize_indian_mobile(v)
 
 
+class JoinRequestOtpIn(BaseModel):
+    phone: str = Field(..., min_length=10, max_length=20)
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, v: str) -> str:
+        return normalize_indian_mobile(v)
+
+
+class JoinVerifyOtpIn(BaseModel):
+    challenge_id: int = Field(..., ge=1)
+    phone: str = Field(..., min_length=10, max_length=20)
+    otp: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, v: str) -> str:
+        return normalize_indian_mobile(v)
+
+
 class SelectShopIn(BaseModel):
     shop_id: int = Field(..., ge=1)
 

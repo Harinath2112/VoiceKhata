@@ -198,6 +198,44 @@ test('r3Api uses /api/r3/* endpoints with Bearer token and protects against stal
   }
 });
 
+test('Phase 5 team, invitation, and join-shop APIs send required endpoints and context headers', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ ok: true, accepted: true, shop_id: 2, shop_name: 'Shop 2', role: 'EMPLOYEE', membership_id: 9 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await authApi.requestJoinOtp('+919876543210');
+    assert.equal(calls[0].url, '/api/auth/join/request-otp');
+
+    await r3Api.createInvitation(
+      'owner-tok',
+      { employee_name: 'Ravi', phone: '+919876501002' },
+      { shopId: 2, shopContextVersion: 4 },
+    );
+    assert.equal(calls[1].url, '/api/r3/team/invitations');
+    const invHeaders = calls[1].init?.headers as Headers;
+    assert.equal(invHeaders.get('X-Shop-Id'), '2');
+    assert.equal(invHeaders.get('X-Shop-Context-Version'), '4');
+
+    const acc = await r3Api.acceptInvitation('emp-tok', 11);
+    assert.equal(calls[2].url, '/api/r3/invitations/11/accept');
+    assert.equal(acc.role, 'EMPLOYEE');
+
+    await r3Api.deactivateMember('owner-tok', 9, { shopId: 2, shopContextVersion: 4 });
+    assert.equal(calls[3].url, '/api/r3/team/members/9/deactivate');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 test('authApi.refreshSession enforces single-flight deduplication for concurrent calls', async () => {
   let refreshFetchCount = 0;
   const origFetch = globalThis.fetch;
@@ -331,6 +369,44 @@ test('r3Api uses /api/r3/* endpoints with Bearer token and protects against stal
     const cancelHeaders = calls[2].init?.headers as Headers;
     assert.equal(cancelHeaders.get('X-Shop-Id'), '2');
     assert.equal(cancelHeaders.get('X-Shop-Context-Version'), '3');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Phase 5 team, invitation, and join-shop APIs send required endpoints and context headers', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ ok: true, accepted: true, shop_id: 2, shop_name: 'Shop 2', role: 'EMPLOYEE', membership_id: 9 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await authApi.requestJoinOtp('+919876543210');
+    assert.equal(calls[0].url, '/api/auth/join/request-otp');
+
+    await r3Api.createInvitation(
+      'owner-tok',
+      { employee_name: 'Ravi', phone: '+919876501002' },
+      { shopId: 2, shopContextVersion: 4 },
+    );
+    assert.equal(calls[1].url, '/api/r3/team/invitations');
+    const invHeaders = calls[1].init?.headers as Headers;
+    assert.equal(invHeaders.get('X-Shop-Id'), '2');
+    assert.equal(invHeaders.get('X-Shop-Context-Version'), '4');
+
+    const acc = await r3Api.acceptInvitation('emp-tok', 11);
+    assert.equal(calls[2].url, '/api/r3/invitations/11/accept');
+    assert.equal(acc.role, 'EMPLOYEE');
+
+    await r3Api.deactivateMember('owner-tok', 9, { shopId: 2, shopContextVersion: 4 });
+    assert.equal(calls[3].url, '/api/r3/team/members/9/deactivate');
   } finally {
     globalThis.fetch = origFetch;
   }

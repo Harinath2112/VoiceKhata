@@ -1,16 +1,22 @@
 import type {
+  R3AcceptInvitationResult,
   R3ChannelKind,
   R3Customer,
   R3CustomerDetail,
   R3DashboardSummary,
+  R3Invitation,
   R3ReminderDispatchResult,
   R3ReminderLog,
   R3ReminderPreviewItem,
   R3ShopSettings,
   R3SupportedLang,
+  R3TeamActivity,
+  R3TeamMember,
+  R3TeamOverview,
   R3Transaction,
   R3TransactionPreview,
   R3TxKind,
+  R3UserInvitation,
   R3VoiceParseResult,
 } from '../types/r3';
 
@@ -312,6 +318,84 @@ export const r3Api = {
         body: JSON.stringify(body),
       },
       shopContext,
+    );
+  },
+
+  getTeamOverview(accessToken: string, signal?: AbortSignal): Promise<R3TeamOverview> {
+    return r3Request<R3TeamOverview>('/api/r3/team', accessToken, { signal });
+  },
+
+  createInvitation(
+    accessToken: string,
+    body: { employee_name: string; phone: string; intended_role?: 'EMPLOYEE' },
+    shopContext: R3ShopContextHeader,
+  ): Promise<R3Invitation> {
+    return r3Request<R3Invitation>(
+      '/api/r3/team/invitations',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...body, intended_role: 'EMPLOYEE' }),
+      },
+      shopContext,
+    );
+  },
+
+  revokeInvitation(
+    accessToken: string,
+    invitationId: number,
+    shopContext: R3ShopContextHeader,
+  ): Promise<R3Invitation> {
+    return r3Request<R3Invitation>(
+      `/api/r3/team/invitations/${invitationId}/revoke`,
+      accessToken,
+      { method: 'POST' },
+      shopContext,
+    );
+  },
+
+  deactivateMember(
+    accessToken: string,
+    membershipId: number,
+    shopContext: R3ShopContextHeader,
+  ): Promise<R3TeamMember> {
+    return r3Request<R3TeamMember>(
+      `/api/r3/team/members/${membershipId}/deactivate`,
+      accessToken,
+      { method: 'POST' },
+      shopContext,
+    );
+  },
+
+  reactivateMember(
+    accessToken: string,
+    membershipId: number,
+    shopContext: R3ShopContextHeader,
+  ): Promise<R3TeamMember> {
+    return r3Request<R3TeamMember>(
+      `/api/r3/team/members/${membershipId}/reactivate`,
+      accessToken,
+      { method: 'POST' },
+      shopContext,
+    );
+  },
+
+  getTeamActivity(accessToken: string, signal?: AbortSignal): Promise<R3TeamActivity[]> {
+    return r3Request<R3TeamActivity[]>('/api/r3/team/activity', accessToken, { signal });
+  },
+
+  getMyInvitations(accessToken: string, signal?: AbortSignal): Promise<R3UserInvitation[]> {
+    return r3Request<R3UserInvitation[]>('/api/r3/invitations/mine', accessToken, { signal });
+  },
+
+  acceptInvitation(
+    accessToken: string,
+    invitationId: number,
+  ): Promise<R3AcceptInvitationResult> {
+    return r3Request<R3AcceptInvitationResult>(
+      `/api/r3/invitations/${invitationId}/accept`,
+      accessToken,
+      { method: 'POST' },
     );
   },
 };

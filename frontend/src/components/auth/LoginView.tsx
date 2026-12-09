@@ -6,9 +6,10 @@ import type { OtpRequestOut } from '../../types/auth';
 interface LoginViewProps {
   onOtpSent: (phone: string, result: OtpRequestOut) => void;
   onSwitchToRegister: () => void;
+  onSwitchToJoin?: () => void;
 }
 
-export function LoginView({ onOtpSent, onSwitchToRegister }: LoginViewProps) {
+export function LoginView({ onOtpSent, onSwitchToRegister, onSwitchToJoin }: LoginViewProps) {
   const [phoneInput, setPhoneInput] = useState('');
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -97,15 +98,29 @@ export function LoginView({ onOtpSent, onSwitchToRegister }: LoginViewProps) {
         </button>
       </form>
 
-      <div className="mt-6 border-t border-stone-200 pt-5 text-center text-sm text-stone-600">
-        New to VoiceKhata?{' '}
-        <button
-          type="button"
-          onClick={onSwitchToRegister}
-          className="font-bold text-emerald-800 underline-offset-2 hover:underline"
-        >
-          Register your shop
-        </button>
+      <div className="mt-6 space-y-2 border-t border-stone-200 pt-5 text-center text-sm text-stone-600">
+        <div>
+          New to VoiceKhata?{' '}
+          <button
+            type="button"
+            onClick={onSwitchToRegister}
+            className="font-bold text-emerald-800 underline-offset-2 hover:underline"
+          >
+            Register your shop
+          </button>
+        </div>
+        {onSwitchToJoin && (
+          <div>
+            Invited as an employee?{' '}
+            <button
+              type="button"
+              onClick={onSwitchToJoin}
+              className="font-bold text-emerald-800 underline-offset-2 hover:underline"
+            >
+              Join a shop
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -20,6 +20,7 @@ interface Props {
   accessToken: string;
   shopId: number;
   shopContextVersion: number;
+  userRole: string;
   initialCustomerId?: number | null;
   onDataChanged: () => void;
 }
@@ -28,9 +29,11 @@ export function R3CustomersTab({
   accessToken,
   shopId,
   shopContextVersion,
+  userRole,
   initialCustomerId = null,
   onDataChanged,
 }: Props) {
+  const isOwner = userRole === 'OWNER';
   const [customers, setCustomers] = useState<R3Customer[]>([]);
   const [query, setQuery] = useState('');
   const [dueOnly, setDueOnly] = useState(false);
@@ -441,38 +444,40 @@ export function R3CustomersTab({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-stone-50 p-3 text-xs">
-                <div className="flex flex-wrap gap-4">
-                  <label className="inline-flex items-center gap-1.5 font-semibold text-stone-700">
-                    <input
-                      type="checkbox"
-                      checked={detail.customer.whatsapp_opted_in}
-                      onChange={(e) =>
-                        void handleConsentToggle('whatsapp_opted_in', e.target.checked)
-                      }
-                    />
-                    WhatsApp Consent
-                  </label>
-                  <label className="inline-flex items-center gap-1.5 font-semibold text-stone-700">
-                    <input
-                      type="checkbox"
-                      checked={detail.customer.sms_opted_in}
-                      onChange={(e) => void handleConsentToggle('sms_opted_in', e.target.checked)}
-                    />
-                    SMS Consent
-                  </label>
+              {isOwner && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-stone-50 p-3 text-xs">
+                  <div className="flex flex-wrap gap-4">
+                    <label className="inline-flex items-center gap-1.5 font-semibold text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={detail.customer.whatsapp_opted_in}
+                        onChange={(e) =>
+                          void handleConsentToggle('whatsapp_opted_in', e.target.checked)
+                        }
+                      />
+                      WhatsApp Consent
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 font-semibold text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={detail.customer.sms_opted_in}
+                        onChange={(e) => void handleConsentToggle('sms_opted_in', e.target.checked)}
+                      />
+                      SMS Consent
+                    </label>
+                  </div>
+                  {!detail.customer.is_archived && (
+                    <button
+                      type="button"
+                      onClick={() => void handleArchive()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-bold text-stone-700 hover:bg-stone-100"
+                    >
+                      <Archive className="h-3.5 w-3.5" />
+                      Archive
+                    </button>
+                  )}
                 </div>
-                {!detail.customer.is_archived && (
-                  <button
-                    type="button"
-                    onClick={() => void handleArchive()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-bold text-stone-700 hover:bg-stone-100"
-                  >
-                    <Archive className="h-3.5 w-3.5" />
-                    Archive
-                  </button>
-                )}
-              </div>
+              )}
 
               {txMessage && (
                 <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800">
@@ -604,6 +609,7 @@ export function R3CustomersTab({
                           </div>
                           <div className="text-[11px] text-stone-500">
                             {new Date(tx.created_at).toLocaleString()}
+                            {tx.created_by_name ? ` • By ${tx.created_by_name}` : ''}
                             {tx.note ? ` • ${tx.note}` : ''}
                           </div>
                         </div>

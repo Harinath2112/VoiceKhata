@@ -4,7 +4,7 @@ import { authApi, AuthApiError } from '../../services/authApi';
 import type { AuthSessionOut, OtpRequestOut } from '../../types/auth';
 
 interface OtpVerifyViewProps {
-  mode: 'login' | 'register';
+  mode: 'login' | 'register' | 'join';
   phone: string;
   initialChallenge: OtpRequestOut;
   onResendOtp: () => Promise<OtpRequestOut>;
@@ -59,11 +59,17 @@ export function OtpVerifyView({
               phone,
               otp,
             })
-          : await authApi.verifyLoginOtp({
-              challenge_id: challenge.challenge_id,
-              phone,
-              otp,
-            });
+          : mode === 'join'
+            ? await authApi.verifyJoinOtp({
+                challenge_id: challenge.challenge_id,
+                phone,
+                otp,
+              })
+            : await authApi.verifyLoginOtp({
+                challenge_id: challenge.challenge_id,
+                phone,
+                otp,
+              });
       onVerified(session);
     } catch (err) {
       setError(err instanceof AuthApiError ? err.detail : 'OTP verification failed.');

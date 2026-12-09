@@ -163,6 +163,7 @@ export function R3DashboardTab({
                     <div className="text-sm font-bold text-stone-900">{tx.customer_name}</div>
                     <div className="text-[11px] text-stone-500">
                       {tx.tx_type} • {tx.source}
+                      {tx.created_by_name ? ` • By ${tx.created_by_name}` : ''}
                       {tx.note ? ` • ${tx.note}` : ''}
                     </div>
                   </div>

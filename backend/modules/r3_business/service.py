@@ -16,6 +16,22 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.auth.config import AuthConfig
 from backend.auth.dependencies import ShopContext
+from backend.auth.permissions import (
+    PERM_CONSENT_UPDATE,
+    PERM_CUSTOMER_ARCHIVE,
+    PERM_CUSTOMER_CREATE,
+    PERM_CUSTOMER_UPDATE,
+    PERM_CUSTOMER_VIEW,
+    PERM_DASHBOARD_VIEW,
+    PERM_REMINDER_DISPATCH,
+    PERM_REMINDER_VIEW,
+    PERM_SETTINGS_UPDATE,
+    PERM_SETTINGS_VIEW,
+    PERM_TRANSACTION_VIEW,
+    PERM_TRANSACTION_WRITE,
+    PERM_VOICE_USE,
+    assert_shop_permission,
+)
 from backend.db.models import (
     AuditEvent,
     AuthSession,
@@ -237,6 +253,7 @@ class R3BusinessService:
         tx: LedgerTransaction,
         *,
         customer_name: str,
+        created_by_name: str = "",
         duplicate_prevented: bool = False,
     ) -> R3TransactionOut:
         return R3TransactionOut(
@@ -253,9 +270,17 @@ class R3BusinessService:
             client_tx_id=tx.client_tx_id,
             reverses_tx_id=tx.reverses_tx_id,
             created_by_user_id=tx.created_by_user_id,
+            created_by_name=created_by_name,
             created_at=_ensure_utc(tx.created_at).isoformat(),
             duplicate_prevented=duplicate_prevented,
         )
+
+    def _get_user_names(self, session: Session, user_ids: list[Optional[int]]) -> dict[int, str]:
+        clean_ids = sorted({uid for uid in user_ids if uid is not None})
+        if not clean_ids:
+            return {}
+        rows = session.scalars(select(User).where(User.id.in_(clean_ids))).all()
+        return {u.id: u.display_name for u in rows}
 
     def _get_scoped_customer(
         self, session: Session, *, shop_id: int, customer_id: int
@@ -323,12 +348,18 @@ class R3BusinessService:
                     elif tx.tx_type == "PAYMENT":
                         total_payments_today += int(tx.amount_paise)
 
+            actor_names = self._get_user_names(
+                session, [tx.created_by_user_id for tx in all_txs[:10]]
+            )
             recent_txs = [
                 self._to_tx_out(
                     tx,
                     customer_name=all_shop_customers[tx.customer_id].name
                     if tx.customer_id in all_shop_customers
                     else "Customer",
+                    created_by_name=actor_names.get(tx.created_by_user_id, "")
+                    if tx.created_by_user_id is not None
+                    else "",
                 )
                 for tx in all_txs[:10]
             ]
@@ -478,6 +509,9 @@ class R3BusinessService:
                 )
                 .order_by(desc(LedgerTransaction.created_at), desc(LedgerTransaction.id))
             ).all()
+            actor_names = self._get_user_names(
+                session, [t.created_by_user_id for t in txs]
+            )
             return R3CustomerDetailOut(
                 customer=self._to_customer_out(
                     customer,
@@ -485,7 +519,16 @@ class R3BusinessService:
                     whatsapp_opted_in=wa,
                     sms_opted_in=sms,
                 ),
-                transactions=[self._to_tx_out(t, customer_name=customer.name) for t in txs],
+                transactions=[
+                    self._to_tx_out(
+                        t,
+                        customer_name=customer.name,
+                        created_by_name=actor_names.get(t.created_by_user_id, "")
+                        if t.created_by_user_id is not None
+                        else "",
+                    )
+                    for t in txs
+                ],
             )
         finally:
             session.close()
@@ -540,8 +583,21 @@ class R3BusinessService:
             session.close()
 
     def archive_customer(self, ctx: ShopContext, customer_id: int) -> R3CustomerOut:
+        assert_shop_permission(ctx, PERM_CUSTOMER_ARCHIVE)
         session = self.session_factory()
         try:
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            mem_stmt = select(ShopMembership).where(
+                ShopMembership.user_id == ctx.user_id,
+                ShopMembership.shop_id == ctx.shop_id,
+                ShopMembership.status == "ACTIVE",
+            )
+            if dialect_name == "postgresql":
+                mem_stmt = mem_stmt.with_for_update()
+            if session.scalar(mem_stmt) is None:
+                raise R3BusinessError("Membership is no longer active.", status_code=403)
             customer = self._get_scoped_customer(session, shop_id=ctx.shop_id, customer_id=customer_id)
             customer.is_archived = True
             customer.updated_at = utc_now()
@@ -576,9 +632,22 @@ class R3BusinessService:
     def update_consents(
         self, ctx: ShopContext, customer_id: int, payload: R3ConsentUpdate
     ) -> R3CustomerOut:
+        assert_shop_permission(ctx, PERM_CONSENT_UPDATE)
         now = utc_now()
         session = self.session_factory()
         try:
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            mem_stmt = select(ShopMembership).where(
+                ShopMembership.user_id == ctx.user_id,
+                ShopMembership.shop_id == ctx.shop_id,
+                ShopMembership.status == "ACTIVE",
+            )
+            if dialect_name == "postgresql":
+                mem_stmt = mem_stmt.with_for_update()
+            if session.scalar(mem_stmt) is None:
+                raise R3BusinessError("Membership is no longer active.", status_code=403)
             customer = self._get_scoped_customer(session, shop_id=ctx.shop_id, customer_id=customer_id)
             existing = {
                 c.channel: c
@@ -663,8 +732,17 @@ class R3BusinessService:
                     select(Customer).where(Customer.shop_id == ctx.shop_id)
                 ).all()
             }
+            actor_names = self._get_user_names(
+                session, [t.created_by_user_id for t in txs]
+            )
             return [
-                self._to_tx_out(t, customer_name=names.get(t.customer_id, "Customer"))
+                self._to_tx_out(
+                    t,
+                    customer_name=names.get(t.customer_id, "Customer"),
+                    created_by_name=actor_names.get(t.created_by_user_id, "")
+                    if t.created_by_user_id is not None
+                    else "",
+                )
                 for t in txs
             ]
         finally:
@@ -757,7 +835,7 @@ class R3BusinessService:
             if dialect_name == "sqlite":
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
-            # Lock order: AuthSession -> Customer (coordinated with select_shop/logout)
+            # Lock order: AuthSession -> ShopMembership -> Customer
             sess_stmt = select(AuthSession).where(AuthSession.id == ctx.session_id)
             if dialect_name == "postgresql":
                 sess_stmt = sess_stmt.with_for_update()
@@ -776,6 +854,15 @@ class R3BusinessService:
                     status_code=409,
                 )
 
+            mem_stmt = select(ShopMembership).where(
+                ShopMembership.user_id == ctx.user_id,
+                ShopMembership.shop_id == ctx.shop_id,
+                ShopMembership.status == "ACTIVE",
+            )
+            if dialect_name == "postgresql":
+                mem_stmt = mem_stmt.with_for_update()
+            live_membership = session.scalar(mem_stmt)
+
             stmt = select(Customer).where(
                 Customer.id == payload.customer_id,
                 Customer.shop_id == ctx.shop_id,
@@ -786,13 +873,6 @@ class R3BusinessService:
 
             live_user = session.get(User, ctx.user_id)
             live_shop = session.get(Shop, ctx.shop_id)
-            live_membership = session.scalar(
-                select(ShopMembership).where(
-                    ShopMembership.user_id == ctx.user_id,
-                    ShopMembership.shop_id == ctx.shop_id,
-                    ShopMembership.status == "ACTIVE",
-                )
-            )
             if (
                 live_user is None
                 or live_user.status != "ACTIVE"
@@ -842,7 +922,14 @@ class R3BusinessService:
                 ):
                     session.rollback()
                     return self._to_tx_out(
-                        existing, customer_name=customer.name, duplicate_prevented=True
+                        existing,
+                        customer_name=customer.name,
+                        created_by_name=self._get_user_names(
+                            session, [existing.created_by_user_id]
+                        ).get(existing.created_by_user_id, "")
+                        if existing.created_by_user_id is not None
+                        else "",
+                        duplicate_prevented=True,
                     )
                 raise R3BusinessError(
                     "Idempotency key conflict: client_tx_id already used for a different transaction.",
@@ -896,7 +983,12 @@ class R3BusinessService:
                 },
             )
             session.commit()
-            return self._to_tx_out(tx, customer_name=customer.name, duplicate_prevented=False)
+            return self._to_tx_out(
+                tx,
+                customer_name=customer.name,
+                created_by_name=live_user.display_name,
+                duplicate_prevented=False,
+            )
         except Exception:
             session.rollback()
             raise
@@ -1157,6 +1249,7 @@ class R3BusinessService:
             session.close()
 
     def get_reminder_previews(self, ctx: ShopContext) -> list[R3ReminderPreviewItemOut]:
+        assert_shop_permission(ctx, PERM_REMINDER_VIEW)
         session = self.session_factory()
         try:
             customers = session.scalars(
@@ -1204,6 +1297,7 @@ class R3BusinessService:
     def dispatch_reminders(
         self, ctx: ShopContext, payload: R3ReminderDispatchRequest
     ) -> R3ReminderDispatchOut:
+        assert_shop_permission(ctx, PERM_REMINDER_DISPATCH)
         billing_period = (payload.billing_period or "").strip() or _current_billing_period(ctx.timezone)
         now = utc_now()
         session = self.session_factory()
@@ -1332,6 +1426,7 @@ class R3BusinessService:
             session.close()
 
     def list_reminder_logs(self, ctx: ShopContext, *, limit: int = 50) -> list[R3ReminderLogOut]:
+        assert_shop_permission(ctx, PERM_REMINDER_VIEW)
         session = self.session_factory()
         try:
             logs = session.scalars(

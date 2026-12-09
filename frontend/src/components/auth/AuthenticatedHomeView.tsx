@@ -6,6 +6,7 @@ import {
   Mic,
   Settings,
   Users,
+  UsersRound,
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { isMatchingShopContext, R3ApiError, r3Api } from '../../services/r3Api';
@@ -14,6 +15,7 @@ import { R3CustomersTab } from '../r3/R3CustomersTab';
 import { R3DashboardTab } from '../r3/R3DashboardTab';
 import { R3RemindersTab } from '../r3/R3RemindersTab';
 import { R3SettingsTab } from '../r3/R3SettingsTab';
+import { R3TeamTab } from '../r3/R3TeamTab';
 import { R3VoiceTab } from '../r3/R3VoiceTab';
 
 export function AuthenticatedHomeView() {
@@ -59,21 +61,30 @@ export function AuthenticatedHomeView() {
     setSummary(null);
     setSelectedCustomerId(null);
     setError(null);
+    if (activeShop?.role !== 'OWNER' && (activeTab === 'reminders' || activeTab === 'team')) {
+      setActiveTab('dashboard');
+    }
     if (!accessToken || shopId == null) return;
     const controller = new AbortController();
     void loadDashboard(controller.signal);
     return () => controller.abort();
-  }, [accessToken, shopId, loadDashboard]);
+  }, [accessToken, shopId, activeShop?.role, activeTab, loadDashboard]);
 
   if (!accessToken || !activeShop) {
     return null;
   }
 
+  const isOwner = activeShop.role === 'OWNER';
   const navItems: Array<{ id: R3Tab; label: string; Icon: typeof LayoutDashboard }> = [
     { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
     { id: 'voice', label: 'Voice', Icon: Mic },
     { id: 'customers', label: 'Customers', Icon: Users },
-    { id: 'reminders', label: 'Reminders', Icon: BellRing },
+    ...(isOwner
+      ? [
+          { id: 'reminders' as const, label: 'Reminders', Icon: BellRing },
+          { id: 'team' as const, label: 'Team', Icon: UsersRound },
+        ]
+      : []),
     { id: 'settings', label: 'Settings', Icon: Settings },
   ];
 
@@ -123,13 +134,14 @@ export function AuthenticatedHomeView() {
                           setMenuOpen(false);
                           void selectShop(s.id);
                         }}
-                        className={`w-full rounded-lg px-3 py-1.5 text-left text-xs font-semibold ${
+                        className={`flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs font-semibold ${
                           s.id === activeShop.id
                             ? 'bg-emerald-50 text-emerald-800'
                             : 'text-stone-700 hover:bg-stone-50'
                         }`}
                       >
-                        {s.name}
+                        <span>{s.name}</span>
+                        <span className="text-[10px] font-bold text-stone-500">{s.role}</span>
                       </button>
                     ))}
                   </div>
@@ -200,13 +212,22 @@ export function AuthenticatedHomeView() {
             accessToken={accessToken}
             shopId={activeShop.id}
             shopContextVersion={shopContextVersion}
+            userRole={activeShop.role}
             initialCustomerId={selectedCustomerId}
             onDataChanged={() => void loadDashboard()}
           />
         )}
 
-        {activeTab === 'reminders' && (
+        {activeTab === 'reminders' && isOwner && (
           <R3RemindersTab
+            accessToken={accessToken}
+            shopId={activeShop.id}
+            shopContextVersion={shopContextVersion}
+          />
+        )}
+
+        {activeTab === 'team' && isOwner && (
+          <R3TeamTab
             accessToken={accessToken}
             shopId={activeShop.id}
             shopContextVersion={shopContextVersion}

@@ -472,3 +472,161 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
             rm = fm.result()
 
         assert (rc.status_code, rm.status_code) in ((200, 409), (409, 201))
+
+
+@pytest.mark.postgres
+def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> None:
+    """Verify Phase 5 migration 0005, invitation constraints, concurrent acceptance, RBAC, and PG revocation."""
+    cfg = _pg_config()
+    engine = create_db_engine(cfg)
+    acfg = Config("alembic.ini")
+    acfg.set_main_option("sqlalchemy.url", cfg.database_url)
+    command.upgrade(acfg, "head")
+
+    auth_cfg = get_auth_config(
+        env="test",
+        auth_secret="pg-test-auth-secret-32-chars-min-001",
+        otp_secret="pg-test-otp-secret-32-chars-min-0002",
+        refresh_secret="pg-test-refresh-secret-32-chars-0003",
+        allow_simulated_otp=True,
+        legacy_routes_enabled=False,
+    )
+    provider = SimulatedDevOtpProvider(expose_preview=False)
+    app = create_app(seed_demo=False, auth_config=auth_cfg, otp_provider=provider)
+
+    with TestClient(app) as owner_c, TestClient(app) as emp_c:
+        r_own = owner_c.post(
+            "/api/auth/register/request-otp",
+            json={
+                "phone": "9888855551",
+                "shop_name": "PG Team Shop",
+                "location": "Hyderabad",
+                "preferred_language": "en-IN",
+                "terms_accepted": True,
+            },
+        )
+        assert r_own.status_code == 200
+        v_own = owner_c.post(
+            "/api/auth/register/verify-otp",
+            json={
+                "challenge_id": r_own.json()["challenge_id"],
+                "phone": "9888855551",
+                "otp": provider.get_latest_for_test("+919888855551", "REGISTER"),
+            },
+        )
+        assert v_own.status_code in (200, 201)
+        tok_own = v_own.json()["access_token"]
+        shop_id = v_own.json()["active_shop_id"]
+        own_hdr = {
+            "Authorization": f"Bearer {tok_own}",
+            "X-Shop-Id": str(shop_id),
+            "X-Shop-Context-Version": str(v_own.json().get("shop_context_version", 1)),
+        }
+
+        inv = owner_c.post(
+            "/api/r3/team/invitations",
+            headers=own_hdr,
+            json={"employee_name": "PG Employee", "phone": "9888855552"},
+        )
+        assert inv.status_code == 201
+        inv_id = inv.json()["id"]
+
+        # Partial unique index prevents duplicate pending invite
+        assert (
+            owner_c.post(
+                "/api/r3/team/invitations",
+                headers=own_hdr,
+                json={"employee_name": "PG Employee Dup", "phone": "9888855552"},
+            ).status_code
+            == 409
+        )
+
+        # Employee joins via OTP
+        jr = emp_c.post("/api/auth/join/request-otp", json={"phone": "9888855552"})
+        assert jr.status_code == 200
+        jv = emp_c.post(
+            "/api/auth/join/verify-otp",
+            json={
+                "challenge_id": jr.json()["challenge_id"],
+                "phone": "9888855552",
+                "otp": provider.get_latest_for_test("+919888855552", "JOIN_INVITE"),
+            },
+        )
+        assert jv.status_code == 200
+        emp_tok = jv.json()["access_token"]
+
+        # Concurrent invitation acceptance on PostgreSQL
+        def _pg_accept():
+            with TestClient(app) as c:
+                return c.post(
+                    f"/api/r3/invitations/{inv_id}/accept",
+                    headers={"Authorization": f"Bearer {emp_tok}"},
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            acc = list(pool.map(lambda _: _pg_accept(), range(2)))
+        assert sorted(r.status_code for r in acc) == [200, 409]
+        mem_id = next(r.json()["membership_id"] for r in acc if r.status_code == 200)
+
+        sel = emp_c.post(
+            "/api/auth/select-shop",
+            headers={"Authorization": f"Bearer {emp_tok}"},
+            json={"shop_id": shop_id},
+        )
+        assert sel.status_code == 200
+        emp_hdr = {
+            "Authorization": f"Bearer {sel.json()['access_token']}",
+            "X-Shop-Id": str(shop_id),
+            "X-Shop-Context-Version": str(sel.json().get("shop_context_version", 1)),
+        }
+
+        # Employee blocked from team & settings
+        assert emp_c.get("/api/r3/team", headers=emp_hdr).status_code == 403
+        assert (
+            emp_c.patch(
+                "/api/r3/settings",
+                headers=emp_hdr,
+                json={"name": "Nope"},
+            ).status_code
+            == 403
+        )
+
+        # Concurrent deactivation vs credit commit on PostgreSQL
+        cid = emp_c.post(
+            "/api/r3/customers",
+            headers=emp_hdr,
+            json={"name": "PG Team Cust", "phone": "9888855553"},
+        ).json()["id"]
+        prev = emp_c.post(
+            "/api/r3/transactions/preview",
+            headers=emp_hdr,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": 120},
+        ).json()
+
+        def _pg_deact():
+            with TestClient(app) as c:
+                return c.post(f"/api/r3/team/members/{mem_id}/deactivate", headers=own_hdr)
+
+        def _pg_tx():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/transactions",
+                    headers=emp_hdr,
+                    json={
+                        "customer_id": cid,
+                        "tx_type": "CREDIT",
+                        "amount_paise": 12000,
+                        "client_tx_id": prev["client_tx_id"],
+                        "confirmation_token": prev["confirmation_token"],
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fd = pool.submit(_pg_deact)
+            ft = pool.submit(_pg_tx)
+            rd = fd.result()
+            rt = ft.result()
+
+        assert rd.status_code == 200
+        assert rt.status_code in (201, 403, 409)
+        assert emp_c.get("/api/r3/dashboard", headers=emp_hdr).status_code == 403

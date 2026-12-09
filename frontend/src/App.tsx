@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { AuthShell } from './components/auth/AuthShell';
 import { AuthenticatedHomeView } from './components/auth/AuthenticatedHomeView';
+import { JoinShopView } from './components/auth/JoinShopView';
 import { LoginView } from './components/auth/LoginView';
 import { OtpVerifyView } from './components/auth/OtpVerifyView';
 import { RegisterView } from './components/auth/RegisterView';
@@ -13,9 +14,10 @@ import type { OtpRequestOut, R3Language } from './types/auth';
 type AuthStep =
   | { kind: 'login' }
   | { kind: 'register' }
+  | { kind: 'join' }
   | {
       kind: 'otp';
-      mode: 'login' | 'register';
+      mode: 'login' | 'register' | 'join';
       phone: string;
       challenge: OtpRequestOut;
       registerPayload?: {
@@ -49,6 +51,15 @@ function AppRouter() {
               setStep({ kind: 'otp', mode: 'login', phone, challenge })
             }
             onSwitchToRegister={() => setStep({ kind: 'register' })}
+            onSwitchToJoin={() => setStep({ kind: 'join' })}
+          />
+        )}
+        {step.kind === 'join' && (
+          <JoinShopView
+            onOtpSent={(phone, challenge) =>
+              setStep({ kind: 'otp', mode: 'join', phone, challenge })
+            }
+            onSwitchToLogin={() => setStep({ kind: 'login' })}
           />
         )}
         {step.kind === 'register' && (
@@ -68,6 +79,9 @@ function AppRouter() {
               if (step.mode === 'login') {
                 return authApi.requestLoginOtp(step.phone);
               }
+              if (step.mode === 'join') {
+                return authApi.requestJoinOtp(step.phone);
+              }
               if (step.registerPayload) {
                 return authApi.requestRegistrationOtp(step.registerPayload);
               }
@@ -78,7 +92,9 @@ function AppRouter() {
               setStep({ kind: 'login' });
             }}
             onChangeNumber={() =>
-              setStep({ kind: step.mode === 'register' ? 'register' : 'login' })
+              setStep({
+                kind: step.mode === 'register' ? 'register' : step.mode === 'join' ? 'join' : 'login',
+              })
             }
           />
         )}
