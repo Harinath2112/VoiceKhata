@@ -78,6 +78,7 @@ def test_postgres_connection_dialect_and_alembic_cycle():
         "reminder_jobs",
         "reminder_delivery_logs",
         "audit_events",
+        "employee_invitations",
     }.issubset(tables)
 
 
@@ -629,4 +630,6 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
 
         assert rd.status_code == 200
         assert rt.status_code in (201, 403, 409)
+        if rt.status_code == 201:
+            assert rt.json()["created_by_name"] == "PG Employee"
         assert emp_c.get("/api/r3/dashboard", headers=emp_hdr).status_code == 403

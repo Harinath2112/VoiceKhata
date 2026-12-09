@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { isMatchingShopContext, R3ApiError, r3Api } from '../../services/r3Api';
-import type { R3DashboardSummary, R3Tab } from '../../types/r3';
+import type { R3DashboardSummary, R3Tab, R3UserInvitation } from '../../types/r3';
 import { R3CustomersTab } from '../r3/R3CustomersTab';
 import { R3DashboardTab } from '../r3/R3DashboardTab';
 import { R3RemindersTab } from '../r3/R3RemindersTab';
@@ -34,6 +34,8 @@ export function AuthenticatedHomeView() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [pendingInvites, setPendingInvites] = useState<R3UserInvitation[]>([]);
+  const [acceptingInviteId, setAcceptingInviteId] = useState<number | null>(null);
 
   const shopId = activeShop?.id ?? null;
 
@@ -67,6 +69,12 @@ export function AuthenticatedHomeView() {
     if (!accessToken || shopId == null) return;
     const controller = new AbortController();
     void loadDashboard(controller.signal);
+    r3Api
+      .getMyInvitations(accessToken, controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) setPendingInvites(list);
+      })
+      .catch(() => {});
     return () => controller.abort();
   }, [accessToken, shopId, activeShop?.role, activeTab, loadDashboard]);
 
@@ -182,6 +190,48 @@ export function AuthenticatedHomeView() {
       </header>
 
       <main className="mx-auto max-w-5xl px-4 py-6">
+        {pendingInvites.length > 0 && (
+          <div className="mb-5 space-y-2 rounded-2xl border border-emerald-200 bg-emerald-50 p-4">
+            <div className="text-xs font-extrabold uppercase tracking-wider text-emerald-900">
+              Pending Shop Invitations ({pendingInvites.length})
+            </div>
+            {pendingInvites.map((inv) => (
+              <div
+                key={inv.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-white px-3.5 py-2.5 text-xs"
+              >
+                <div>
+                  <span className="font-bold text-stone-900">{inv.shop_name}</span>{' '}
+                  <span className="text-stone-600">
+                    ({inv.shop_location || 'India'}) • Role: {inv.intended_role}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={acceptingInviteId !== null}
+                  onClick={async () => {
+                    setAcceptingInviteId(inv.id);
+                    setError(null);
+                    try {
+                      const res = await r3Api.acceptInvitation(accessToken, inv.id);
+                      setPendingInvites((prev) => prev.filter((item) => item.id !== inv.id));
+                      await selectShop(res.shop_id);
+                    } catch (err) {
+                      setError(
+                        err instanceof R3ApiError ? err.detail : 'Unable to accept invitation.',
+                      );
+                    } finally {
+                      setAcceptingInviteId(null);
+                    }
+                  }}
+                  className="rounded-lg bg-emerald-800 px-3 py-1.5 font-bold text-white hover:bg-emerald-900 disabled:opacity-60"
+                >
+                  {acceptingInviteId === inv.id ? 'Joining...' : 'Accept & Switch'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         {activeTab === 'dashboard' && (
           <R3DashboardTab
             summary={summary}

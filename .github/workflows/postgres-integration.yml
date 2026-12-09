@@ -47,11 +47,14 @@ jobs:
           DATABASE_URL: postgresql+psycopg://voicekhata_test:voicekhata_test_password@127.0.0.1:5432/voicekhata_test
         run: python -m alembic upgrade head
 
-      - name: Run live PostgreSQL integration tests (fail if any skipped)
+      - name: Run live PostgreSQL integration tests and validate JUnit XML
         env:
           VOICEKHATA_ENV: test
           VOICEKHATA_RUN_PG_TESTS: '1'
           DATABASE_URL: postgresql+psycopg://voicekhata_test:voicekhata_test_password@127.0.0.1:5432/voicekhata_test
         run: |
-          python -m pytest backend/tests/test_postgres_integration.py -v --strict-markers
-          python -c "import subprocess, sys; r = subprocess.run([sys.executable, '-m', 'pytest', 'backend/tests/test_postgres_integration.py', '-q'], capture_output=True, text=True); sys.exit(1 if 'skipped' in r.stdout.lower() else r.returncode)"
+          set +e
+          python -m pytest backend/tests/test_postgres_integration.py -v --strict-markers --junitxml=postgres-test-results.xml
+          pytest_rc=$?
+          set -e
+          python backend/tests/validate_postgres_junit.py --xml postgres-test-results.xml --pytest-exit "$pytest_rc"

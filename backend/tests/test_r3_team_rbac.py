@@ -424,6 +424,30 @@ def test_expired_revoked_invitations_and_deactivation_concurrency(tmp_path: Path
             ).status_code
             == 200
         )
+        # Re-selecting shop after reactivation must NOT make old confirmation tokens valid again
+        sel_after = emp_client.post(
+            "/api/auth/select-shop",
+            headers={"Authorization": f"Bearer {tok_emp}"},
+            json={"shop_id": shop_id},
+        )
+        assert sel_after.status_code == 200
+        emp_hdr_after = _ctx_headers(
+            sel_after.json()["access_token"],
+            shop_id,
+            sel_after.json()["shop_context_version"],
+        )
+        old_token_replay = emp_client.post(
+            "/api/r3/transactions",
+            headers=emp_hdr_after,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 10000,
+                "client_tx_id": prev["client_tx_id"],
+                "confirmation_token": prev["confirmation_token"],
+            },
+        )
+        assert old_token_replay.status_code in (400, 409)
         activity = owner_client.get("/api/r3/team/activity", headers=owner_hdr).json()
         actions = {a["action"] for a in activity}
         assert {"INVITATION_CREATED", "INVITATION_REVOKED", "INVITATION_ACCEPTED", "EMPLOYEE_DEACTIVATED", "EMPLOYEE_REACTIVATED"}.issubset(actions)
