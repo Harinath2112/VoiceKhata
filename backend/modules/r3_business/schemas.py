@@ -1,0 +1,229 @@
+"""Pydantic schemas for Round 3 multi-shop business APIs."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+SupportedLang = Literal["en-IN", "hi-IN", "te-IN", "kn-IN", "ta-IN"]
+TxKind = Literal["CREDIT", "PAYMENT"]
+ChannelKind = Literal["WHATSAPP", "SMS"]
+
+
+class R3CustomerCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    phone: str = Field(default="", max_length=20)
+    address: str = Field(default="", max_length=240)
+    preferred_language: SupportedLang = "en-IN"
+
+
+class R3CustomerUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    address: Optional[str] = Field(default=None, max_length=240)
+    preferred_language: Optional[SupportedLang] = None
+
+
+class R3ConsentUpdate(BaseModel):
+    whatsapp_opted_in: Optional[bool] = None
+    sms_opted_in: Optional[bool] = None
+
+
+class R3CustomerOut(BaseModel):
+    id: int
+    shop_id: int
+    name: str
+    normalized_name: str
+    phone: str
+    address: str
+    preferred_language: str
+    balance_paise: int
+    balance_display: str
+    whatsapp_opted_in: bool
+    sms_opted_in: bool
+    is_archived: bool
+    created_at: str
+    updated_at: str
+
+
+class R3TransactionOut(BaseModel):
+    id: int
+    shop_id: int
+    customer_id: int
+    customer_name: str
+    tx_type: str
+    amount_paise: int
+    amount_display: str
+    note: str
+    source: str
+    raw_transcript: str
+    client_tx_id: Optional[str] = None
+    reverses_tx_id: Optional[int] = None
+    created_by_user_id: Optional[int] = None
+    created_at: str
+    duplicate_prevented: bool = False
+
+
+class R3CustomerDetailOut(BaseModel):
+    customer: R3CustomerOut
+    transactions: list[R3TransactionOut]
+
+
+class R3TransactionPreviewRequest(BaseModel):
+    customer_id: int = Field(..., ge=1)
+    tx_type: TxKind
+    amount_rupees: Optional[Decimal | str | int] = Field(default=None)
+    amount_paise: Optional[int] = Field(default=None, gt=0)
+    note: str = Field(default="", max_length=240)
+    source: str = Field(default="MANUAL", max_length=16)
+    raw_transcript: str = Field(default="", max_length=500)
+    client_tx_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class R3TransactionPreviewOut(BaseModel):
+    shop_id: int
+    customer_id: int
+    customer_name: str
+    tx_type: TxKind
+    amount_paise: int
+    amount_display: str
+    current_balance_paise: int
+    projected_balance_paise: int
+    projected_balance_display: str
+    client_tx_id: str
+    confirmation_token: str
+    expires_in_seconds: int
+    warning: Optional[str] = None
+
+
+class R3TransactionCommitRequest(BaseModel):
+    customer_id: int = Field(..., ge=1)
+    tx_type: TxKind
+    amount_paise: int = Field(..., gt=0)
+    note: str = Field(default="", max_length=240)
+    source: str = Field(default="MANUAL", max_length=16)
+    raw_transcript: str = Field(default="", max_length=500)
+    client_tx_id: str = Field(..., min_length=1, max_length=64)
+    confirmation_token: str = Field(..., min_length=10)
+
+
+class R3TransactionCancelRequest(BaseModel):
+    client_tx_id: str = Field(..., min_length=1, max_length=64)
+    confirmation_token: str = Field(..., min_length=10)
+
+
+class R3TransactionCancelOut(BaseModel):
+    cancelled: bool
+    client_tx_id: str
+    message: str
+
+
+class R3DashboardSummaryOut(BaseModel):
+    shop_id: int
+    shop_name: str
+    shop_location: str
+    default_language: str
+    timezone: str
+    role: str
+    shop_context_version: int
+    total_outstanding_paise: int
+    total_outstanding_display: str
+    total_credit_today_paise: int
+    total_credit_today_display: str
+    total_payments_today_paise: int
+    total_payments_today_display: str
+    customers_count: int
+    customers_with_dues_count: int
+    transactions_today_count: int
+    top_dues: list[R3CustomerOut]
+    recent_transactions: list[R3TransactionOut]
+
+
+class R3VoiceParseRequest(BaseModel):
+    transcript: str = Field(..., min_length=1, max_length=500)
+    language: str = Field(default="en-IN", max_length=16)
+
+
+class R3VoiceParseOut(BaseModel):
+    shop_id: int
+    shop_context_version: int
+    intent: str
+    confidence: float
+    language_detected: str
+    transcript: str
+    parsed: dict
+    assistant_reply: str
+    spoken_reply: str
+    can_commit: bool
+    confirmation_prompt: Optional[str] = None
+    confirmation_token: Optional[str] = None
+    client_tx_id: Optional[str] = None
+    current_balance_paise: Optional[int] = None
+    projected_balance_paise: Optional[int] = None
+    history_transactions: list[R3TransactionOut] = Field(default_factory=list)
+
+
+class R3ReminderDispatchRequest(BaseModel):
+    billing_period: Optional[str] = Field(default=None, max_length=16)
+    channel: ChannelKind = "WHATSAPP"
+    customer_ids: Optional[list[int]] = None
+
+
+class R3ReminderPreviewItemOut(BaseModel):
+    customer_id: int
+    customer_name: str
+    phone: str
+    preferred_language: str
+    balance_paise: int
+    balance_display: str
+    whatsapp_opted_in: bool
+    sms_opted_in: bool
+    eligible_whatsapp: bool
+    eligible_sms: bool
+    message_text: str
+
+
+class R3ReminderDispatchOut(BaseModel):
+    job_id: int
+    shop_id: int
+    billing_period: str
+    channel: ChannelKind
+    total_targeted: int
+    sent_count: int
+    skipped_count: int
+    is_simulated: bool
+    simulation_notice: str
+    items: list[dict]
+
+
+class R3ReminderLogOut(BaseModel):
+    id: int
+    job_id: int
+    shop_id: int
+    customer_id: int
+    customer_name: str
+    billing_period: str
+    channel: str
+    status: str
+    is_simulated: bool
+    message_text: str
+    created_at: str
+
+
+class R3ShopSettingsUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    location: Optional[str] = Field(default=None, max_length=200)
+    default_language: Optional[SupportedLang] = None
+    timezone: Optional[str] = Field(default=None, min_length=3, max_length=64)
+
+
+class R3ShopSettingsOut(BaseModel):
+    shop_id: int
+    name: str
+    location: str
+    default_language: str
+    timezone: str
+    status: str
+    role: str

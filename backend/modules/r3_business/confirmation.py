@@ -1,0 +1,208 @@
+"""Server-signed confirmation tokens bound to user, session, shop, and shop context version."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+
+class ConfirmationTokenError(ValueError):
+    """Raised when a transaction confirmation token is invalid, expired, or mismatched."""
+
+
+@dataclass(frozen=True)
+class ConfirmationPayload:
+    user_id: int
+    session_id: int
+    shop_id: int
+    shop_context_version: int
+    customer_id: int
+    tx_type: str
+    amount_paise: int
+    client_tx_id: str
+    expected_balance_paise: int
+    exp: int
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(segment: str) -> bytes:
+    padding = "=" * (-len(segment) % 4)
+    return base64.urlsafe_b64decode(segment + padding)
+
+
+def sign_confirmation_token(
+    *,
+    secret: str,
+    user_id: int,
+    session_id: int,
+    shop_id: int,
+    shop_context_version: int,
+    customer_id: int,
+    tx_type: str,
+    amount_paise: int,
+    client_tx_id: str,
+    expected_balance_paise: int,
+    ttl_seconds: int = 300,
+    now_ts: Optional[int] = None,
+) -> str:
+    """Create an HMAC-SHA256 signed confirmation token bound to exact preview state."""
+    issued = int(time.time()) if now_ts is None else int(now_ts)
+    body = {
+        "uid": user_id,
+        "sid": session_id,
+        "shop": shop_id,
+        "scv": shop_context_version,
+        "cid": customer_id,
+        "typ": tx_type,
+        "amt": amount_paise,
+        "ctx": client_tx_id,
+        "bal": expected_balance_paise,
+        "exp": issued + ttl_seconds,
+    }
+    encoded = _b64url_encode(json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
+    return f"{encoded}.{_b64url_encode(sig)}"
+
+
+def verify_confirmation_token(
+    *,
+    secret: str,
+    token: str,
+    expected_user_id: int,
+    expected_session_id: int,
+    expected_shop_id: int,
+    expected_shop_context_version: int,
+    expected_customer_id: int,
+    expected_tx_type: str,
+    expected_amount_paise: int,
+    expected_client_tx_id: str,
+    now_ts: Optional[int] = None,
+) -> ConfirmationPayload:
+    """Verify signature, expiration, and strict context/payload binding."""
+    if not token or "." not in token:
+        raise ConfirmationTokenError("Missing or malformed confirmation token.")
+    parts = token.split(".")
+    if len(parts) != 2:
+        raise ConfirmationTokenError("Malformed confirmation token.")
+    encoded, sig_b64 = parts
+    try:
+        actual_sig = _b64url_decode(sig_b64)
+        expected_sig = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
+        if not hmac.compare_digest(actual_sig, expected_sig):
+            raise ConfirmationTokenError("Invalid confirmation token signature.")
+        raw_json = _b64url_decode(encoded).decode("utf-8")
+        data = json.loads(raw_json)
+    except ConfirmationTokenError:
+        raise
+    except Exception as exc:
+        raise ConfirmationTokenError("Malformed confirmation token payload.") from exc
+
+    if not isinstance(data, dict):
+        raise ConfirmationTokenError("Invalid confirmation token structure.")
+
+    required_keys = {"uid", "sid", "shop", "scv", "cid", "typ", "amt", "ctx", "bal", "exp"}
+    if not required_keys.issubset(data.keys()):
+        raise ConfirmationTokenError("Incomplete confirmation token.")
+
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    if int(data["exp"]) < now:
+        raise ConfirmationTokenError("Confirmation token has expired. Please preview again.")
+
+    if (
+        int(data["uid"]) != expected_user_id
+        or int(data["sid"]) != expected_session_id
+        or int(data["shop"]) != expected_shop_id
+        or int(data["scv"]) != expected_shop_context_version
+    ):
+        raise ConfirmationTokenError(
+            "Confirmation is no longer valid for the current shop or session. Please preview again."
+        )
+
+    if (
+        int(data["cid"]) != expected_customer_id
+        or str(data["typ"]) != expected_tx_type
+        or int(data["amt"]) != expected_amount_paise
+        or str(data["ctx"]) != expected_client_tx_id
+    ):
+        raise ConfirmationTokenError("Confirmation token does not match transaction details.")
+
+    return ConfirmationPayload(
+        user_id=int(data["uid"]),
+        session_id=int(data["sid"]),
+        shop_id=int(data["shop"]),
+        shop_context_version=int(data["scv"]),
+        customer_id=int(data["cid"]),
+        tx_type=str(data["typ"]),
+        amount_paise=int(data["amt"]),
+        client_tx_id=str(data["ctx"]),
+        expected_balance_paise=int(data["bal"]),
+        exp=int(data["exp"]),
+    )
+
+
+def verify_confirmation_token_for_cancel(
+    *,
+    secret: str,
+    token: str,
+    expected_user_id: int,
+    expected_session_id: int,
+    expected_shop_id: int,
+    expected_shop_context_version: int,
+    expected_client_tx_id: str,
+    now_ts: Optional[int] = None,
+) -> ConfirmationPayload:
+    """Verify signature and session/shop/client_tx_id binding for cancelling a pending confirmation."""
+    if not token or "." not in token:
+        raise ConfirmationTokenError("Missing or malformed confirmation token.")
+    parts = token.split(".")
+    if len(parts) != 2:
+        raise ConfirmationTokenError("Malformed confirmation token.")
+    encoded, sig_b64 = parts
+    try:
+        actual_sig = _b64url_decode(sig_b64)
+        expected_sig = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
+        if not hmac.compare_digest(actual_sig, expected_sig):
+            raise ConfirmationTokenError("Invalid confirmation token signature.")
+        data = json.loads(_b64url_decode(encoded).decode("utf-8"))
+    except ConfirmationTokenError:
+        raise
+    except Exception as exc:
+        raise ConfirmationTokenError("Malformed confirmation token payload.") from exc
+
+    required_keys = {"uid", "sid", "shop", "scv", "cid", "typ", "amt", "ctx", "bal", "exp"}
+    if not isinstance(data, dict) or not required_keys.issubset(data.keys()):
+        raise ConfirmationTokenError("Incomplete confirmation token.")
+
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    if int(data["exp"]) < now:
+        raise ConfirmationTokenError("Confirmation token has already expired.")
+
+    if (
+        int(data["uid"]) != expected_user_id
+        or int(data["sid"]) != expected_session_id
+        or int(data["shop"]) != expected_shop_id
+        or int(data["scv"]) != expected_shop_context_version
+        or str(data["ctx"]) != expected_client_tx_id
+    ):
+        raise ConfirmationTokenError("Confirmation token does not match current session or transaction.")
+
+    return ConfirmationPayload(
+        user_id=int(data["uid"]),
+        session_id=int(data["sid"]),
+        shop_id=int(data["shop"]),
+        shop_context_version=int(data["scv"]),
+        customer_id=int(data["cid"]),
+        tx_type=str(data["typ"]),
+        amount_paise=int(data["amt"]),
+        client_tx_id=str(data["ctx"]),
+        expected_balance_paise=int(data["bal"]),
+        exp=int(data["exp"]),
+    )

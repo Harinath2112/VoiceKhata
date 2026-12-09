@@ -97,6 +97,7 @@ class AuthSession(Base):
     active_shop_id: Mapped[Optional[int]] = mapped_column(
         PKBigInt, ForeignKey("shops.id", ondelete="RESTRICT"), nullable=True
     )
+    shop_context_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

@@ -223,3 +223,185 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
     assert summary.reconciled is True
     assert summary.imported_customers == 5
     assert summary.imported_transactions == 8
+
+
+@pytest.mark.postgres
+def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> None:
+    """Verify Phase 4 migration 0004, multi-shop isolation, shop-switch invalidation, and PG locking."""
+    _require_postgres_enabled()
+    cfg = _pg_config()
+    engine = create_db_engine(cfg)
+    _run_alembic("upgrade", "head")
+
+    from backend.db.models import AuthSession, Shop, ShopMembership, utc_now
+
+    factory = create_session_factory(engine)
+    auth_cfg = get_auth_config(
+        env="test",
+        auth_secret="pg-test-auth-secret-32-chars-min-001",
+        otp_secret="pg-test-otp-secret-32-chars-min-0002",
+        refresh_secret="pg-test-refresh-secret-32-chars-0003",
+        allow_simulated_otp=True,
+        legacy_routes_enabled=False,
+    )
+    provider = SimulatedDevOtpProvider(expose_preview=False)
+    app = create_app(
+        seed_demo=False,
+        auth_config=auth_cfg,
+        otp_provider=provider,
+    )
+
+    with TestClient(app) as client_a, TestClient(app) as client_b:
+        r1 = client_a.post(
+            "/api/auth/register/request-otp",
+            json={
+                "phone": "9888811111",
+                "shop_name": "PG Shop A",
+                "location": "Hyderabad",
+                "preferred_language": "en-IN",
+                "terms_accepted": True,
+            },
+        )
+        assert r1.status_code == 200
+        otp1 = provider.get_latest_for_test("+919888811111", "REGISTER")
+        assert otp1 is not None
+        v1 = client_a.post(
+            "/api/auth/register/verify-otp",
+            json={
+                "challenge_id": r1.json()["challenge_id"],
+                "phone": "9888811111",
+                "otp": otp1,
+            },
+        )
+        assert v1.status_code in (200, 201)
+        tok_a = v1.json()["access_token"]
+        user_a = v1.json()["user"]["id"]
+        shop_a = v1.json()["active_shop_id"]
+        headers_a = {"Authorization": f"Bearer {tok_a}"}
+
+        r2 = client_b.post(
+            "/api/auth/register/request-otp",
+            json={
+                "phone": "9888822222",
+                "shop_name": "PG Shop B",
+                "location": "Bengaluru",
+                "preferred_language": "en-IN",
+                "terms_accepted": True,
+            },
+        )
+        assert r2.status_code == 200
+        otp2 = provider.get_latest_for_test("+919888822222", "REGISTER")
+        assert otp2 is not None
+        v2 = client_b.post(
+            "/api/auth/register/verify-otp",
+            json={
+                "challenge_id": r2.json()["challenge_id"],
+                "phone": "9888822222",
+                "otp": otp2,
+            },
+        )
+        assert v2.status_code in (200, 201)
+        tok_b = v2.json()["access_token"]
+        headers_b = {"Authorization": f"Bearer {tok_b}"}
+
+        # Create customer in Shop A & verify Shop B gets 404
+        c_a = client_a.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": "PG Customer", "phone": "9888833333"},
+        ).json()
+        cid_a = c_a["id"]
+        assert client_b.get(f"/api/r3/customers/{cid_a}", headers=headers_b).status_code == 404
+
+        # Add Shop B membership for user_a and test A -> B -> A confirmation invalidation
+        with factory() as s:
+            shop_b_row = s.query(Shop).filter(Shop.name == "PG Shop B").one()
+            shop_b_id = shop_b_row.id
+            s.add(
+                ShopMembership(
+                    shop_id=shop_b_id,
+                    user_id=user_a,
+                    role="OWNER",
+                    status="ACTIVE",
+                    created_at=utc_now(),
+                )
+            )
+            sess_row = s.query(AuthSession).filter(AuthSession.user_id == user_a).first()
+            assert sess_row is not None and sess_row.shop_context_version >= 1
+            s.commit()
+
+        prev = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": cid_a, "tx_type": "CREDIT", "amount_rupees": 500},
+        ).json()
+
+        assert client_a.post("/api/auth/select-shop", headers=headers_a, json={"shop_id": shop_b_id}).status_code == 200
+        sel_back = client_a.post("/api/auth/select-shop", headers=headers_a, json={"shop_id": shop_a})
+        assert sel_back.status_code == 200
+        headers_a = {"Authorization": f"Bearer {sel_back.json()['access_token']}"}
+
+        stale = client_a.post(
+            "/api/r3/transactions",
+            headers=headers_a,
+            json={
+                "customer_id": cid_a,
+                "tx_type": "CREDIT",
+                "amount_paise": 50000,
+                "client_tx_id": prev["client_tx_id"],
+                "confirmation_token": prev["confirmation_token"],
+            },
+        )
+        assert stale.status_code == 400
+
+        # Commit Rs 500 credit, then test concurrent Rs 400 repayments under PG FOR UPDATE
+        prev2 = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": cid_a, "tx_type": "CREDIT", "amount_rupees": 500},
+        ).json()
+        assert (
+            client_a.post(
+                "/api/r3/transactions",
+                headers=headers_a,
+                json={
+                    "customer_id": cid_a,
+                    "tx_type": "CREDIT",
+                    "amount_paise": 50000,
+                    "client_tx_id": prev2["client_tx_id"],
+                    "confirmation_token": prev2["confirmation_token"],
+                },
+            ).status_code
+            == 201
+        )
+
+        p1 = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": cid_a, "tx_type": "PAYMENT", "amount_rupees": 400},
+        ).json()
+        p2 = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": cid_a, "tx_type": "PAYMENT", "amount_rupees": 400},
+        ).json()
+
+        def _pg_pay(p):
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/transactions",
+                    headers=headers_a,
+                    json={
+                        "customer_id": cid_a,
+                        "tx_type": "PAYMENT",
+                        "amount_paise": 40000,
+                        "client_tx_id": p["client_tx_id"],
+                        "confirmation_token": p["confirmation_token"],
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            resps = list(pool.map(_pg_pay, [p1, p2]))
+
+        assert sorted(r.status_code for r in resps) in ([201, 400], [201, 409])
+        assert client_a.get(f"/api/r3/customers/{cid_a}", headers=headers_a).json()["customer"]["balance_paise"] == 10000

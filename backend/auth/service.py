@@ -701,11 +701,16 @@ class AuthService:
             if membership is None:
                 raise AuthServiceError("You do not have active access to this shop.", status_code=403)
 
+            shop = session.get(Shop, shop_id)
+            if shop is None or shop.status != "ACTIVE":
+                raise AuthServiceError("Shop is inactive or unavailable.", status_code=403)
+
             auth_sess = session.get(AuthSession, session_id)
-            if auth_sess is None or auth_sess.revoked_at is not None:
+            if auth_sess is None or auth_sess.revoked_at is not None or auth_sess.user_id != user_id:
                 raise AuthServiceError("Session has been revoked.", status_code=401)
 
             auth_sess.active_shop_id = shop_id
+            auth_sess.shop_context_version = (auth_sess.shop_context_version or 1) + 1
             auth_sess.last_used_at = utc_now()
 
             access_token = create_access_token(

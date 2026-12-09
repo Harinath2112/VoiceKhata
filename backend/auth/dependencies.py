@@ -8,9 +8,10 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from fastapi import Depends, Header, HTTPException, Request, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from backend.db.models import AuthSession, User, utc_now
+from backend.db.models import AuthSession, Shop, ShopMembership, User, utc_now
 
 from .config import AuthConfig
 from .security import TokenValidationError, decode_access_token
@@ -21,6 +22,21 @@ class AuthContext:
     user_id: int
     session_id: int
     active_shop_id: Optional[int]
+
+
+@dataclass(frozen=True)
+class ShopContext:
+    """Server-verified active shop context derived from persisted session & membership."""
+
+    user_id: int
+    session_id: int
+    shop_id: int
+    shop_name: str
+    shop_location: str
+    default_language: str
+    timezone: str
+    role: str
+    shop_context_version: int
 
 
 def _extract_origin(request: Request) -> Optional[str]:
@@ -89,7 +105,6 @@ def make_current_auth_dependency(
 
         user_id = int(payload["sub"])
         session_id = int(payload["sid"])
-        active_shop_id = payload.get("shop_id")
 
         session = session_factory()
         try:
@@ -121,9 +136,109 @@ def make_current_auth_dependency(
             return AuthContext(
                 user_id=user_id,
                 session_id=session_id,
-                active_shop_id=int(active_shop_id) if active_shop_id is not None else None,
+                active_shop_id=auth_sess.active_shop_id,
             )
         finally:
             session.close()
 
     return _get_current_auth
+
+
+def make_current_shop_dependency(
+    *,
+    config: AuthConfig,
+    session_factory: sessionmaker[Session],
+):
+    """Derive active shop solely from server-side session state, membership, and shop status."""
+
+    def _get_current_shop(
+        authorization: Optional[str] = Header(default=None),
+    ) -> ShopContext:
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required.",
+            )
+        token = authorization[7:].strip()
+        try:
+            payload = decode_access_token(
+                token=token,
+                secret=config.auth_secret,
+                issuer=config.jwt_issuer,
+                audience=config.jwt_audience,
+            )
+        except TokenValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=str(exc),
+            ) from exc
+
+        user_id = int(payload["sub"])
+        session_id = int(payload["sid"])
+
+        session = session_factory()
+        try:
+            auth_sess = session.get(AuthSession, session_id)
+            now = utc_now()
+            if (
+                auth_sess is None
+                or auth_sess.user_id != user_id
+                or auth_sess.revoked_at is not None
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session is invalid or has been revoked.",
+                )
+            exp = auth_sess.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if exp <= now:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session has expired.",
+                )
+            user = session.get(User, user_id)
+            if user is None or user.status != "ACTIVE" or not user.is_verified:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Account is disabled or unverified.",
+                )
+            shop_id = auth_sess.active_shop_id
+            if shop_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No active shop selected for this session.",
+                )
+            shop = session.get(Shop, shop_id)
+            if shop is None or shop.status != "ACTIVE":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Active shop is inactive or unavailable.",
+                )
+            membership = session.scalar(
+                select(ShopMembership).where(
+                    ShopMembership.user_id == user_id,
+                    ShopMembership.shop_id == shop_id,
+                    ShopMembership.status == "ACTIVE",
+                )
+            )
+            if membership is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You do not have active access to this shop.",
+                )
+            return ShopContext(
+                user_id=user_id,
+                session_id=session_id,
+                shop_id=shop.id,
+                shop_name=shop.name,
+                shop_location=shop.location,
+                default_language=shop.default_language,
+                timezone=shop.timezone,
+                role=membership.role,
+                shop_context_version=auth_sess.shop_context_version or 1,
+            )
+        finally:
+            session.close()
+
+    return _get_current_shop

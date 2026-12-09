@@ -1,0 +1,630 @@
+"""Phase 4 comprehensive multi-shop tenant isolation and Round 3 business tests."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from backend.auth.config import AuthConfig, get_auth_config
+from backend.auth.otp_provider import SimulatedDevOtpProvider
+from backend.db.config import get_database_config
+from backend.db.models import Shop, ShopMembership, utc_now
+from backend.db.session import create_db_engine, create_session_factory
+from backend.main import create_app
+
+
+def _build_app(tmp_path: Path):
+    db_file = tmp_path / "r3_multi_shop.db"
+    db_cfg = get_database_config(
+        env="test",
+        sqlite_path=str(db_file),
+        seed_demo=False,
+    )
+    auth_cfg = get_auth_config(
+        env="test",
+        auth_secret="test-auth-secret-32-chars-minimum-01",
+        otp_secret="test-otp-secret-32-chars-minimum-002",
+        refresh_secret="test-refresh-secret-32-chars-min-003",
+        allow_simulated_otp=True,
+        legacy_routes_enabled=False,
+    )
+    provider = SimulatedDevOtpProvider(expose_preview=False)
+    app = create_app(
+        db_path=str(tmp_path / "unused_legacy.db"),
+        seed_demo=False,
+        r3_sqlite_path=str(db_file),
+        auth_config=auth_cfg,
+        otp_provider=provider,
+    )
+    engine = create_db_engine(db_cfg)
+    factory = create_session_factory(engine)
+    return app, factory, provider
+
+
+def _register_shop(client: TestClient, provider: SimulatedDevOtpProvider, *, phone: str, shop_name: str):
+    req = client.post(
+        "/api/auth/register/request-otp",
+        json={
+            "phone": phone,
+            "shop_name": shop_name,
+            "location": "Hyderabad",
+            "preferred_language": "en-IN",
+            "terms_accepted": True,
+        },
+    )
+    assert req.status_code == 200
+    cid = req.json()["challenge_id"]
+    norm_phone = "+91" + phone[-10:]
+    otp = provider.get_latest_for_test(norm_phone, "REGISTER")
+    assert otp is not None
+    ver = client.post(
+        "/api/auth/register/verify-otp",
+        json={"challenge_id": cid, "phone": phone, "otp": otp},
+    )
+    assert ver.status_code in (200, 201)
+    data = ver.json()
+    return data["access_token"], data["user"]["id"], data["active_shop_id"]
+
+
+def test_multi_shop_isolation_empty_shop_and_stale_jwt_override(tmp_path: Path) -> None:
+    app, factory, provider = _build_app(tmp_path)
+    with TestClient(app) as client_a, TestClient(app) as client_b:
+        tok_a, user_a, shop_a = _register_shop(
+            client_a, provider, phone="9876543210", shop_name="Alpha Kirana"
+        )
+        tok_b, _user_b, shop_b = _register_shop(
+            client_b, provider, phone="9876543211", shop_name="Beta Stores"
+        )
+        headers_a = {"Authorization": f"Bearer {tok_a}"}
+        headers_b = {"Authorization": f"Bearer {tok_b}"}
+
+        # Newly registered shop starts completely empty
+        dash_a = client_a.get("/api/r3/dashboard", headers=headers_a)
+        assert dash_a.status_code == 200
+        assert dash_a.json()["customers_count"] == 0
+        assert dash_a.json()["total_outstanding_paise"] == 0
+
+        # Create same-named customer in both shops, optional phone, default consents False
+        c_a = client_a.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": "Ramesh Kumar", "phone": ""},
+        )
+        assert c_a.status_code == 201
+        cid_a = c_a.json()["id"]
+        assert c_a.json()["whatsapp_opted_in"] is False
+        assert c_a.json()["sms_opted_in"] is False
+
+        # Duplicate name allowed in same shop
+        c_a2 = client_a.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": "Ramesh Kumar", "phone": "9988776655"},
+        )
+        assert c_a2.status_code == 201
+
+        c_b = client_b.post(
+            "/api/r3/customers",
+            headers=headers_b,
+            json={"name": "Ramesh Kumar", "phone": "9123456789"},
+        )
+        assert c_b.status_code == 201
+        cid_b = c_b.json()["id"]
+
+        # Shop B cannot read, edit, archive, consent, or transact on Shop A's customer
+        assert client_b.get(f"/api/r3/customers/{cid_a}", headers=headers_b).status_code == 404
+        assert (
+            client_b.patch(
+                f"/api/r3/customers/{cid_a}",
+                headers=headers_b,
+                json={"name": "Hijack"},
+            ).status_code
+            == 404
+        )
+        assert client_b.post(f"/api/r3/customers/{cid_a}/archive", headers=headers_b).status_code == 404
+        assert (
+            client_b.patch(
+                f"/api/r3/customers/{cid_a}/consents",
+                headers=headers_b,
+                json={"whatsapp_opted_in": True},
+            ).status_code
+            == 404
+        )
+        assert (
+            client_b.post(
+                "/api/r3/transactions/preview",
+                headers=headers_b,
+                json={"customer_id": cid_a, "tx_type": "CREDIT", "amount_rupees": 100},
+            ).status_code
+            == 404
+        )
+
+        # Grant user_a OWNER membership in shop_b and test stale JWT shop_id override
+        with factory() as s:
+            s.add(
+                ShopMembership(
+                    shop_id=shop_b,
+                    user_id=user_a,
+                    role="OWNER",
+                    status="ACTIVE",
+                    created_at=utc_now(),
+                )
+            )
+            s.commit()
+
+        # Switch user_a's session to shop_b
+        sel = client_a.post(
+            "/api/auth/select-shop",
+            headers=headers_a,
+            json={"shop_id": shop_b},
+        )
+        assert sel.status_code == 200
+
+        # Even if user_a replays the OLD tok_a (which has JWT claim shop_id=shop_a),
+        # server-side auth_sessions.active_shop_id is shop_b, so Shop A customer is 404 and Shop B customer is 200!
+        assert client_a.get(f"/api/r3/customers/{cid_a}", headers=headers_a).status_code == 404
+        assert client_a.get(f"/api/r3/customers/{cid_b}", headers=headers_a).status_code == 200
+
+
+def test_confirmation_binding_shop_switch_idempotency_overpayment_and_concurrency(
+    tmp_path: Path,
+) -> None:
+    app, factory, provider = _build_app(tmp_path)
+    with TestClient(app) as client:
+        tok_a, user_a, shop_a = _register_shop(
+            client, provider, phone="9876543220", shop_name="Shop One"
+        )
+        headers = {"Authorization": f"Bearer {tok_a}"}
+
+        # Create a second shop for user_a so we can switch A -> B -> A
+        with factory() as s:
+            shop_b = Shop(name="Shop Two", status="ACTIVE", created_at=utc_now())
+            s.add(shop_b)
+            s.flush()
+            s.add(
+                ShopMembership(
+                    shop_id=shop_b.id,
+                    user_id=user_a,
+                    role="OWNER",
+                    status="ACTIVE",
+                    created_at=utc_now(),
+                )
+            )
+            s.commit()
+            shop_b_id = shop_b.id
+
+        cust = client.post(
+            "/api/r3/customers",
+            headers=headers,
+            json={"name": "Suresh Sharma", "phone": "9876500001"},
+        ).json()
+        cid = cust["id"]
+
+        # Preview credit of Rs 500
+        prev = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": 500},
+        )
+        assert prev.status_code == 200
+        pdata = prev.json()
+
+        # Tampered token rejected
+        bad = client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 50000,
+                "client_tx_id": pdata["client_tx_id"],
+                "confirmation_token": pdata["confirmation_token"] + "x",
+            },
+        )
+        assert bad.status_code == 400
+
+        # Mismatched amount rejected
+        bad_amt = client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 90000,
+                "client_tx_id": pdata["client_tx_id"],
+                "confirmation_token": pdata["confirmation_token"],
+            },
+        )
+        assert bad_amt.status_code == 400
+
+        # Switch A -> B -> A: old confirmation_token MUST become invalid!
+        assert client.post("/api/auth/select-shop", headers=headers, json={"shop_id": shop_b_id}).status_code == 200
+        sel_back = client.post("/api/auth/select-shop", headers=headers, json={"shop_id": shop_a})
+        assert sel_back.status_code == 200
+        headers = {"Authorization": f"Bearer {sel_back.json()['access_token']}"}
+
+        stale_confirm = client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 50000,
+                "client_tx_id": pdata["client_tx_id"],
+                "confirmation_token": pdata["confirmation_token"],
+            },
+        )
+        assert stale_confirm.status_code == 400
+
+        # Fresh preview -> commit succeeds
+        prev2 = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": 500},
+        ).json()
+        commit1 = client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 50000,
+                "client_tx_id": prev2["client_tx_id"],
+                "confirmation_token": prev2["confirmation_token"],
+            },
+        )
+        assert commit1.status_code == 201
+
+        # Idempotent retry returns 200 with duplicate_prevented=True
+        commit_dup = client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 50000,
+                "client_tx_id": prev2["client_tx_id"],
+                "confirmation_token": prev2["confirmation_token"],
+            },
+        )
+        assert commit_dup.status_code == 200
+        assert commit_dup.json()["duplicate_prevented"] is True
+
+        # Idempotency conflict with different payload returns 409
+        prev_conflict = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_rupees": 100,
+                "client_tx_id": prev2["client_tx_id"],
+            },
+        ).json()
+        conflict_resp = client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 10000,
+                "client_tx_id": prev2["client_tx_id"],
+                "confirmation_token": prev_conflict["confirmation_token"],
+            },
+        )
+        assert conflict_resp.status_code == 409
+
+        # Overpayment (> Rs 500) rejected
+        overpay = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers,
+            json={"customer_id": cid, "tx_type": "PAYMENT", "amount_rupees": 600},
+        )
+        assert overpay.status_code == 400
+
+        # Concurrent repayments of Rs 400 each against Rs 500 balance: only 1 succeeds
+        p1 = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers,
+            json={"customer_id": cid, "tx_type": "PAYMENT", "amount_rupees": 400},
+        ).json()
+        p2 = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers,
+            json={"customer_id": cid, "tx_type": "PAYMENT", "amount_rupees": 400},
+        ).json()
+
+        def _commit_pay(p):
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/transactions",
+                    headers=headers,
+                    json={
+                        "customer_id": cid,
+                        "tx_type": "PAYMENT",
+                        "amount_paise": 40000,
+                        "client_tx_id": p["client_tx_id"],
+                        "confirmation_token": p["confirmation_token"],
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            resps = list(pool.map(_commit_pay, [p1, p2]))
+
+        statuses = sorted(r.status_code for r in resps)
+        assert statuses in ([201, 400], [201, 409])
+        detail = client.get(f"/api/r3/customers/{cid}", headers=headers).json()
+        assert detail["customer"]["balance_paise"] == 10000
+
+
+def test_voice_reminders_consents_archive_and_role_settings(tmp_path: Path) -> None:
+    app, factory, provider = _build_app(tmp_path)
+    with TestClient(app) as client_owner, TestClient(app) as client_emp:
+        tok_owner, _uid, shop_id = _register_shop(
+            client_owner, provider, phone="9876543230", shop_name="Lakshmi Mart"
+        )
+        headers_owner = {"Authorization": f"Bearer {tok_owner}"}
+
+        # Register employee user and add EMPLOYEE membership to shop_id
+        tok_emp, emp_uid, _emp_shop = _register_shop(
+            client_emp, provider, phone="9876543231", shop_name="Emp Own Shop"
+        )
+        with factory() as s:
+            s.add(
+                ShopMembership(
+                    shop_id=shop_id,
+                    user_id=emp_uid,
+                    role="EMPLOYEE",
+                    status="ACTIVE",
+                    created_at=utc_now(),
+                )
+            )
+            s.commit()
+
+        sel_emp = client_emp.post(
+            "/api/auth/select-shop",
+            headers={"Authorization": f"Bearer {tok_emp}"},
+            json={"shop_id": shop_id},
+        )
+        headers_emp = {"Authorization": f"Bearer {sel_emp.json()['access_token']}"}
+
+        # Employee can read settings but cannot update them (403)
+        assert client_emp.get("/api/r3/settings", headers=headers_emp).status_code == 200
+        assert (
+            client_emp.patch(
+                "/api/r3/settings",
+                headers=headers_emp,
+                json={"name": "Unauthorized Rename"},
+            ).status_code
+            == 403
+        )
+        # Owner can update settings
+        upd_set = client_owner.patch(
+            "/api/r3/settings",
+            headers=headers_owner,
+            json={"name": "Lakshmi Super Mart", "default_language": "hi-IN"},
+        )
+        assert upd_set.status_code == 200
+        assert upd_set.json()["name"] == "Lakshmi Super Mart"
+
+        # Create customer and test voice parse -> signed confirmation -> commit
+        cust = client_owner.post(
+            "/api/r3/customers",
+            headers=headers_owner,
+            json={"name": "Ramesh Reddy", "phone": "9876511111"},
+        ).json()
+        cid = cust["id"]
+
+        vp = client_owner.post(
+            "/api/r3/voice/parse",
+            headers=headers_owner,
+            json={"transcript": "Add 250 credit to Ramesh Reddy", "language": "en-IN"},
+        )
+        assert vp.status_code == 200
+        vdata = vp.json()
+        assert vdata["intent"] == "CREDIT"
+        assert vdata["can_commit"] is True
+        assert vdata["confirmation_token"]
+
+        vc = client_owner.post(
+            "/api/r3/transactions",
+            headers=headers_owner,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 25000,
+                "source": "VOICE",
+                "raw_transcript": vdata["transcript"],
+                "client_tx_id": vdata["client_tx_id"],
+                "confirmation_token": vdata["confirmation_token"],
+            },
+        )
+        assert vc.status_code == 201
+
+        # Independent WhatsApp vs SMS consent
+        cons = client_owner.patch(
+            f"/api/r3/customers/{cid}/consents",
+            headers=headers_owner,
+            json={"whatsapp_opted_in": True},
+        )
+        assert cons.status_code == 200
+        assert cons.json()["whatsapp_opted_in"] is True
+        assert cons.json()["sms_opted_in"] is False
+
+        # Simulated WhatsApp dispatch succeeds; SMS dispatch skips
+        wa_disp = client_owner.post(
+            "/api/r3/reminders/dispatch",
+            headers=headers_owner,
+            json={"channel": "WHATSAPP"},
+        )
+        assert wa_disp.status_code == 200
+        assert wa_disp.json()["sent_count"] == 1
+        assert wa_disp.json()["is_simulated"] is True
+
+        sms_disp = client_owner.post(
+            "/api/r3/reminders/dispatch",
+            headers=headers_owner,
+            json={"channel": "SMS"},
+        )
+        assert sms_disp.status_code == 200
+        assert sms_disp.json()["sent_count"] == 0
+        assert sms_disp.json()["skipped_count"] == 1
+
+        # Archival preserves history and blocks new transactions
+        arch = client_owner.post(f"/api/r3/customers/{cid}/archive", headers=headers_owner)
+        assert arch.status_code == 200
+        assert arch.json()["is_archived"] is True
+        detail = client_owner.get(f"/api/r3/customers/{cid}", headers=headers_owner).json()
+        assert len(detail["transactions"]) == 1
+        assert (
+            client_owner.post(
+                "/api/r3/transactions/preview",
+                headers=headers_owner,
+                json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": 50},
+            ).status_code
+            == 400
+        )
+
+        # Inactive membership & inactive shop rejected
+        with factory() as s:
+            mem = s.query(ShopMembership).filter_by(user_id=emp_uid, shop_id=shop_id).one()
+            mem.status = "REVOKED"
+            s.commit()
+        assert client_emp.get("/api/r3/dashboard", headers=headers_emp).status_code == 403
+
+        with factory() as s:
+            shop = s.get(Shop, shop_id)
+            shop.status = "SUSPENDED"
+            s.commit()
+        assert client_owner.get("/api/r3/dashboard", headers=headers_owner).status_code == 403
+
+
+def test_confirmation_token_expiry_and_cross_user_rejection() -> None:
+    import pytest
+    from backend.modules.r3_business.confirmation import (
+        ConfirmationTokenError,
+        sign_confirmation_token,
+        verify_confirmation_token,
+    )
+
+    secret = "test-auth-secret-32-chars-minimum-01"
+    tok = sign_confirmation_token(
+        secret=secret,
+        user_id=1,
+        session_id=10,
+        shop_id=2,
+        shop_context_version=1,
+        customer_id=5,
+        tx_type="CREDIT",
+        amount_paise=15000,
+        client_tx_id="tx-exp-1",
+        expected_balance_paise=0,
+        ttl_seconds=300,
+        now_ts=1_000_000,
+    )
+    # Valid at t=1_000_100
+    payload = verify_confirmation_token(
+        secret=secret,
+        token=tok,
+        expected_user_id=1,
+        expected_session_id=10,
+        expected_shop_id=2,
+        expected_shop_context_version=1,
+        expected_customer_id=5,
+        expected_tx_type="CREDIT",
+        expected_amount_paise=15000,
+        expected_client_tx_id="tx-exp-1",
+        now_ts=1_000_100,
+    )
+    assert payload.amount_paise == 15000
+
+    # Expired at t=1_000_301
+    with pytest.raises(ConfirmationTokenError, match="expired"):
+        verify_confirmation_token(
+            secret=secret,
+            token=tok,
+            expected_user_id=1,
+            expected_session_id=10,
+            expected_shop_id=2,
+            expected_shop_context_version=1,
+            expected_customer_id=5,
+            expected_tx_type="CREDIT",
+            expected_amount_paise=15000,
+            expected_client_tx_id="tx-exp-1",
+            now_ts=1_000_301,
+        )
+
+    # Cross-user rejection
+    with pytest.raises(ConfirmationTokenError, match="no longer valid"):
+        verify_confirmation_token(
+            secret=secret,
+            token=tok,
+            expected_user_id=2,
+            expected_session_id=10,
+            expected_shop_id=2,
+            expected_shop_context_version=1,
+            expected_customer_id=5,
+            expected_tx_type="CREDIT",
+            expected_amount_paise=15000,
+            expected_client_tx_id="tx-exp-1",
+            now_ts=1_000_100,
+        )
+
+
+def test_cancelled_confirmation_creates_no_ledger_record_and_cannot_execute(tmp_path: Path) -> None:
+    app, _factory, provider = _build_app(tmp_path)
+    with TestClient(app) as client:
+        tok, _uid, _shop_id = _register_shop(
+            client, provider, phone="9876543240", shop_name="Cancel Test Shop"
+        )
+        headers = {"Authorization": f"Bearer {tok}"}
+
+        cust = client.post(
+            "/api/r3/customers",
+            headers=headers,
+            json={"name": "Kiran Rao", "phone": "9876599999"},
+        ).json()
+        cid = cust["id"]
+
+        prev = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": 300},
+        ).json()
+
+        # Cancel server-side
+        cancel_resp = client.post(
+            "/api/r3/transactions/cancel",
+            headers=headers,
+            json={
+                "client_tx_id": prev["client_tx_id"],
+                "confirmation_token": prev["confirmation_token"],
+            },
+        )
+        assert cancel_resp.status_code == 200
+        assert cancel_resp.json()["cancelled"] is True
+
+        # No ledger record created
+        txs = client.get(f"/api/r3/transactions?customer_id={cid}", headers=headers).json()
+        assert txs == []
+        detail = client.get(f"/api/r3/customers/{cid}", headers=headers).json()
+        assert detail["customer"]["balance_paise"] == 0
+
+        # Replaying cancelled confirmation must fail with 409
+        replay_resp = client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 30000,
+                "client_tx_id": prev["client_tx_id"],
+                "confirmation_token": prev["confirmation_token"],
+            },
+        )
+        assert replay_resp.status_code == 409
+
+        # Still zero ledger records
+        assert client.get(f"/api/r3/transactions?customer_id={cid}", headers=headers).json() == []

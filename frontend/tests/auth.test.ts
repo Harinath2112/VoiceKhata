@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { authApi, AuthApiError, validateIndianMobileInput } from '../src/services/authApi';
+import { isMatchingShopContext, r3Api } from '../src/services/r3Api';
 
 test('validateIndianMobileInput normalizes valid Indian numbers and rejects invalid ones', () => {
   assert.deepEqual(validateIndianMobileInput('9876543210'), {
@@ -102,6 +103,84 @@ test('authApi sends credentials: include, Bearer token, and never touches localS
   }
 });
 
+test('r3Api uses /api/r3/* endpoints with Bearer token and protects against stale shop responses', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, init });
+    if (url === '/api/r3/dashboard') {
+      return new Response(
+        JSON.stringify({
+          shop_id: 2,
+          shop_name: 'Shop Two',
+          shop_location: 'Hyderabad',
+          default_language: 'en-IN',
+          timezone: 'Asia/Kolkata',
+          role: 'OWNER',
+          shop_context_version: 1,
+          total_outstanding_paise: 0,
+          total_outstanding_display: '₹0',
+          total_credit_today_paise: 0,
+          total_credit_today_display: '₹0',
+          total_payments_today_paise: 0,
+          total_payments_today_display: '₹0',
+          customers_count: 0,
+          customers_with_dues_count: 0,
+          transactions_today_count: 0,
+          top_dues: [],
+          recent_transactions: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        id: 10,
+        shop_id: 2,
+        customer_id: 5,
+        customer_name: 'Ramesh',
+        tx_type: 'CREDIT',
+        amount_paise: 15000,
+        amount_display: '₹150',
+        note: '',
+        source: 'MANUAL',
+        raw_transcript: '',
+        client_tx_id: 'tx-123',
+        reverses_tx_id: null,
+        created_by_user_id: 1,
+        created_at: '2026-12-09T00:00:00Z',
+        duplicate_prevented: false,
+      }),
+      { status: 201, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const dash = await r3Api.getDashboard('token-123');
+    assert.equal(calls[0].url, '/api/r3/dashboard');
+    assert.equal(calls[0].init?.credentials, 'include');
+    const authHeader = (calls[0].init?.headers as Headers).get('Authorization');
+    assert.equal(authHeader, 'Bearer token-123');
+
+    // Stale shop response check
+    assert.equal(isMatchingShopContext(1, dash.shop_id), false);
+    assert.equal(isMatchingShopContext(2, dash.shop_id), true);
+
+    await r3Api.commitTransaction('token-123', {
+      customer_id: 5,
+      tx_type: 'CREDIT',
+      amount_paise: 15000,
+      client_tx_id: 'tx-123',
+      confirmation_token: 'signed.tok',
+    });
+    assert.equal(calls[1].url, '/api/r3/transactions');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 test('authApi.refreshSession enforces single-flight deduplication for concurrent calls', async () => {
   let refreshFetchCount = 0;
   const origFetch = globalThis.fetch;
@@ -140,6 +219,84 @@ test('authApi.refreshSession enforces single-flight deduplication for concurrent
     assert.equal(a.access_token, 'single-flight-jwt');
     assert.equal(b.access_token, 'single-flight-jwt');
     assert.equal(c.access_token, 'single-flight-jwt');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('r3Api uses /api/r3/* endpoints with Bearer token and protects against stale shop responses', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, init });
+    if (url === '/api/r3/dashboard') {
+      return new Response(
+        JSON.stringify({
+          shop_id: 2,
+          shop_name: 'Shop Two',
+          shop_location: 'Hyderabad',
+          default_language: 'en-IN',
+          timezone: 'Asia/Kolkata',
+          role: 'OWNER',
+          shop_context_version: 1,
+          total_outstanding_paise: 0,
+          total_outstanding_display: '₹0',
+          total_credit_today_paise: 0,
+          total_credit_today_display: '₹0',
+          total_payments_today_paise: 0,
+          total_payments_today_display: '₹0',
+          customers_count: 0,
+          customers_with_dues_count: 0,
+          transactions_today_count: 0,
+          top_dues: [],
+          recent_transactions: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        id: 10,
+        shop_id: 2,
+        customer_id: 5,
+        customer_name: 'Ramesh',
+        tx_type: 'CREDIT',
+        amount_paise: 15000,
+        amount_display: '₹150',
+        note: '',
+        source: 'MANUAL',
+        raw_transcript: '',
+        client_tx_id: 'tx-123',
+        reverses_tx_id: null,
+        created_by_user_id: 1,
+        created_at: '2026-12-09T00:00:00Z',
+        duplicate_prevented: false,
+      }),
+      { status: 201, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const dash = await r3Api.getDashboard('token-123');
+    assert.equal(calls[0].url, '/api/r3/dashboard');
+    assert.equal(calls[0].init?.credentials, 'include');
+    const authHeader = (calls[0].init?.headers as Headers).get('Authorization');
+    assert.equal(authHeader, 'Bearer token-123');
+
+    // Stale shop response check
+    assert.equal(isMatchingShopContext(1, dash.shop_id), false);
+    assert.equal(isMatchingShopContext(2, dash.shop_id), true);
+
+    await r3Api.commitTransaction('token-123', {
+      customer_id: 5,
+      tx_type: 'CREDIT',
+      amount_paise: 15000,
+      client_tx_id: 'tx-123',
+      confirmation_token: 'signed.tok',
+    });
+    assert.equal(calls[1].url, '/api/r3/transactions');
   } finally {
     globalThis.fetch = origFetch;
   }

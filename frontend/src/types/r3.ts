@@ -1,0 +1,174 @@
+export type R3Tab = 'dashboard' | 'voice' | 'customers' | 'reminders' | 'settings';
+
+export type R3SupportedLang = 'en-IN' | 'hi-IN' | 'te-IN' | 'kn-IN' | 'ta-IN';
+export type R3TxKind = 'CREDIT' | 'PAYMENT';
+export type R3ChannelKind = 'WHATSAPP' | 'SMS';
+
+export interface R3Customer {
+  id: number;
+  shop_id: number;
+  name: string;
+  normalized_name: string;
+  phone: string;
+  address: string;
+  preferred_language: R3SupportedLang | string;
+  balance_paise: number;
+  balance_display: string;
+  whatsapp_opted_in: boolean;
+  sms_opted_in: boolean;
+  is_archived: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface R3Transaction {
+  id: number;
+  shop_id: number;
+  customer_id: number;
+  customer_name: string;
+  tx_type: string;
+  amount_paise: number;
+  amount_display: string;
+  note: string;
+  source: string;
+  raw_transcript: string;
+  client_tx_id: string | null;
+  reverses_tx_id: number | null;
+  created_by_user_id: number | null;
+  created_at: string;
+  duplicate_prevented: boolean;
+}
+
+export interface R3CustomerDetail {
+  customer: R3Customer;
+  transactions: R3Transaction[];
+}
+
+export interface R3DashboardSummary {
+  shop_id: number;
+  shop_name: string;
+  shop_location: string;
+  default_language: string;
+  timezone: string;
+  role: string;
+  shop_context_version: number;
+  total_outstanding_paise: number;
+  total_outstanding_display: string;
+  total_credit_today_paise: number;
+  total_credit_today_display: string;
+  total_payments_today_paise: number;
+  total_payments_today_display: string;
+  customers_count: number;
+  customers_with_dues_count: number;
+  transactions_today_count: number;
+  top_dues: R3Customer[];
+  recent_transactions: R3Transaction[];
+}
+
+export interface R3TransactionPreview {
+  shop_id: number;
+  customer_id: number;
+  customer_name: string;
+  tx_type: R3TxKind;
+  amount_paise: number;
+  amount_display: string;
+  current_balance_paise: number;
+  projected_balance_paise: number;
+  projected_balance_display: string;
+  client_tx_id: string;
+  confirmation_token: string;
+  expires_in_seconds: number;
+  warning: string | null;
+}
+
+export interface R3VoiceParseResult {
+  shop_id: number;
+  shop_context_version: number;
+  intent: string;
+  confidence: number;
+  language_detected: string;
+  transcript: string;
+  parsed: {
+    customer_query?: string | null;
+    matched_customer_id?: number | null;
+    matched_customer_name?: string | null;
+    amount_paise?: number | null;
+    amount_rupees?: string | null;
+    note?: string;
+    new_customer_name?: string | null;
+    new_customer_phone?: string | null;
+    ambiguous_candidates?: Array<{
+      id: number;
+      name: string;
+      phone: string;
+      balance_display: string;
+    }>;
+  };
+  assistant_reply: string;
+  spoken_reply: string;
+  can_commit: boolean;
+  confirmation_prompt: string | null;
+  confirmation_token: string | null;
+  client_tx_id: string | null;
+  current_balance_paise: number | null;
+  projected_balance_paise: number | null;
+  history_transactions: R3Transaction[];
+}
+
+export interface R3ReminderPreviewItem {
+  customer_id: number;
+  customer_name: string;
+  phone: string;
+  preferred_language: string;
+  balance_paise: number;
+  balance_display: string;
+  whatsapp_opted_in: boolean;
+  sms_opted_in: boolean;
+  eligible_whatsapp: boolean;
+  eligible_sms: boolean;
+  message_text: string;
+}
+
+export interface R3ReminderDispatchResult {
+  job_id: number;
+  shop_id: number;
+  billing_period: string;
+  channel: R3ChannelKind;
+  total_targeted: number;
+  sent_count: number;
+  skipped_count: number;
+  is_simulated: boolean;
+  simulation_notice: string;
+  items: Array<{
+    customer_id: number;
+    customer_name: string;
+    balance_display: string;
+    channel: string;
+    status: string;
+    message_text: string;
+  }>;
+}
+
+export interface R3ReminderLog {
+  id: number;
+  job_id: number;
+  shop_id: number;
+  customer_id: number;
+  customer_name: string;
+  billing_period: string;
+  channel: string;
+  status: string;
+  is_simulated: boolean;
+  message_text: string;
+  created_at: string;
+}
+
+export interface R3ShopSettings {
+  shop_id: number;
+  name: string;
+  location: string;
+  default_language: string;
+  timezone: string;
+  status: string;
+  role: string;
+}

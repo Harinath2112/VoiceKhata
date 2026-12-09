@@ -1,52 +1,85 @@
-import { useEffect, useState } from 'react';
-import { BellRing, BookOpen, LogOut, MapPin, ShieldCheck, Store, Users, Wallet } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  BellRing,
+  LayoutDashboard,
+  LogOut,
+  Mic,
+  Settings,
+  Users,
+} from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
-import { authApi, AuthApiError } from '../../services/authApi';
-import type { EmptyShopSummaryOut } from '../../types/auth';
+import { isMatchingShopContext, R3ApiError, r3Api } from '../../services/r3Api';
+import type { R3DashboardSummary, R3Tab } from '../../types/r3';
+import { R3CustomersTab } from '../r3/R3CustomersTab';
+import { R3DashboardTab } from '../r3/R3DashboardTab';
+import { R3RemindersTab } from '../r3/R3RemindersTab';
+import { R3SettingsTab } from '../r3/R3SettingsTab';
+import { R3VoiceTab } from '../r3/R3VoiceTab';
 
 export function AuthenticatedHomeView() {
   const { accessToken, user, shops, activeShop, logout, selectShop } = useAuth();
-  const [summary, setSummary] = useState<EmptyShopSummaryOut | null>(null);
+  const [activeTab, setActiveTab] = useState<R3Tab>('dashboard');
+  const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(null);
+  const [summary, setSummary] = useState<R3DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
 
+  const shopId = activeShop?.id ?? null;
+
+  const loadDashboard = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!accessToken || shopId == null) return;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await r3Api.getDashboard(accessToken, signal);
+        if (signal?.aborted || !isMatchingShopContext(shopId, res.shop_id)) return;
+        setSummary(res);
+      } catch (err) {
+        if (signal?.aborted) return;
+        setError(err instanceof R3ApiError ? err.detail : 'Unable to load shop dashboard.');
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [accessToken, shopId],
+  );
+
+  // Clear previous shop state immediately on shop switch and abort stale requests
   useEffect(() => {
-    if (!accessToken) return;
-    let active = true;
-    setLoading(true);
+    setSummary(null);
+    setSelectedCustomerId(null);
     setError(null);
-    authApi
-      .getR3ShopSummary(accessToken)
-      .then((res) => {
-        if (active) setSummary(res);
-      })
-      .catch((err) => {
-        if (active) {
-          setError(err instanceof AuthApiError ? err.detail : 'Unable to load shop summary.');
-        }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [accessToken, activeShop?.id]);
+    if (!accessToken || shopId == null) return;
+    const controller = new AbortController();
+    void loadDashboard(controller.signal);
+    return () => controller.abort();
+  }, [accessToken, shopId, loadDashboard]);
+
+  if (!accessToken || !activeShop) {
+    return null;
+  }
+
+  const navItems: Array<{ id: R3Tab; label: string; Icon: typeof LayoutDashboard }> = [
+    { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
+    { id: 'voice', label: 'Voice', Icon: Mic },
+    { id: 'customers', label: 'Customers', Icon: Users },
+    { id: 'reminders', label: 'Reminders', Icon: BellRing },
+    { id: 'settings', label: 'Settings', Icon: Settings },
+  ];
 
   return (
     <div className="min-h-screen bg-stone-50 text-stone-900">
       <header className="sticky top-0 z-30 border-b border-stone-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-3">
+        <div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-3">
           <div className="flex items-center gap-2.5">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-800 font-black text-white">
               VK
             </div>
             <div>
               <div className="text-base font-extrabold text-stone-900">VoiceKhata</div>
-              <div className="text-[11px] font-medium text-stone-500">
-                {activeShop?.name ?? 'Authenticated Shop'}
-              </div>
+              <div className="text-[11px] font-medium text-stone-500">{activeShop.name}</div>
             </div>
           </div>
 
@@ -59,7 +92,7 @@ export function AuthenticatedHomeView() {
             >
               <span>{user?.masked_phone}</span>
               <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-800">
-                {activeShop?.role ?? 'USER'}
+                {activeShop.role}
               </span>
             </button>
 
@@ -83,7 +116,7 @@ export function AuthenticatedHomeView() {
                           void selectShop(s.id);
                         }}
                         className={`w-full rounded-lg px-3 py-1.5 text-left text-xs font-semibold ${
-                          s.id === activeShop?.id
+                          s.id === activeShop.id
                             ? 'bg-emerald-50 text-emerald-800'
                             : 'text-stone-700 hover:bg-stone-50'
                         }`}
@@ -99,112 +132,82 @@ export function AuthenticatedHomeView() {
                     setMenuOpen(false);
                     void logout();
                   }}
-                  className="mt-1 flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50"
+                  className="mt-1 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-bold text-rose-700 hover:bg-rose-50"
                 >
-                  <LogOut className="h-4 w-4" />
-                  <span>Sign out</span>
+                  <LogOut className="h-3.5 w-3.5" />
+                  Sign Out
                 </button>
               </div>
             )}
           </div>
         </div>
+
+        <nav className="mx-auto flex max-w-5xl gap-1 overflow-x-auto px-4 pb-2">
+          {navItems.map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveTab(id)}
+              className={`inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-xl px-3 text-xs font-bold transition ${
+                activeTab === id
+                  ? 'bg-emerald-800 text-white'
+                  : 'text-stone-600 hover:bg-stone-100'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {label}
+            </button>
+          ))}
+        </nav>
       </header>
 
-      <main className="mx-auto max-w-4xl space-y-5 px-4 py-6">
-        <section className="rounded-3xl bg-gradient-to-br from-emerald-900 via-emerald-800 to-teal-900 p-6 text-white shadow-lg">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-emerald-200">
-                <Store className="h-4 w-4 text-amber-300" />
-                <span>Verified Shop Account</span>
-              </div>
-              <h1 className="mt-1 text-2xl font-extrabold">{summary?.shop_name ?? activeShop?.name}</h1>
-              <p className="mt-1 inline-flex items-center gap-1 text-xs text-emerald-100">
-                <MapPin className="h-3.5 w-3.5" />
-                <span>{summary?.location ?? activeShop?.location}</span>
-              </p>
-            </div>
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold text-amber-200">
-              <ShieldCheck className="h-4 w-4" />
-              <span>Language: {summary?.default_language ?? activeShop?.default_language}</span>
-            </span>
-          </div>
-        </section>
-
-        {error && (
-          <div role="alert" className="rounded-2xl border border-red-200 bg-red-50 p-4 text-sm font-semibold text-red-800">
-            {error}
-          </div>
+      <main className="mx-auto max-w-5xl px-4 py-6">
+        {activeTab === 'dashboard' && (
+          <R3DashboardTab
+            summary={summary}
+            loading={loading}
+            error={error}
+            onRefresh={() => void loadDashboard()}
+            onNavigate={setActiveTab}
+            onSelectCustomer={(cid) => {
+              setSelectedCustomerId(cid);
+              setActiveTab('customers');
+            }}
+          />
         )}
 
-        {loading && !summary ? (
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <div className="h-28 animate-pulse rounded-2xl bg-stone-200" />
-            <div className="h-28 animate-pulse rounded-2xl bg-stone-200" />
-            <div className="h-28 animate-pulse rounded-2xl bg-stone-200" />
-            <div className="h-28 animate-pulse rounded-2xl bg-stone-200" />
-          </div>
-        ) : (
-          summary && (
-            <>
-              <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-sm">
-                  <div className="flex items-center justify-between text-xs font-semibold text-stone-600">
-                    <span>Outstanding</span>
-                    <Wallet className="h-4 w-4 text-emerald-700" />
-                  </div>
-                  <div className="mt-2 text-2xl font-extrabold tabular-nums text-stone-900">
-                    {summary.total_outstanding_display}
-                  </div>
-                  <div className="mt-1 text-xs text-stone-500">Clean starting balance</div>
-                </div>
+        {activeTab === 'voice' && (
+          <R3VoiceTab
+            accessToken={accessToken}
+            shopId={activeShop.id}
+            shopName={activeShop.name}
+            defaultLanguage={activeShop.default_language}
+            onDataChanged={() => void loadDashboard()}
+          />
+        )}
 
-                <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-sm">
-                  <div className="flex items-center justify-between text-xs font-semibold text-stone-600">
-                    <span>Customers</span>
-                    <Users className="h-4 w-4 text-emerald-700" />
-                  </div>
-                  <div className="mt-2 text-2xl font-extrabold tabular-nums text-stone-900">
-                    {summary.total_customers}
-                  </div>
-                  <div className="mt-1 text-xs text-stone-500">No demo records</div>
-                </div>
+        {activeTab === 'customers' && (
+          <R3CustomersTab
+            accessToken={accessToken}
+            shopId={activeShop.id}
+            initialCustomerId={selectedCustomerId}
+            onDataChanged={() => void loadDashboard()}
+          />
+        )}
 
-                <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-sm">
-                  <div className="flex items-center justify-between text-xs font-semibold text-stone-600">
-                    <span>Transactions</span>
-                    <BookOpen className="h-4 w-4 text-emerald-700" />
-                  </div>
-                  <div className="mt-2 text-2xl font-extrabold tabular-nums text-stone-900">
-                    {summary.total_transactions}
-                  </div>
-                  <div className="mt-1 text-xs text-stone-500">
-                    {summary.total_credit_display} / {summary.total_repayments_display}
-                  </div>
-                </div>
+        {activeTab === 'reminders' && (
+          <R3RemindersTab accessToken={accessToken} shopId={activeShop.id} />
+        )}
 
-                <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-sm">
-                  <div className="flex items-center justify-between text-xs font-semibold text-stone-600">
-                    <span>Reminders</span>
-                    <BellRing className="h-4 w-4 text-emerald-700" />
-                  </div>
-                  <div className="mt-2 text-2xl font-extrabold tabular-nums text-stone-900">
-                    {summary.total_reminders}
-                  </div>
-                  <div className="mt-1 text-xs text-stone-500">0 scheduled</div>
-                </div>
-              </section>
-
-              <section className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-5 text-sm text-emerald-950">
-                <h2 className="font-extrabold">Your shop is ready and isolated</h2>
-                <p className="mt-1 text-xs leading-relaxed text-emerald-900">
-                  Phase 3 authentication and empty-shop isolation are active. Multi-shop customer
-                  ledgers, employee permissions, and the full Round 3 design system will be enabled
-                  in Phases 4–6.
-                </p>
-              </section>
-            </>
-          )
+        {activeTab === 'settings' && (
+          <R3SettingsTab
+            accessToken={accessToken}
+            shopId={activeShop.id}
+            onShopUpdated={() => {
+              void loadDashboard();
+              void selectShop(activeShop.id);
+            }}
+          />
         )}
       </main>
     </div>
