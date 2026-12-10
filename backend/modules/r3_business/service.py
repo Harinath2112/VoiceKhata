@@ -2962,14 +2962,20 @@ class R3BusinessService:
             matched_name = resp.parsed.customer_name or "Customer"
             used_mut_context = False
 
-            if ctx_mut_cust is not None and matched_id is None:
+            if (
+                ctx_mut_cust is not None
+                and matched_id is None
+                and not resp.needs_disambiguation
+            ):
                 matched_id = int(ctx_mut_cust["id"])
                 matched_name = str(ctx_mut_cust["name"])
                 resp.parsed.matched_customer_id = matched_id
                 resp.parsed.customer_name = matched_name
+                resp.parsed.is_new_customer = False
                 used_mut_context = True
                 if (
                     resp.intent in (VoiceIntent.CREDIT, VoiceIntent.PAYMENT)
+                    and resp.requires_confirmation
                     and resp.parsed.amount_paise is not None
                     and resp.parsed.amount_paise > 0
                 ):

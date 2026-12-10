@@ -343,10 +343,11 @@ def is_explicit_query(transcript: str) -> bool:
 def _extract_amounts_paise(text: str) -> tuple[list[int], bool]:
     """Extract valid non-negative rupee amounts in order; flag malformed/negative numbers."""
     cleaned = re.sub(r"(\d),(\d)", r"\1\2", text)
-    # Detect negative amounts, >2 decimal places, multiple dots, or trailing dot
+    # Detect negative amounts (symbol or word), >2 decimal places, multiple dots, or trailing dot
     if re.search(
         r"(?:^|[\s(])-\s*(?:₹|rs\.?|inr)?\s*\d"
         r"|(?:₹|rs\.?|inr)\s*-\s*\d"
+        r"|\b(?:negative|minus)\s+(?:₹|rs\.?|inr)?\s*\d"
         r"|\b\d+\.\d{3,}\b"
         r"|\b\d+\.\d*\.\d*"
         r"|\b\d+\.(?!\d)",
@@ -525,14 +526,44 @@ _NON_NAME_QUERY_TOKENS = _GENERIC_CUSTOMER_QUERY_STOPWORDS | frozenset(
 )
 
 
+_CONTEXTUAL_MUTATION_ACTION_TOKENS = frozenset(
+    {
+        "add",
+        "record",
+        "create",
+        "enter",
+        "credit",
+        "payment",
+        "repayment",
+        "paid",
+        "pay",
+        "gave",
+        "give",
+        "received",
+        "udhaar",
+        "udhar",
+        "baaki",
+        "entry",
+        "note",
+        "jodo",
+        "likho",
+        "jama",
+        "cheyi",
+        "seyyi",
+        "maadu",
+    }
+)
+
+
 def _uses_contextual_customer_reference(low: str) -> bool:
     return has_pronoun_reference(low)
 
 
-def _has_unmatched_customer_name(raw: str) -> bool:
+def _has_unmatched_customer_name(raw: str, *, extra_allowed: frozenset[str] = frozenset()) -> bool:
     """True if utterance contains a non-stopword token that could be an unknown customer name."""
+    allowed = _NON_NAME_QUERY_TOKENS | extra_allowed
     tokens = re.findall(r"[A-Za-z\u0900-\u0d7f]+", raw.casefold())
-    return any(tok not in _NON_NAME_QUERY_TOKENS for tok in tokens)
+    return any(tok not in allowed for tok in tokens)
 
 
 def _is_generic_selected_customer_query(low: str) -> bool:
@@ -638,7 +669,8 @@ def resolve_contextual_mutation(
 ) -> tuple[Optional[dict], Optional[str]]:
     """If utterance is a pronoun-based credit/payment command, return (resolved_customer_row, error_reason).
 
-    Rejects ambiguous repeats ('Do it again', 'Same amount', 'Pay him') and contextual reversals.
+    Rejects ambiguous repeats ('Do it again', 'Same amount', 'Pay him'), conflicting multi-op commands,
+    malformed/negative amounts, unknown named customers, and contextual reversals.
     """
     raw = (transcript or "").strip()
     low = raw.casefold()
@@ -648,16 +680,22 @@ def resolve_contextual_mutation(
         return None, "contextual_reversal_not_supported"
     if not has_pronoun_reference(raw):
         return None, None
-    if _has_unmatched_customer_name(raw):
+    amounts, has_malformed = _extract_amounts_paise(raw)
+    if has_malformed:
+        return None, "invalid_amount"
+    if _has_unmatched_customer_name(raw, extra_allowed=_CONTEXTUAL_MUTATION_ACTION_TOKENS):
         return None, "unknown_customer"
     if context is None or context.customer_id is None:
         return None, "missing_customer_context"
     cust = next((c for c in customer_rows if int(c["id"]) == context.customer_id), None)
     if cust is None:
         return None, "missing_customer_context"
-    amounts, has_malformed = _extract_amounts_paise(raw)
-    if has_malformed or not amounts or amounts[0] <= 0:
+    if not amounts or amounts[0] <= 0:
         return None, "missing_amount"
+    has_credit_kw = bool(re.search(r"\b(credit|udhaar|udhar|baaki)\b", low))
+    has_pay_kw = bool(re.search(r"\b(payment|repayment|paid|pay|received|jama)\b", low))
+    if len(amounts) != 1 or (has_credit_kw and has_pay_kw):
+        return None, "ambiguous_mutation"
     return cust, None
 
 

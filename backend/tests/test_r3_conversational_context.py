@@ -544,3 +544,139 @@ def test_p13_preflight_hypothetical_expired_overpayment_and_negative_baseline(tm
         ).json()
         assert arch_mut["can_commit"] is False
         assert arch_mut["confirmation_token"] is None
+
+
+def test_p13_contextual_mutation_matrix_and_fail_closed_guards(tmp_path: Path) -> None:
+    """Section 3A/3B/3C: valid contextual commands, invalid/ambiguous rejections, and context security."""
+    app, provider, _ = _make_app(tmp_path, "r3_p13_mut_matrix.db")
+    with TestClient(app) as client:
+        headers_a, shop_a = _register_owner(client, provider, "9876530040", "Matrix Shop A")
+        headers_b, _ = _register_owner(client, provider, "9876530041", "Matrix Shop B")
+
+        ramesh = client.post("/api/r3/customers", headers=headers_a, json={"name": "Ramesh", "phone": "9876500501"}).json()
+        _commit_tx(client, headers_a, ramesh["id"], "CREDIT", "500", "Initial")
+
+        q1 = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Who owes me the most money?", "language": "en-IN"},
+        ).json()
+        ctx_tok = q1["context_token"]
+        assert q1["conversation_context"]["active_customer_id"] == ramesh["id"]
+
+        before_det = client.get(f"/api/r3/customers/{ramesh['id']}", headers=headers_a).json()
+        before_bal = before_det["financial_summary"]["current_balance_paise"]
+        before_cnt = before_det["financial_summary"]["transaction_count"]
+
+        # 3A. Valid contextual financial instructions -> preview only, no ledger write
+        valid_cases = [
+            ("Add 50 rupees credit to him.", "CREDIT", 5000),
+            ("Record 50 rupees credit for him.", "CREDIT", 5000),
+            ("He paid 100 rupees.", "PAYMENT", 10000),
+            ("Record 100 rupees payment from him.", "PAYMENT", 10000),
+        ]
+        for utt, exp_intent, exp_paise in valid_cases:
+            res = client.post(
+                "/api/r3/voice/parse",
+                headers=headers_a,
+                json={"transcript": utt, "language": "en-IN", "context_token": ctx_tok},
+            )
+            assert res.status_code == 200, f"Failed on {utt!r}: {res.text}"
+            body = res.json()
+            assert body["can_commit"] is True, f"Expected can_commit=True for {utt!r}: {body}"
+            assert body["intent"] == exp_intent
+            assert body["parsed"]["matched_customer_id"] == ramesh["id"]
+            assert body["parsed"]["amount_paise"] == exp_paise
+            assert body["confirmation_token"]
+            after_det = client.get(f"/api/r3/customers/{ramesh['id']}", headers=headers_a).json()
+            assert after_det["financial_summary"]["current_balance_paise"] == before_bal
+            assert after_det["financial_summary"]["transaction_count"] == before_cnt
+
+        # 3B. Invalid or ambiguous instructions -> MUST NOT produce executable confirmation token
+        invalid_cases = [
+            "Add 50 rupees credit to him for Vikram",
+            "Add credit to him.",
+            "Add 50 rupees credit and record 100 rupees repayment for him.",
+            "Add 50.123 rupees credit to him.",
+            "Add negative 50 rupees credit to him.",
+            "Did he pay 200 rupees?",
+            "What if he paid 200 rupees?",
+            "Same amount.",
+            "Do it again.",
+        ]
+        for utt in invalid_cases:
+            res = client.post(
+                "/api/r3/voice/parse",
+                headers=headers_a,
+                json={"transcript": utt, "language": "en-IN", "context_token": ctx_tok},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["can_commit"] is False, f"Invalid command became committable: {utt!r}"
+            assert body["confirmation_token"] is None
+
+        # 3C. Context security: missing, expired, tampered, cross-shop, tied ranking, archived
+        missing_ctx = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Add 50 rupees credit to him.", "language": "en-IN"},
+        ).json()
+        assert missing_ctx["can_commit"] is False
+        assert missing_ctx["confirmation_token"] is None
+
+        tampered_tok = ctx_tok[:-4] + ("aaaa" if not ctx_tok.endswith("aaaa") else "bbbb")
+        tampered_ctx = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Add 50 rupees credit to him.", "language": "en-IN", "context_token": tampered_tok},
+        ).json()
+        assert tampered_ctx["context_invalidated"] is True
+        assert tampered_ctx["can_commit"] is False
+        assert tampered_ctx["confirmation_token"] is None
+
+        cross_shop = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_b,
+            json={"transcript": "Add 50 rupees credit to him.", "language": "en-IN", "context_token": ctx_tok},
+        ).json()
+        assert cross_shop["context_invalidated"] is True
+        assert cross_shop["can_commit"] is False
+        assert cross_shop["confirmation_token"] is None
+
+        expired_tok, _ = sign_conversation_context(
+            secret="test-auth-secret-32-chars-minimum-12",
+            user_id=1,
+            session_id=1,
+            shop_id=shop_a,
+            shop_context_version=1,
+            customer_id=ramesh["id"],
+            customer_name="Ramesh",
+            last_intent="CUSTOMER_BALANCE",
+            ttl_seconds=1,
+            now_ts=1_600_000_000,
+        )
+        expired_ctx = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Add 50 rupees credit to him.", "language": "en-IN", "context_token": expired_tok},
+        ).json()
+        assert expired_ctx["context_expired"] is True
+        assert expired_ctx["can_commit"] is False
+        assert expired_ctx["confirmation_token"] is None
+
+        # Tied top customers -> no active customer context -> contextual mutation rejected
+        suresh = client.post("/api/r3/customers", headers=headers_a, json={"name": "Suresh", "phone": "9876500502"}).json()
+        _commit_tx(client, headers_a, suresh["id"], "CREDIT", "500", "Equal")
+        tie_q = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Who owes me the most money?", "language": "en-IN"},
+        ).json()
+        assert tie_q["query_result"]["has_tie"] is True
+        tie_mut = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Add 50 rupees credit to him.", "language": "en-IN", "context_token": tie_q["context_token"]},
+        ).json()
+        assert tie_mut["can_commit"] is False
+        assert tie_mut["confirmation_token"] is None
