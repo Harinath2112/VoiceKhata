@@ -1,6 +1,8 @@
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  BarChart3,
+  BellRing,
   Mic,
   RefreshCw,
   UserPlus,
@@ -23,6 +25,7 @@ import { TransactionItem } from '../ui/TransactionItem';
 
 interface Props {
   summary: R3DashboardSummary | null;
+  userRole?: string;
   loading: boolean;
   error: string | null;
   onRefresh: () => void;
@@ -32,6 +35,7 @@ interface Props {
 
 export function R3DashboardTab({
   summary,
+  userRole,
   loading,
   error,
   onRefresh,
@@ -39,6 +43,7 @@ export function R3DashboardTab({
   onSelectCustomer,
 }: Props) {
   const { t, formatCurrency } = useTranslation();
+  const effectiveRole = userRole ?? summary?.role;
 
   if (loading && !summary) {
     return (
@@ -68,9 +73,12 @@ export function R3DashboardTab({
         }
         actions={
           <>
-            {summary?.role && <RoleBadge role={summary.role} />}
+            {effectiveRole && <RoleBadge role={effectiveRole} />}
             <Button type="button" variant="outline" size="sm" onClick={onRefresh}>
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loading ? 'animate-spin motion-reduce:animate-none' : ''}`}
+                aria-hidden="true"
+              />
               {t('common.refresh')}
             </Button>
           </>
@@ -91,10 +99,14 @@ export function R3DashboardTab({
             <div className="mt-3 text-3xl font-bold tracking-tight tabular-nums sm:text-4xl">
               {formatCurrency(summary?.total_outstanding_paise ?? 0)}
             </div>
-            <p className="mt-1.5 text-xs text-emerald-100/90">
-              {t('dashboard.customersWithDues', { count: summary?.customers_with_dues_count ?? 0 })} •{' '}
-              {t('dashboard.txToday', { count: summary?.transactions_today_count ?? 0 })}
-            </p>
+            <div className="mt-2.5 flex flex-wrap gap-2 text-xs text-emerald-50">
+              <span className="rounded-xl border border-white/15 bg-white/10 px-2.5 py-1 font-medium">
+                {t('dashboard.customersWithDues', { count: summary?.customers_with_dues_count ?? 0 })}
+              </span>
+              <span className="rounded-xl border border-white/15 bg-white/10 px-2.5 py-1 font-medium">
+                {t('dashboard.txToday', { count: summary?.transactions_today_count ?? 0 })}
+              </span>
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-2.5">
@@ -143,6 +155,50 @@ export function R3DashboardTab({
           tone="slate"
           icon={<Users className="h-4 w-4" />}
         />
+      </div>
+
+      {/* Role-Aware Quick Actions */}
+      <div
+        className={`grid grid-cols-2 gap-2.5 ${
+          effectiveRole === 'OWNER' ? 'sm:grid-cols-4' : 'sm:grid-cols-2'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => onNavigate('voice')}
+          className="flex min-h-[48px] items-center gap-2.5 rounded-2xl border border-emerald-200 bg-[#D1FAE5]/45 px-3.5 py-2.5 text-left text-xs font-semibold text-[#064E3B] transition hover:bg-[#D1FAE5]/80"
+        >
+          <Mic className="h-4 w-4 shrink-0 text-[#059669]" aria-hidden="true" />
+          <span className="truncate">{t('dashboard.speakEntry')}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('customers')}
+          className="flex min-h-[48px] items-center gap-2.5 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-left text-xs font-semibold text-[#0F172A] shadow-sm transition hover:bg-slate-50"
+        >
+          <Users className="h-4 w-4 shrink-0 text-[#064E3B]" aria-hidden="true" />
+          <span className="truncate">{t('dashboard.customersBtn')}</span>
+        </button>
+        {effectiveRole === 'OWNER' && (
+          <>
+            <button
+              type="button"
+              onClick={() => onNavigate('reports')}
+              className="flex min-h-[48px] items-center gap-2.5 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-left text-xs font-semibold text-[#0F172A] shadow-sm transition hover:bg-slate-50"
+            >
+              <BarChart3 className="h-4 w-4 shrink-0 text-[#059669]" aria-hidden="true" />
+              <span className="truncate">{t('nav.reports')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('reminders')}
+              className="flex min-h-[48px] items-center gap-2.5 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-left text-xs font-semibold text-[#0F172A] shadow-sm transition hover:bg-slate-50"
+            >
+              <BellRing className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+              <span className="truncate">{t('nav.reminders')}</span>
+            </button>
+          </>
+        )}
       </div>
 
       {summary && summary.customers_count === 0 ? (

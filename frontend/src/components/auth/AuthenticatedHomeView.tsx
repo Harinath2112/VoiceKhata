@@ -1,18 +1,31 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, UserPlus } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTranslation } from '../../hooks/useTranslation';
 import { isMatchingShopContext, R3ApiError, r3Api } from '../../services/r3Api';
 import type { R3DashboardSummary, R3Tab, R3UserInvitation } from '../../types/r3';
+import {
+  createLazyTabLoader,
+  isSummaryBoundToContext,
+  sanitizeActiveTabForRole,
+} from '../../utils/tabModules';
 import { AppShell } from '../layout/AppShell';
-import { R3CustomersTab } from '../r3/R3CustomersTab';
 import { R3DashboardTab } from '../r3/R3DashboardTab';
-import { R3RemindersTab } from '../r3/R3RemindersTab';
-import { R3ReportsTab } from '../r3/R3ReportsTab';
-import { R3SettingsTab } from '../r3/R3SettingsTab';
-import { R3TeamTab } from '../r3/R3TeamTab';
 import { R3VoiceTab } from '../r3/R3VoiceTab';
 import { Button } from '../ui/Button';
+import { TabLoadingSkeleton } from '../ui/FeedbackStates';
+import { LazyModuleBoundary } from '../ui/LazyModuleBoundary';
+
+const loadCustomersTab = () =>
+  import('../r3/R3CustomersTab').then((m) => ({ default: m.R3CustomersTab }));
+const loadReportsTab = () =>
+  import('../r3/R3ReportsTab').then((m) => ({ default: m.R3ReportsTab }));
+const loadRemindersTab = () =>
+  import('../r3/R3RemindersTab').then((m) => ({ default: m.R3RemindersTab }));
+const loadTeamTab = () =>
+  import('../r3/R3TeamTab').then((m) => ({ default: m.R3TeamTab }));
+const loadSettingsTab = () =>
+  import('../r3/R3SettingsTab').then((m) => ({ default: m.R3SettingsTab }));
 
 export function AuthenticatedHomeView() {
   const {
@@ -31,43 +44,77 @@ export function AuthenticatedHomeView() {
     id: number;
     name: string;
   } | null>(null);
-  const [summary, setSummary] = useState<R3DashboardSummary | null>(null);
+  const [summaryState, setSummaryState] = useState<{
+    shopId: number;
+    shopContextVersion: number;
+    data: R3DashboardSummary;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [pendingInvites, setPendingInvites] = useState<R3UserInvitation[]>([]);
   const [acceptingInviteId, setAcceptingInviteId] = useState<number | null>(null);
+  const [lazyRetryNonce, setLazyRetryNonce] = useState(0);
+
+  // Recreate lazy wrappers on explicit user retry so React does not replay a cached rejected Promise.
+  const LazyCustomersTab = useMemo(() => lazy(createLazyTabLoader(loadCustomersTab)), [lazyRetryNonce]);
+  const LazyReportsTab = useMemo(() => lazy(createLazyTabLoader(loadReportsTab)), [lazyRetryNonce]);
+  const LazyRemindersTab = useMemo(() => lazy(createLazyTabLoader(loadRemindersTab)), [lazyRetryNonce]);
+  const LazyTeamTab = useMemo(() => lazy(createLazyTabLoader(loadTeamTab)), [lazyRetryNonce]);
+  const LazySettingsTab = useMemo(() => lazy(createLazyTabLoader(loadSettingsTab)), [lazyRetryNonce]);
 
   const shopId = activeShop?.id ?? null;
+  const activeShopRef = useRef(shopId);
+  const activeCtxVerRef = useRef(shopContextVersion);
+  activeShopRef.current = shopId;
+  activeCtxVerRef.current = shopContextVersion;
 
   const loadDashboard = useCallback(
     async (signal?: AbortSignal) => {
       if (!accessToken || shopId == null) return;
+      const reqShopId = shopId;
+      const reqCtxVer = shopContextVersion;
       setLoading(true);
       setError(null);
       try {
         const res = await r3Api.getDashboard(accessToken, signal);
-        if (signal?.aborted || !isMatchingShopContext(shopId, res.shop_id)) return;
-        setSummary(res);
+        if (
+          signal?.aborted ||
+          activeShopRef.current !== reqShopId ||
+          activeCtxVerRef.current !== reqCtxVer ||
+          !isMatchingShopContext(reqShopId, res.shop_id)
+        ) {
+          return;
+        }
+        setSummaryState({ shopId: reqShopId, shopContextVersion: reqCtxVer, data: res });
       } catch (err) {
-        if (signal?.aborted) return;
+        if (
+          signal?.aborted ||
+          activeShopRef.current !== reqShopId ||
+          activeCtxVerRef.current !== reqCtxVer
+        ) {
+          return;
+        }
         setError(
           err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined),
         );
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (
+          !signal?.aborted &&
+          activeShopRef.current === reqShopId &&
+          activeCtxVerRef.current === reqCtxVer
+        ) {
+          setLoading(false);
+        }
       }
     },
-    [accessToken, shopId],
+    [accessToken, shopId, shopContextVersion],
   );
 
-  // Clear previous shop state immediately on shop switch and abort stale requests
+  // Clear previous shop state immediately on shop/context switch and abort stale requests
   useEffect(() => {
-    setSummary(null);
+    setSummaryState(null);
     setSelectedCustomerId(null);
     setError(null);
-    if (activeShop?.role !== 'OWNER' && (activeTab === 'reminders' || activeTab === 'team')) {
-      setActiveTab('dashboard');
-    }
     if (!accessToken || shopId == null) return;
     const controller = new AbortController();
     void loadDashboard(controller.signal);
@@ -78,17 +125,31 @@ export function AuthenticatedHomeView() {
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [accessToken, shopId, activeShop?.role, activeTab, loadDashboard]);
+  }, [accessToken, shopId, shopContextVersion, loadDashboard]);
+
+  // Keep stored tab aligned with current shop membership role without wiping dashboard state
+  useEffect(() => {
+    if (activeShop) {
+      const safeTab = sanitizeActiveTabForRole(activeShop.role, activeTab);
+      if (safeTab !== activeTab) {
+        setActiveTab(safeTab);
+      }
+    }
+  }, [activeShop?.role, activeTab]);
 
   if (!accessToken || !activeShop) {
     return null;
   }
 
   const isOwner = activeShop.role === 'OWNER';
+  const effectiveTab = sanitizeActiveTabForRole(activeShop.role, activeTab);
+  const activeSummary = isSummaryBoundToContext(summaryState, activeShop.id, shopContextVersion)
+    ? summaryState!.data
+    : null;
 
   return (
     <AppShell
-      activeTab={activeTab}
+      activeTab={effectiveTab}
       onSelectTab={setActiveTab}
       user={user}
       shops={shops}
@@ -144,9 +205,10 @@ export function AuthenticatedHomeView() {
         </div>
       )}
 
-      {activeTab === 'dashboard' && (
+      {effectiveTab === 'dashboard' && (
         <R3DashboardTab
-          summary={summary}
+          summary={activeSummary}
+          userRole={activeShop.role}
           loading={loading}
           error={error}
           onRefresh={() => void loadDashboard()}
@@ -158,7 +220,7 @@ export function AuthenticatedHomeView() {
         />
       )}
 
-      {activeTab === 'voice' && (
+      {effectiveTab === 'voice' && (
         <R3VoiceTab
           accessToken={accessToken}
           shopId={activeShop.id}
@@ -175,55 +237,72 @@ export function AuthenticatedHomeView() {
         />
       )}
 
-      {activeTab === 'customers' && (
-        <R3CustomersTab
-          accessToken={accessToken}
-          shopId={activeShop.id}
-          shopContextVersion={shopContextVersion}
-          userRole={activeShop.role}
-          initialCustomerId={selectedCustomerId}
-          onOpenVoiceForCustomer={(cust) => {
-            setVoiceCustomerContext(cust);
-            setActiveTab('voice');
-          }}
-          onDataChanged={() => void loadDashboard()}
-        />
-      )}
+      {(effectiveTab === 'customers' ||
+        effectiveTab === 'reports' ||
+        effectiveTab === 'reminders' ||
+        effectiveTab === 'team' ||
+        effectiveTab === 'settings') && (
+        <LazyModuleBoundary
+          fallbackMessage={t('errors.generic')}
+          retryLabel={t('common.retry')}
+          homeLabel={t('nav.home')}
+          resetKey={`${activeShop.id}:${shopContextVersion}:${effectiveTab}`}
+          onRetry={() => setLazyRetryNonce((n) => n + 1)}
+          onNavigateHome={() => setActiveTab('dashboard')}
+        >
+          <Suspense fallback={<TabLoadingSkeleton />}>
+            {effectiveTab === 'customers' && (
+              <LazyCustomersTab
+                accessToken={accessToken}
+                shopId={activeShop.id}
+                shopContextVersion={shopContextVersion}
+                userRole={activeShop.role}
+                initialCustomerId={selectedCustomerId}
+                onOpenVoiceForCustomer={(cust) => {
+                  setVoiceCustomerContext(cust);
+                  setActiveTab('voice');
+                }}
+                onDataChanged={() => void loadDashboard()}
+              />
+            )}
 
-      {activeTab === 'reports' && isOwner && (
-        <R3ReportsTab
-          accessToken={accessToken}
-          shopId={activeShop.id}
-          shopContextVersion={shopContextVersion}
-        />
-      )}
+            {effectiveTab === 'reports' && isOwner && (
+              <LazyReportsTab
+                accessToken={accessToken}
+                shopId={activeShop.id}
+                shopContextVersion={shopContextVersion}
+              />
+            )}
 
-      {activeTab === 'reminders' && isOwner && (
-        <R3RemindersTab
-          accessToken={accessToken}
-          shopId={activeShop.id}
-          shopContextVersion={shopContextVersion}
-        />
-      )}
+            {effectiveTab === 'reminders' && isOwner && (
+              <LazyRemindersTab
+                accessToken={accessToken}
+                shopId={activeShop.id}
+                shopContextVersion={shopContextVersion}
+              />
+            )}
 
-      {activeTab === 'team' && isOwner && (
-        <R3TeamTab
-          accessToken={accessToken}
-          shopId={activeShop.id}
-          shopContextVersion={shopContextVersion}
-        />
-      )}
+            {effectiveTab === 'team' && isOwner && (
+              <LazyTeamTab
+                accessToken={accessToken}
+                shopId={activeShop.id}
+                shopContextVersion={shopContextVersion}
+              />
+            )}
 
-      {activeTab === 'settings' && (
-        <R3SettingsTab
-          accessToken={accessToken}
-          shopId={activeShop.id}
-          shopContextVersion={shopContextVersion}
-          onShopUpdated={() => {
-            void loadDashboard();
-            void selectShop(activeShop.id);
-          }}
-        />
+            {effectiveTab === 'settings' && (
+              <LazySettingsTab
+                accessToken={accessToken}
+                shopId={activeShop.id}
+                shopContextVersion={shopContextVersion}
+                onShopUpdated={() => {
+                  void loadDashboard();
+                  void selectShop(activeShop.id);
+                }}
+              />
+            )}
+          </Suspense>
+        </LazyModuleBoundary>
       )}
     </AppShell>
   );

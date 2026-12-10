@@ -23,7 +23,7 @@ const VARIANT_CLASSES: Record<Variant, string> = {
   secondary: 'bg-[#059669] text-white hover:bg-[#047857] shadow-sm',
   outline: 'border border-slate-300 bg-white text-[#0F172A] hover:bg-slate-50',
   danger: 'bg-red-600 text-white hover:bg-red-700 shadow-sm',
-  ghost: 'text-[#64748B] hover:bg-slate-100 hover:text-[#0F172A]',
+  ghost: 'text-[#475569] hover:bg-slate-100 hover:text-[#0F172A]',
   heroPrimary:
     'bg-[#FFFFFF] text-[#064E3B] hover:bg-[#D1FAE5] shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-2 focus-visible:ring-offset-[#064E3B]',
   heroOutline:
@@ -48,7 +48,8 @@ export function Button({
   return (
     <button
       disabled={disabled || loading}
-      className={`inline-flex items-center justify-center gap-2 font-semibold transition active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-55 ${VARIANT_CLASSES[variant]} ${SIZE_CLASSES[size]} ${className}`}
+      aria-busy={loading || undefined}
+      className={`inline-flex items-center justify-center gap-2 font-semibold transition active:scale-[0.99] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-55 ${VARIANT_CLASSES[variant]} ${SIZE_CLASSES[size]} ${className}`}
       {...rest}
     >
       {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}

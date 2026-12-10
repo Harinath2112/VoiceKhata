@@ -16,6 +16,7 @@ import {
 import type { ShopSummaryOut, UserOut } from '../../types/auth';
 import type { R3Tab } from '../../types/r3';
 import { useTranslation } from '../../hooks/useTranslation';
+import { resolveMobileNavHighlight } from '../../utils/tabModules';
 import { BrandLogo } from '../ui/BrandLogo';
 import { LanguageSelector } from '../ui/LanguageSelector';
 import { RoleBadge } from '../ui/StatusBadge';
@@ -46,6 +47,14 @@ export function AppShell({
   const [moreOpen, setMoreOpen] = useState(false);
 
   const isOwner = activeShop.role === 'OWNER';
+  const navHighlight = resolveMobileNavHighlight(activeTab, activeShop.role);
+  const resolvedTab = navHighlight.effectiveTab;
+  const mobileNavBaseClass =
+    'flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] transition motion-reduce:transition-none';
+  const mobileNavActiveClass =
+    'bg-[#064E3B] font-bold text-white shadow-md ring-2 ring-[#059669]/30';
+  const mobileNavInactiveClass =
+    'bg-transparent font-medium text-[#475569] hover:bg-slate-100';
 
   const navItems: Array<{ id: R3Tab; label: string; Icon: typeof LayoutDashboard }> = [
     { id: 'dashboard', label: t('nav.home'), Icon: LayoutDashboard },
@@ -114,11 +123,12 @@ export function AppShell({
 
         <nav aria-label={t('nav.primaryNavLabel')} className="flex-1 space-y-1.5 px-3 py-4">
           {navItems.map(({ id, label, Icon }) => {
-            const active = activeTab === id;
+            const active = resolvedTab === id;
             return (
               <button
                 key={id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => onSelectTab(id)}
                 className={`flex min-h-[44px] w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-[14px] transition ${
                   active
@@ -200,7 +210,7 @@ export function AppShell({
                   {shops.length > 1 && (
                     <div className="border-b border-slate-100 py-1.5">
                       <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
-                        Switch Shop
+                        {t('nav.switchShop')}
                       </div>
                       {shops.map((s) => (
                         <button
@@ -230,8 +240,8 @@ export function AppShell({
                     }}
                     className="mt-1 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs font-bold text-rose-700 hover:bg-rose-50"
                   >
-                    <LogOut className="h-3.5 w-3.5" />
-                    Sign Out
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                    {t('nav.signOut')}
                   </button>
                 </div>
               )}
@@ -252,24 +262,18 @@ export function AppShell({
       >
         <div className="mx-auto grid max-w-md grid-cols-4 items-center gap-1">
           {mobilePrimary.map(({ id, label, Icon }) => {
-            const active = activeTab === id;
-            const isVoice = id === 'voice';
+            const active = navHighlight.primaryActiveTab === id;
             return (
               <button
                 key={id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => {
                   setMoreOpen(false);
                   onSelectTab(id);
                 }}
-                className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-bold transition ${
-                  isVoice
-                    ? active
-                      ? 'bg-[#064E3B] text-white shadow-md'
-                      : 'bg-[#D1FAE5]/70 text-[#064E3B]'
-                    : active
-                      ? 'text-[#064E3B]'
-                      : 'text-[#64748B]'
+                className={`${mobileNavBaseClass} ${
+                  active ? mobileNavActiveClass : mobileNavInactiveClass
                 }`}
               >
                 <Icon className="h-4 w-4" aria-hidden="true" />
@@ -282,16 +286,14 @@ export function AppShell({
             type="button"
             onClick={() => setMoreOpen((prev) => !prev)}
             aria-expanded={moreOpen}
-            className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-bold transition ${
-              activeTab === 'reports' ||
-              activeTab === 'reminders' ||
-              activeTab === 'team' ||
-              activeTab === 'settings'
-                ? 'text-[#064E3B]'
-                : 'text-[#64748B]'
+            aria-current={navHighlight.primaryActiveTab === 'more' ? 'page' : undefined}
+            className={`${mobileNavBaseClass} ${
+              navHighlight.primaryActiveTab === 'more'
+                ? mobileNavActiveClass
+                : mobileNavInactiveClass
             }`}
           >
-            {moreOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+            {moreOpen ? <X className="h-4 w-4" aria-hidden="true" /> : <Menu className="h-4 w-4" aria-hidden="true" />}
             <span>{t('nav.more')}</span>
           </button>
         </div>
@@ -306,51 +308,71 @@ export function AppShell({
               {isOwner && (
                 <button
                   type="button"
+                  aria-current={navHighlight.moreSubTab === 'reports' ? 'page' : undefined}
                   onClick={() => {
                     setMoreOpen(false);
                     onSelectTab('reports');
                   }}
-                  className="flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl bg-[#F8FAF9] p-2 text-xs font-bold text-[#0F172A] hover:bg-[#D1FAE5]/60"
+                  className={`flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl p-2 text-xs font-bold transition ${
+                    navHighlight.moreSubTab === 'reports'
+                      ? 'bg-[#064E3B] text-white shadow-sm'
+                      : 'bg-[#F8FAF9] text-[#0F172A] hover:bg-[#D1FAE5]/60'
+                  }`}
                 >
-                  <BarChart3 className="h-4 w-4 text-[#059669]" />
+                  <BarChart3 className={`h-4 w-4 ${navHighlight.moreSubTab === 'reports' ? 'text-white' : 'text-[#059669]'}`} aria-hidden="true" />
                   {t('nav.reports')}
                 </button>
               )}
               {isOwner && (
                 <button
                   type="button"
+                  aria-current={navHighlight.moreSubTab === 'reminders' ? 'page' : undefined}
                   onClick={() => {
                     setMoreOpen(false);
                     onSelectTab('reminders');
                   }}
-                  className="flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl bg-[#F8FAF9] p-2 text-xs font-bold text-[#0F172A] hover:bg-[#D1FAE5]/60"
+                  className={`flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl p-2 text-xs font-bold transition ${
+                    navHighlight.moreSubTab === 'reminders'
+                      ? 'bg-[#064E3B] text-white shadow-sm'
+                      : 'bg-[#F8FAF9] text-[#0F172A] hover:bg-[#D1FAE5]/60'
+                  }`}
                 >
-                  <BellRing className="h-4 w-4 text-[#059669]" />
+                  <BellRing className={`h-4 w-4 ${navHighlight.moreSubTab === 'reminders' ? 'text-white' : 'text-[#059669]'}`} aria-hidden="true" />
                   {t('nav.reminders')}
                 </button>
               )}
               {isOwner && (
                 <button
                   type="button"
+                  aria-current={navHighlight.moreSubTab === 'team' ? 'page' : undefined}
                   onClick={() => {
                     setMoreOpen(false);
                     onSelectTab('team');
                   }}
-                  className="flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl bg-[#F8FAF9] p-2 text-xs font-bold text-[#0F172A] hover:bg-[#D1FAE5]/60"
+                  className={`flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl p-2 text-xs font-bold transition ${
+                    navHighlight.moreSubTab === 'team'
+                      ? 'bg-[#064E3B] text-white shadow-sm'
+                      : 'bg-[#F8FAF9] text-[#0F172A] hover:bg-[#D1FAE5]/60'
+                  }`}
                 >
-                  <UsersRound className="h-4 w-4 text-[#059669]" />
+                  <UsersRound className={`h-4 w-4 ${navHighlight.moreSubTab === 'team' ? 'text-white' : 'text-[#059669]'}`} aria-hidden="true" />
                   {t('nav.team')}
                 </button>
               )}
               <button
                 type="button"
+                aria-current={navHighlight.moreSubTab === 'settings' ? 'page' : undefined}
                 onClick={() => {
                   setMoreOpen(false);
                   onSelectTab('settings');
                 }}
-                className="flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl bg-[#F8FAF9] p-2 text-xs font-bold text-[#0F172A] hover:bg-[#D1FAE5]/60"
+                className={`flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl p-2 text-xs font-bold transition ${
+                  navHighlight.moreSubTab === 'settings'
+                    ? 'bg-[#064E3B] text-white shadow-sm'
+                    : 'bg-[#F8FAF9] text-[#0F172A] hover:bg-[#D1FAE5]/60'
+                }`}
               >
-                <Settings className="h-4 w-4 text-[#059669]" />
+                <Settings className={`h-4 w-4 ${navHighlight.moreSubTab === 'settings' ? 'text-white' : 'text-[#059669]'}`} aria-hidden="true" />
                 {t('nav.settings')}
               </button>
             </div>

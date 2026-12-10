@@ -477,6 +477,7 @@ export const en: TranslationDictionary = {
     overpayment: 'Repayment amount cannot exceed the customer’s outstanding balance.',
     expiredConfirmation: 'This confirmation has expired or was cancelled. Please preview again.',
     rateLimited: 'Too many requests. Please wait a moment before trying again.',
+    rateLimitedCooldown: 'Please wait {seconds} seconds before requesting a new OTP.',
     validation: 'Please check the entered details and try again.',
     serverError: 'Server error occurred. Please retry in a moment.',
   },

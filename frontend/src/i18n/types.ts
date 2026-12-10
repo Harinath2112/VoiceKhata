@@ -479,6 +479,7 @@ export interface TranslationDictionary {
     overpayment: string;
     expiredConfirmation: string;
     rateLimited: string;
+    rateLimitedCooldown: string;
     validation: string;
     serverError: string;
   };

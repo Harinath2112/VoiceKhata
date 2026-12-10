@@ -762,12 +762,12 @@ export function R3VoiceTab({
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Main Conversation Workspace */}
-        <div className="space-y-4 lg:col-span-8">
+        <div className="min-w-0 space-y-4 lg:col-span-8">
           <Card className="overflow-hidden border-emerald-200/80 bg-white">
             {/* Mic & Live Status Bar */}
             <div className="border-b border-slate-100 bg-gradient-to-r from-[#064E3B] to-[#065F46] px-5 py-5 text-white">
               <div className="flex flex-col items-center gap-4 sm:flex-row sm:justify-between">
-                <div className="flex items-center gap-4">
+                <div className="flex min-w-0 items-center gap-4">
                   <button
                     type="button"
                     onClick={handleToggleMic}
@@ -780,13 +780,23 @@ export function R3VoiceTab({
                   >
                     {listening ? <MicOff className="h-7 w-7" /> : <Mic className="h-7 w-7" />}
                   </button>
-                  <div className="text-left">
+                  <div className="min-w-0 text-left" aria-live="polite">
                     <div className="text-base font-semibold">
                       {listening
                         ? t('voice.listening')
-                        : speechAvailable
-                          ? t('voice.ready')
-                          : t('voice.micUnavailable')}
+                        : busy
+                          ? t('voice.processing')
+                          : speaking
+                            ? t('voice.speaking')
+                            : uiState === 'Awaiting confirmation'
+                              ? t('voice.awaitingConfirmation')
+                              : uiState === 'Transaction saved'
+                                ? t('voice.txSaved')
+                                : uiState === 'Cancelled'
+                                  ? t('voice.cancelled')
+                                  : speechAvailable
+                                    ? t('voice.ready')
+                                    : t('voice.micUnavailable')}
                     </div>
                     <p className="mt-0.5 text-xs text-emerald-100">
                       {listening

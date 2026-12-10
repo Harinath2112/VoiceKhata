@@ -5,14 +5,17 @@
 :root {
   --vk-emerald-deep: #064E3B;
   --vk-emerald-primary: #059669;
+  --vk-emerald-hover: #047857;
   --vk-mint: #D1FAE5;
   --vk-bg: #F8FAF9;
   --vk-surface: #FFFFFF;
+  --vk-surface-subtle: #F1F5F9;
   --vk-ink: #0F172A;
-  --vk-muted: #64748B;
+  --vk-muted: #475569;
   --vk-amber: #F59E0B;
   --vk-danger: #DC2626;
   --vk-border: #E2E8F0;
+  --vk-border-strong: #CBD5E1;
   --vk-radius-card: 1.25rem;
   --vk-radius-control: 0.75rem;
   --vk-duration-fast: 150ms;
@@ -112,9 +115,16 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
   .vk-animate-in,
   .vk-mic-pulse,
-  .vk-wave-bar {
+  .vk-wave-bar,
+  .animate-pulse,
+  .animate-spin {
     animation: none !important;
   }
 }
@@ -138,6 +148,16 @@
     background: #ffffff !important;
     color: #0f172a !important;
     padding: 16px !important;
+    box-shadow: none !important;
+    border: none !important;
+    font-size: 12px !important;
+  }
+  #vk-printable-report thead {
+    display: table-header-group;
+  }
+  #vk-printable-report tr,
+  #vk-printable-receipt tr {
+    break-inside: avoid;
   }
   @page {
     size: A4 portrait;

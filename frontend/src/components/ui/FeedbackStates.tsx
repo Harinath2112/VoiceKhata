@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { AlertCircle, CheckCircle2, Info, RefreshCw } from 'lucide-react';
+import { useTranslation } from '../../hooks/useTranslation';
 import { Button } from './Button';
 import { Card } from './Card';
 
@@ -61,19 +62,22 @@ export function EmptyState({
 export function ErrorState({
   message,
   onRetry,
+  retryLabel,
 }: {
   message: string;
   onRetry?: () => void;
+  retryLabel?: string;
 }) {
+  const { t } = useTranslation();
   return (
     <Card className="border-red-200 bg-red-50/60 p-6 text-center">
-      <AlertCircle className="mx-auto h-7 w-7 text-red-600" />
+      <AlertCircle className="mx-auto h-7 w-7 text-red-600" aria-hidden="true" />
       <p className="mt-2 text-sm font-bold text-red-900">{message}</p>
       {onRetry && (
         <div className="mt-3">
           <Button type="button" variant="outline" size="sm" onClick={onRetry}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            Try Again
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            {retryLabel ?? t('common.retry')}
           </Button>
         </div>
       )}
@@ -82,7 +86,29 @@ export function ErrorState({
 }
 
 export function SkeletonBlock({ className = '' }: { className?: string }) {
-  return <div className={`animate-pulse rounded-xl bg-slate-200/80 ${className}`} />;
+  return (
+    <div
+      aria-hidden="true"
+      className={`animate-pulse motion-reduce:animate-none rounded-xl bg-slate-200/80 ${className}`}
+    />
+  );
+}
+
+export function TabLoadingSkeleton() {
+  return (
+    <div className="space-y-4" aria-busy="true">
+      <div className="flex items-center justify-between gap-3">
+        <SkeletonBlock className="h-8 w-44" />
+        <SkeletonBlock className="h-9 w-28" />
+      </div>
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <SkeletonBlock className="h-24" />
+        <SkeletonBlock className="h-24" />
+        <SkeletonBlock className="h-24" />
+      </div>
+      <SkeletonBlock className="h-56 w-full rounded-2xl" />
+    </div>
+  );
 }
 
 export function PageHeader({

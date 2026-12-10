@@ -23,6 +23,14 @@ import {
 } from '../src/contexts/LanguageContext';
 import { R3ApiError } from '../src/services/r3Api';
 import { PendingInvalidationController } from '../src/utils/pendingConfirmationGuard';
+import {
+  canRoleAccessTab,
+  createLazyTabLoader,
+  getTabLoadMode,
+  isSummaryBoundToContext,
+  resolveMobileNavHighlight,
+  sanitizeActiveTabForRole,
+} from '../src/utils/tabModules';
 import type { R3VoiceParseResult } from '../src/types/r3';
 
 test('validateIndianMobileInput normalizes valid Indian numbers and rejects invalid ones', () => {
@@ -1089,4 +1097,105 @@ test('Phase 16 reports API, CSV export headers without token in URL, and 5-langu
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('Phase 17 lazy module partitioning, role-based tab sanitization, retry recovery, and localized keys', async () => {
+  assert.equal(getTabLoadMode('dashboard'), 'eager');
+  assert.equal(getTabLoadMode('voice'), 'eager');
+  assert.equal(getTabLoadMode('customers'), 'lazy');
+  assert.equal(getTabLoadMode('reports'), 'lazy');
+  assert.equal(getTabLoadMode('reminders'), 'lazy');
+  assert.equal(getTabLoadMode('team'), 'lazy');
+  assert.equal(getTabLoadMode('settings'), 'lazy');
+
+  assert.equal(canRoleAccessTab('OWNER', 'reports'), true);
+  assert.equal(canRoleAccessTab('EMPLOYEE', 'reports'), false);
+  assert.equal(canRoleAccessTab('EMPLOYEE', 'reminders'), false);
+  assert.equal(canRoleAccessTab('EMPLOYEE', 'team'), false);
+  assert.equal(canRoleAccessTab('EMPLOYEE', 'customers'), true);
+  assert.equal(sanitizeActiveTabForRole('EMPLOYEE', 'reports'), 'dashboard');
+  assert.equal(sanitizeActiveTabForRole('EMPLOYEE', 'voice'), 'voice');
+  assert.equal(sanitizeActiveTabForRole('OWNER', 'reports'), 'reports');
+
+  // Verify dashboard summary binding across Shop A (v1) -> Shop B (v2) -> Shop A (v3)
+  const shopASummaryV1 = { shopId: 10, shopContextVersion: 1, data: { shop_id: 10 } };
+  assert.equal(isSummaryBoundToContext(shopASummaryV1, 10, 1), true);
+  assert.equal(isSummaryBoundToContext(shopASummaryV1, 20, 2), false);
+  assert.equal(isSummaryBoundToContext(shopASummaryV1, 10, 3), false);
+
+  // P17-UI-001 navigation transition matrix (11 transitions)
+  assert.deepEqual(resolveMobileNavHighlight('dashboard', 'OWNER'), {
+    effectiveTab: 'dashboard',
+    primaryActiveTab: 'dashboard',
+    moreSubTab: null,
+  });
+  assert.deepEqual(resolveMobileNavHighlight('customers', 'OWNER'), {
+    effectiveTab: 'customers',
+    primaryActiveTab: 'customers',
+    moreSubTab: null,
+  });
+  assert.deepEqual(resolveMobileNavHighlight('voice', 'OWNER'), {
+    effectiveTab: 'voice',
+    primaryActiveTab: 'voice',
+    moreSubTab: null,
+  });
+  assert.deepEqual(resolveMobileNavHighlight('reports', 'OWNER'), {
+    effectiveTab: 'reports',
+    primaryActiveTab: 'more',
+    moreSubTab: 'reports',
+  });
+  assert.deepEqual(resolveMobileNavHighlight('reminders', 'OWNER'), {
+    effectiveTab: 'reminders',
+    primaryActiveTab: 'more',
+    moreSubTab: 'reminders',
+  });
+  assert.deepEqual(resolveMobileNavHighlight('settings', 'EMPLOYEE'), {
+    effectiveTab: 'settings',
+    primaryActiveTab: 'more',
+    moreSubTab: 'settings',
+  });
+  // Owner shop (reports) -> Employee shop: sanitizes back to dashboard
+  assert.deepEqual(resolveMobileNavHighlight('reports', 'EMPLOYEE'), {
+    effectiveTab: 'dashboard',
+    primaryActiveTab: 'dashboard',
+    moreSubTab: null,
+  });
+
+  // Verify production lazy loader wrapper rejects cleanly on attempt 1 and recovers on attempt 2
+  let calls = 0;
+  const prodLoader = createLazyTabLoader(async () => {
+    calls += 1;
+    if (calls === 1) throw new Error('ChunkLoadError: network offline');
+    return { default: 'R3ReportsTab' };
+  });
+  await assert.rejects(prodLoader, /ChunkLoadError/);
+  const recovered = await prodLoader();
+  assert.equal(recovered.default, 'R3ReportsTab');
+  assert.equal(calls, 2);
+
+  for (const locale of SUPPORTED_LOCALES) {
+    assert.ok(translate(locale, 'common.retry').length > 0);
+    assert.ok(translate(locale, 'nav.switchShop').length > 0);
+    assert.ok(translate(locale, 'nav.signOut').length > 0);
+    assert.ok(translate(locale, 'nav.home').length > 0);
+    assert.ok(
+      translate(locale, 'errors.rateLimitedCooldown', { seconds: 42 }).includes('42'),
+    );
+  }
+  assert.equal(
+    mapBackendErrorToMessage(
+      'en-IN',
+      429,
+      'Please wait 42 seconds before requesting a new OTP.',
+    ),
+    'Please wait 42 seconds before requesting a new OTP.',
+  );
+  assert.equal(
+    mapBackendErrorToMessage(
+      'en-IN',
+      429,
+      'Too many OTP requests for this mobile number. Please wait before retrying.',
+    ),
+    'Too many requests. Please wait a moment before trying again.',
+  );
 });

@@ -81,7 +81,13 @@ export function mapBackendErrorToMessage(
   if (status === 401) return translate(locale, 'errors.unauthorized');
   if (status === 403) return translate(locale, 'errors.forbidden');
   if (status === 404) return translate(locale, 'errors.notFound');
-  if (status === 429) return translate(locale, 'errors.rateLimited');
+  if (status === 429) {
+    const waitMatch = detail.match(/wait\s+(\d+)\s+seconds?/i);
+    if (waitMatch) {
+      return translate(locale, 'errors.rateLimitedCooldown', { seconds: waitMatch[1] });
+    }
+    return translate(locale, 'errors.rateLimited');
+  }
   if (status === 422) return translate(locale, 'errors.validation');
 
   if (status === 409) {
