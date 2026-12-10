@@ -6,6 +6,8 @@ Never silently falls back to SQLite.
 
 from __future__ import annotations
 
+import csv
+import io
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1071,6 +1073,9 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         ).json()
         hist_cid = pg_hist_c["id"]
         with factory() as s:
+            hist_cust_row = s.get(Customer, hist_cid)
+            assert hist_cust_row is not None
+            hist_cust_row.created_at = datetime(2025, 1, 10, 10, 0, tzinfo=timezone.utc)
             jan_cred = LedgerTransaction(
                 shop_id=shop_a,
                 customer_id=hist_cid,
@@ -1093,18 +1098,8 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
             )
             s.add_all([jan_cred, jan_pay])
             s.flush()
+            # Chronologically valid sequence: reverse repayment first (30000 -> 50000), then reverse credit (50000 -> 0)
             s.add_all([
-                LedgerTransaction(
-                    shop_id=shop_a,
-                    customer_id=hist_cid,
-                    client_tx_id="pg-hist-feb-crev",
-                    tx_type="REVERSAL",
-                    amount_paise=50000,
-                    reverses_tx_id=jan_cred.id,
-                    source="manual",
-                    note="Feb credit rev",
-                    created_at=datetime(2025, 2, 5, 10, 0, tzinfo=timezone.utc),
-                ),
                 LedgerTransaction(
                     shop_id=shop_a,
                     customer_id=hist_cid,
@@ -1114,20 +1109,50 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
                     reverses_tx_id=jan_pay.id,
                     source="manual",
                     note="Feb payment rev",
+                    created_at=datetime(2025, 2, 5, 10, 0, tzinfo=timezone.utc),
+                ),
+                LedgerTransaction(
+                    shop_id=shop_a,
+                    customer_id=hist_cid,
+                    client_tx_id="pg-hist-feb-crev",
+                    tx_type="REVERSAL",
+                    amount_paise=50000,
+                    reverses_tx_id=jan_cred.id,
+                    source="manual",
+                    note="Feb credit rev",
                     created_at=datetime(2025, 2, 6, 10, 0, tzinfo=timezone.utc),
                 ),
             ])
             s.commit()
+
+        jan_cust = client_a.get(
+            f"/api/r3/reports/customers/{hist_cid}?preset=custom&start_date=2025-01-01&end_date=2025-01-31",
+            headers=headers_a,
+        )
+        assert jan_cust.status_code == 200
+        jan_item = jan_cust.json()
+        assert jan_item["existed_in_period"] is True
+        assert jan_item["opening_balance_paise"] == 0
+        assert jan_item["gross_credit_paise"] == 50000
+        assert jan_item["gross_repayments_paise"] == 20000
+        assert jan_item["credit_reversals_paise"] == 0
+        assert jan_item["payment_reversals_paise"] == 0
+        assert jan_item["net_movement_paise"] == 30000
+        assert jan_item["closing_balance_paise"] == 30000
 
         feb_cust = client_a.get(
             f"/api/r3/reports/customers/{hist_cid}?preset=custom&start_date=2025-02-01&end_date=2025-02-28",
             headers=headers_a,
         )
         assert feb_cust.status_code == 200
-        feb_item = feb_cust.json()["customer"]
+        feb_item = feb_cust.json()
+        assert feb_item["existed_in_period"] is True
         assert feb_item["opening_balance_paise"] == 30000
+        assert feb_item["gross_credit_paise"] == 0
+        assert feb_item["gross_repayments_paise"] == 0
         assert feb_item["credit_reversals_paise"] == 50000
         assert feb_item["payment_reversals_paise"] == 20000
+        assert feb_item["net_movement_paise"] == -30000
         assert feb_item["closing_balance_paise"] == 0
 
         # PostgreSQL REPEATABLE READ READ ONLY snapshot isolation
@@ -1142,7 +1167,8 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
             rows_before = fetch_customer_aggregates(
                 s_snap, shop_id=shop_a, start_utc=pg_snap_s, effective_end_utc=pg_snap_e, snapshot_as_of_utc=pg_snap_e
             )
-            tot_before = sum(r.gross_credit_paise for r in rows_before)
+            hist_before = next(r for r in rows_before if r.customer_id == hist_cid)
+            assert hist_before.gross_credit_paise == 0
             with factory() as s_writer:
                 s_writer.add(
                     LedgerTransaction(
@@ -1160,14 +1186,30 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
             rows_after = fetch_customer_aggregates(
                 s_snap, shop_id=shop_a, start_utc=pg_snap_s, effective_end_utc=pg_snap_e, snapshot_as_of_utc=pg_snap_e
             )
-            tot_after = sum(r.gross_credit_paise for r in rows_after)
-            assert tot_before == tot_after
+            hist_after = next(r for r in rows_after if r.customer_id == hist_cid)
+            assert hist_after.gross_credit_paise == 0
+            assert sum(r.gross_credit_paise for r in rows_before) == sum(r.gross_credit_paise for r in rows_after)
+
+        with factory() as s_fresh:
+            begin_consistent_read_snapshot(s_fresh)
+            rows_fresh = fetch_customer_aggregates(
+                s_fresh, shop_id=shop_a, start_utc=pg_snap_s, effective_end_utc=pg_snap_e, snapshot_as_of_utc=pg_snap_e
+            )
+            hist_fresh = next(r for r in rows_fresh if r.customer_id == hist_cid)
+            assert hist_fresh.gross_credit_paise == 12300
 
         pg_csv = client_a.get("/api/r3/reports/export?report_type=balances&preset=today", headers=headers_a)
         assert pg_csv.status_code == 200 and pg_csv.content.startswith(b"\xef\xbb\xbf")
-        assert b"'=SUM(1,1)" in pg_csv.content
-        assert b"400.00" in pg_csv.content
-        assert b"Report As Of (UTC)" in pg_csv.content
+        csv_reader = csv.DictReader(io.StringIO(pg_csv.content.decode("utf-8-sig")))
+        assert csv_reader.fieldnames is not None
+        assert "Customer Name" in csv_reader.fieldnames
+        assert "Closing Balance (INR)" in csv_reader.fieldnames
+        assert csv_reader.fieldnames[-2:] == ["Period", "Report As Of (UTC)"]
+        csv_rows = list(csv_reader)
+        rep_row = next(r for r in csv_rows if r["Customer ID"] == str(pg_rep_c["id"]))
+        assert rep_row["Customer Name"] == "'=SUM(1,1) RepCust"
+        assert rep_row["Closing Balance (INR)"] == "400.00"
+        assert len(rep_row["Period"]) > 0 and len(rep_row["Report As Of (UTC)"]) > 0
 
 
 @pytest.mark.postgres

@@ -698,3 +698,131 @@ def test_p16_corrective_date_bounds_ties_bands_export_limits_and_fullwidth_csv(
             headers=headers,
         )
         assert r_filtered_ok.status_code == 200
+
+
+def test_p16_single_customer_jan_feb_reversal_order_and_csv_dictreader(tmp_path: Path) -> None:
+    app, provider, db_file = _make_app(tmp_path, "r3_p16_hist_rev.db")
+    with TestClient(app) as client:
+        headers, shop_id, _ = _register_owner(client, provider, "9877722222", "HistRev Shop")
+        rep_c = client.post(
+            "/api/r3/customers",
+            headers=headers,
+            json={"name": "=SUM(1,1) RepCust", "phone": "9876509011"},
+        ).json()
+        pv = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers,
+            json={"customer_id": rep_c["id"], "tx_type": "CREDIT", "amount_rupees": "400", "note": "+CMD"},
+        ).json()
+        assert (
+            client.post(
+                "/api/r3/transactions",
+                headers=headers,
+                json={
+                    "customer_id": rep_c["id"],
+                    "tx_type": "CREDIT",
+                    "amount_paise": pv["amount_paise"],
+                    "note": "+CMD",
+                    "source": "MANUAL",
+                    "client_tx_id": pv["client_tx_id"],
+                    "confirmation_token": pv["confirmation_token"],
+                },
+            ).status_code
+            == 201
+        )
+
+        hist_c = client.post(
+            "/api/r3/customers",
+            headers=headers,
+            json={"name": "SQLite Hist Cust", "phone": "9876509012"},
+        ).json()
+        hist_cid = hist_c["id"]
+        cfg = get_database_config(sqlite_path=str(db_file))
+        eng = create_db_engine(cfg)
+        sf = create_session_factory(eng)
+        try:
+            with sf() as s:
+                row_c = s.get(Customer, hist_cid)
+                assert row_c is not None
+                row_c.created_at = datetime(2025, 1, 10, 10, 0, tzinfo=timezone.utc)
+                jan_cred = LedgerTransaction(
+                    shop_id=shop_id,
+                    customer_id=hist_cid,
+                    client_tx_id="sq-hist-jan-cred",
+                    tx_type="CREDIT",
+                    amount_paise=50000,
+                    source="manual",
+                    note="Jan credit",
+                    created_at=datetime(2025, 1, 15, 10, 0, tzinfo=timezone.utc),
+                )
+                jan_pay = LedgerTransaction(
+                    shop_id=shop_id,
+                    customer_id=hist_cid,
+                    client_tx_id="sq-hist-jan-pay",
+                    tx_type="PAYMENT",
+                    amount_paise=20000,
+                    source="manual",
+                    note="Jan payment",
+                    created_at=datetime(2025, 1, 20, 10, 0, tzinfo=timezone.utc),
+                )
+                s.add_all([jan_cred, jan_pay])
+                s.flush()
+                s.add_all([
+                    LedgerTransaction(
+                        shop_id=shop_id,
+                        customer_id=hist_cid,
+                        client_tx_id="sq-hist-feb-prev",
+                        tx_type="REVERSAL",
+                        amount_paise=20000,
+                        reverses_tx_id=jan_pay.id,
+                        source="manual",
+                        note="Feb payment rev",
+                        created_at=datetime(2025, 2, 5, 10, 0, tzinfo=timezone.utc),
+                    ),
+                    LedgerTransaction(
+                        shop_id=shop_id,
+                        customer_id=hist_cid,
+                        client_tx_id="sq-hist-feb-crev",
+                        tx_type="REVERSAL",
+                        amount_paise=50000,
+                        reverses_tx_id=jan_cred.id,
+                        source="manual",
+                        note="Feb credit rev",
+                        created_at=datetime(2025, 2, 6, 10, 0, tzinfo=timezone.utc),
+                    ),
+                ])
+                s.commit()
+        finally:
+            eng.dispose()
+
+        jan_item = client.get(
+            f"/api/r3/reports/customers/{hist_cid}?preset=custom&start_date=2025-01-01&end_date=2025-01-31",
+            headers=headers,
+        ).json()
+        assert jan_item["existed_in_period"] is True
+        assert jan_item["opening_balance_paise"] == 0
+        assert jan_item["gross_credit_paise"] == 50000
+        assert jan_item["gross_repayments_paise"] == 20000
+        assert jan_item["net_movement_paise"] == 30000
+        assert jan_item["closing_balance_paise"] == 30000
+
+        feb_item = client.get(
+            f"/api/r3/reports/customers/{hist_cid}?preset=custom&start_date=2025-02-01&end_date=2025-02-28",
+            headers=headers,
+        ).json()
+        assert feb_item["existed_in_period"] is True
+        assert feb_item["opening_balance_paise"] == 30000
+        assert feb_item["gross_credit_paise"] == 0
+        assert feb_item["gross_repayments_paise"] == 0
+        assert feb_item["credit_reversals_paise"] == 50000
+        assert feb_item["payment_reversals_paise"] == 20000
+        assert feb_item["net_movement_paise"] == -30000
+        assert feb_item["closing_balance_paise"] == 0
+
+        csv_res = client.get("/api/r3/reports/export?report_type=balances&preset=today", headers=headers)
+        assert csv_res.status_code == 200 and csv_res.content.startswith(b"\xef\xbb\xbf")
+        reader = csv.DictReader(io.StringIO(csv_res.content.decode("utf-8-sig")))
+        assert reader.fieldnames is not None and reader.fieldnames[-2:] == ["Period", "Report As Of (UTC)"]
+        rep_row = next(r for r in reader if r["Customer ID"] == str(rep_c["id"]))
+        assert rep_row["Customer Name"] == "'=SUM(1,1) RepCust"
+        assert rep_row["Closing Balance (INR)"] == "400.00"
