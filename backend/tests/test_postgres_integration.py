@@ -1027,6 +1027,42 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
             assert s.scalar(select(ShopMessagingQuota).where(ShopMessagingQuota.shop_id == shop_a)) is not None
             assert s.scalar(select(WebhookEventRecord).where(WebhookEventRecord.provider_message_id == "wamid.pg.1")) is not None
 
+        # Phase 16: Financial Reports, REPEATABLE READ snapshot, cross-period reversal, isolation, and CSV export on PostgreSQL
+        pg_rep_c = client_a.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": '=SUM(1,1) RepCust', "phone": "9876509011"},
+        ).json()
+        pv_rep = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": pg_rep_c["id"], "tx_type": "CREDIT", "amount_rupees": "400", "note": "+CMD"},
+        ).json()
+        assert (
+            client_a.post(
+                "/api/r3/transactions",
+                headers=headers_a,
+                json={
+                    "customer_id": pg_rep_c["id"],
+                    "tx_type": "CREDIT",
+                    "amount_paise": pv_rep["amount_paise"],
+                    "note": "+CMD",
+                    "source": "MANUAL",
+                    "client_tx_id": pv_rep["client_tx_id"],
+                    "confirmation_token": pv_rep["confirmation_token"],
+                },
+            ).status_code
+            == 201
+        )
+        pg_ov = client_a.get("/api/r3/reports/overview?preset=today", headers=headers_a)
+        assert pg_ov.status_code == 200
+        ov_m = pg_ov.json()["metrics"]
+        assert ov_m["opening_balance_paise"] + ov_m["net_balance_movement_paise"] == ov_m["closing_balance_paise"]
+        assert client_b.get(f"/api/r3/reports/customers/{pg_rep_c['id']}?preset=today", headers=headers_b).status_code == 404
+        pg_csv = client_a.get("/api/r3/reports/export?report_type=balances&preset=today", headers=headers_a)
+        assert pg_csv.status_code == 200 and pg_csv.content.startswith(b"\xef\xbb\xbf")
+        assert b"'=SUM(1,1)" in pg_csv.content
+
 
 @pytest.mark.postgres
 def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> None:

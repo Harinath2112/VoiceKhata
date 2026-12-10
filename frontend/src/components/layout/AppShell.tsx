@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import {
+  BarChart3,
   BellRing,
   ChevronDown,
   LayoutDashboard,
@@ -52,6 +53,7 @@ export function AppShell({
     { id: 'customers', label: t('nav.customers'), Icon: Users },
     ...(isOwner
       ? [
+          { id: 'reports' as const, label: t('nav.reports'), Icon: BarChart3 },
           { id: 'reminders' as const, label: t('nav.reminders'), Icon: BellRing },
           { id: 'team' as const, label: t('nav.team'), Icon: UsersRound },
         ]
@@ -281,7 +283,10 @@ export function AppShell({
             onClick={() => setMoreOpen((prev) => !prev)}
             aria-expanded={moreOpen}
             className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl text-[11px] font-bold transition ${
-              activeTab === 'reminders' || activeTab === 'team' || activeTab === 'settings'
+              activeTab === 'reports' ||
+              activeTab === 'reminders' ||
+              activeTab === 'team' ||
+              activeTab === 'settings'
                 ? 'text-[#064E3B]'
                 : 'text-[#64748B]'
             }`}
@@ -298,6 +303,19 @@ export function AppShell({
               <LanguageSelector compact id="mobile-more-language" />
             </div>
             <div className="grid grid-cols-3 gap-1.5">
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onSelectTab('reports');
+                  }}
+                  className="flex min-h-[44px] flex-col items-center justify-center gap-1 rounded-xl bg-[#F8FAF9] p-2 text-xs font-bold text-[#0F172A] hover:bg-[#D1FAE5]/60"
+                >
+                  <BarChart3 className="h-4 w-4 text-[#059669]" />
+                  {t('nav.reports')}
+                </button>
+              )}
               {isOwner && (
                 <button
                   type="button"

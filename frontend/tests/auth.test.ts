@@ -306,6 +306,7 @@ test('Phase 6 role-aware navigation hides owner tabs for employees and cancelTra
     'dashboard',
     'voice',
     'customers',
+    'reports',
     'reminders',
     'team',
     'settings',
@@ -968,6 +969,114 @@ test('Phase 15 provider readiness API client and 5-language readiness i18n keys'
       assert.ok(translate(locale, 'reminders.providerNotConfigured').length > 0);
       assert.ok(translate(locale, 'reminders.simulationReadyBadge').length > 0);
       assert.ok(translate(locale, 'reminders.attemptsLabel').length > 0);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Phase 16 reports API, CSV export headers without token in URL, and 5-language reports i18n parity', async () => {
+  const calls: Array<{ url: string; headers: HeadersInit | undefined }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    calls.push({ url, headers: init?.headers });
+    if (url.includes('/api/r3/reports/export')) {
+      return new Response('\ufeffCustomer ID,Name\n1,Ramesh\n', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="voicekhata_balances_shop5.csv"',
+        },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        metadata: {
+          report_type: 'overview',
+          shop_id: 5,
+          shop_name: 'Shop 5',
+          currency: 'INR',
+          timezone: 'Asia/Kolkata',
+          preset: 'this_month',
+          start_date: '2026-12-01',
+          end_date: '2026-12-10',
+          start_utc: '2026-11-30T18:30:00Z',
+          effective_end_utc: '2026-12-10T10:00:00Z',
+          report_as_of_utc: '2026-12-10T10:00:00Z',
+          is_partial_current_period: true,
+          granularity: 'daily',
+          semantics_note: 'Integer paise',
+        },
+        metrics: {
+          current_outstanding_paise: 115000,
+          opening_balance_paise: 100000,
+          closing_balance_paise: 115000,
+          gross_credit_paise: 50000,
+          gross_repayments_paise: 30000,
+          credit_reversals_paise: 10000,
+          payment_reversals_paise: 5000,
+          net_credit_paise: 40000,
+          net_repayments_paise: 25000,
+          net_balance_movement_paise: 15000,
+          transaction_count: 4,
+          active_customers_count: 2,
+          customers_with_outstanding_count: 1,
+          settled_customers_count: 1,
+          archived_with_outstanding_count: 0,
+          collection_to_credit_ratio_pct: '60.00',
+          collection_ratio_note: 'Uncapped',
+        },
+        comparison: {
+          metadata: {
+            report_type: 'comparison',
+            shop_id: 5,
+            shop_name: 'Shop 5',
+            currency: 'INR',
+            timezone: 'Asia/Kolkata',
+            preset: 'this_month',
+            start_date: '2026-12-01',
+            end_date: '2026-12-10',
+            start_utc: '2026-11-30T18:30:00Z',
+            effective_end_utc: '2026-12-10T10:00:00Z',
+            report_as_of_utc: '2026-12-10T10:00:00Z',
+            is_partial_current_period: true,
+            granularity: 'daily',
+            semantics_note: 'Integer paise',
+          },
+          previous_start_date: '2026-11-01',
+          previous_end_date: '2026-11-10',
+          unequal_duration: false,
+          comparison_note: 'Same elapsed portion',
+          metrics: [],
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const ov = await r3Api.getReportsOverview('sec-tok', { preset: 'this_month' });
+    assert.equal(ov.metrics.closing_balance_paise, 115000);
+    assert.equal(ov.metrics.collection_to_credit_ratio_pct, '60.00');
+
+    const exp = await r3Api.downloadReportCsv(
+      'sec-tok',
+      { report_type: 'balances', preset: 'this_month' },
+      { shopId: 5, shopContextVersion: 2 },
+    );
+    assert.equal(exp.filename, 'voicekhata_balances_shop5.csv');
+    assert.ok(!calls[1].url.includes('sec-tok'));
+    const h = new Headers(calls[1].headers);
+    assert.equal(h.get('Authorization'), 'Bearer sec-tok');
+    assert.equal(h.get('X-Shop-Id'), '5');
+    assert.equal(h.get('X-Shop-Context-Version'), '2');
+
+    for (const locale of SUPPORTED_LOCALES) {
+      assert.ok(translate(locale, 'nav.reports').length > 0);
+      assert.ok(translate(locale, 'reports.title').length > 0);
+      assert.ok(translate(locale, 'reports.exportCsv').length > 0);
+      assert.ok(translate(locale, 'reports.printReport').length > 0);
     }
   } finally {
     globalThis.fetch = origFetch;

@@ -8,6 +8,7 @@ import { AppShell } from '../layout/AppShell';
 import { R3CustomersTab } from '../r3/R3CustomersTab';
 import { R3DashboardTab } from '../r3/R3DashboardTab';
 import { R3RemindersTab } from '../r3/R3RemindersTab';
+import { R3ReportsTab } from '../r3/R3ReportsTab';
 import { R3SettingsTab } from '../r3/R3SettingsTab';
 import { R3TeamTab } from '../r3/R3TeamTab';
 import { R3VoiceTab } from '../r3/R3VoiceTab';
@@ -186,6 +187,14 @@ export function AuthenticatedHomeView() {
             setActiveTab('voice');
           }}
           onDataChanged={() => void loadDashboard()}
+        />
+      )}
+
+      {activeTab === 'reports' && isOwner && (
+        <R3ReportsTab
+          accessToken={accessToken}
+          shopId={activeShop.id}
+          shopContextVersion={shopContextVersion}
         />
       )}
 

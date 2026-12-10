@@ -124,15 +124,23 @@
     visibility: hidden !important;
   }
   #vk-printable-receipt,
-  #vk-printable-receipt * {
+  #vk-printable-receipt *,
+  #vk-printable-report,
+  #vk-printable-report * {
     visibility: visible !important;
   }
-  #vk-printable-receipt {
+  #vk-printable-receipt,
+  #vk-printable-report {
     position: fixed !important;
     left: 0 !important;
     top: 0 !important;
     width: 100% !important;
     background: #ffffff !important;
+    color: #0f172a !important;
     padding: 16px !important;
+  }
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
   }
 }

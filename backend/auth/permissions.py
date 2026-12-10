@@ -24,6 +24,8 @@ PERM_SETTINGS_VIEW = "settings:view"
 PERM_SETTINGS_UPDATE = "settings:update"
 PERM_TEAM_MANAGE = "team:manage"
 PERM_AUDIT_VIEW = "audit:view"
+PERM_REPORT_VIEW = "report:view"
+PERM_REPORT_EXPORT = "report:export"
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "OWNER": frozenset(
@@ -45,6 +47,8 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             PERM_SETTINGS_UPDATE,
             PERM_TEAM_MANAGE,
             PERM_AUDIT_VIEW,
+            PERM_REPORT_VIEW,
+            PERM_REPORT_EXPORT,
         }
     ),
     "EMPLOYEE": frozenset(

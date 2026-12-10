@@ -1,0 +1,423 @@
+"""Comprehensive offline tests for Phase 16 Financial Reports, Analytics, and Secure Exports."""
+
+from __future__ import annotations
+
+import csv
+import io
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from backend.auth import SimulatedDevOtpProvider, get_auth_config
+from backend.db.config import get_database_config
+from backend.db.models import (
+    Customer,
+    LedgerTransaction,
+    ReminderDeliveryAttempt,
+    ReminderDeliveryLog,
+    ReminderJob,
+    Shop,
+    ShopMembership,
+    utc_now,
+)
+from backend.db.session import create_db_engine, create_session_factory
+from backend.main import create_app
+from backend.modules.r3_reports.date_ranges import ReportDateError, resolve_report_window
+from backend.modules.r3_reports.exports import (
+    MAX_EXPORT_ROWS,
+    ReportExportLimitError,
+    build_csv_bytes,
+    paise_to_decimal_str,
+    sanitize_csv_text,
+)
+
+
+def _make_app(tmp_path: Path, db_name: str = "r3_p16.db"):
+    db_file = tmp_path / db_name
+    cfg = get_auth_config(
+        env="test",
+        auth_secret="test-p16-secret-key-at-least-32-chars!!",
+        otp_secret="test-p16-otp-secret-32-chars-minimum-1",
+        refresh_secret="test-p16-refresh-secret-32-chars-min-1",
+        allow_simulated_otp=True,
+        legacy_routes_enabled=False,
+    )
+    provider = SimulatedDevOtpProvider(expose_preview=False)
+    app = create_app(
+        db_path=str(tmp_path / "legacy.db"),
+        seed_demo=False,
+        r3_sqlite_path=str(db_file),
+        auth_config=cfg,
+        otp_provider=provider,
+    )
+    return app, provider, db_file
+
+
+def _register_owner(client: TestClient, provider: SimulatedDevOtpProvider, phone: str, shop_name: str) -> tuple[dict[str, str], int, int]:
+    r1 = client.post(
+        "/api/auth/register/request-otp",
+        json={
+            "phone": phone,
+            "shop_name": shop_name,
+            "location": "Hyderabad",
+            "preferred_language": "en-IN",
+            "terms_accepted": True,
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    otp = provider.get_latest_for_test(f"+91{phone}", "REGISTER")
+    assert otp is not None
+    r = client.post(
+        "/api/auth/register/verify-otp",
+        json={"challenge_id": r1.json()["challenge_id"], "phone": phone, "otp": otp},
+    )
+    assert r.status_code in (200, 201), r.text
+    body = r.json()
+    headers = {
+        "Authorization": f"Bearer {body['access_token']}",
+        "X-Shop-Id": str(body["active_shop_id"]),
+        "X-Shop-Context-Version": str(body["shop_context_version"]),
+    }
+    return headers, int(body["active_shop_id"]), int(body["user"]["id"])
+
+
+def test_p16_date_ranges_timezones_dst_leap_year_and_validation() -> None:
+    # 2024 leap year Feb + Asia/Kolkata half-open boundaries
+    now_mar = datetime(2024, 3, 5, 6, 0, tzinfo=timezone.utc)
+    w_last = resolve_report_window(preset="last_month", timezone_name="Asia/Kolkata", now_utc=now_mar)
+    assert w_last.start_date.isoformat() == "2024-02-01"
+    assert w_last.end_date.isoformat() == "2024-02-29"
+    # 2024-02-01 00:00 IST = 2024-01-31 18:30 UTC
+    assert w_last.start_utc == datetime(2024, 1, 31, 18, 30, tzinfo=timezone.utc)
+    # 2024-03-01 00:00 IST = 2024-02-29 18:30 UTC (half-open end!)
+    assert w_last.end_utc_exclusive == datetime(2024, 2, 29, 18, 30, tzinfo=timezone.utc)
+
+    # Monday week boundary & Dec->Jan transition
+    now_jan = datetime(2026, 1, 2, 10, 0, tzinfo=timezone.utc)  # Friday in IST
+    w_wk = resolve_report_window(preset="this_week", timezone_name="Asia/Kolkata", now_utc=now_jan)
+    assert w_wk.start_date.isoformat() == "2025-12-29"  # Monday
+    assert w_wk.end_date.isoformat() == "2026-01-02"
+    w_ly = resolve_report_window(preset="last_year", timezone_name="Asia/Kolkata", now_utc=now_jan)
+    assert w_ly.start_date.isoformat() == "2025-01-01" and w_ly.end_date.isoformat() == "2025-12-31"
+
+    # DST transition timezone (America/New_York spring forward 2026-03-08)
+    w_dst = resolve_report_window(
+        preset="custom",
+        start_date_str="2026-03-08",
+        end_date_str="2026-03-08",
+        timezone_name="America/New_York",
+        now_utc=datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc),
+    )
+    assert (w_dst.end_utc_exclusive - w_dst.start_utc) == timedelta(hours=23)
+
+    # Validation failures
+    for kwargs in (
+        {"preset": "custom", "start_date_str": None, "end_date_str": "2026-01-01"},
+        {"preset": "custom", "start_date_str": "2026-02-30", "end_date_str": "2026-03-01"},
+        {"preset": "custom", "start_date_str": "2026-03-05", "end_date_str": "2026-03-01"},
+        {"preset": "custom", "start_date_str": "2024-01-01", "end_date_str": "2025-06-01"},  # > 366 days
+        {"preset": "custom", "start_date_str": "2026-01-01", "end_date_str": "2026-01-10", "now_utc": now_jan},  # future
+        {"preset": "today", "timezone_name": "Invalid/Zone"},
+    ):
+        with pytest.raises(ReportDateError):
+            resolve_report_window(**kwargs)
+
+
+def test_p16_reconciliation_reversals_archived_trends_and_comparisons(tmp_path: Path) -> None:
+    app, provider, db_file = _make_app(tmp_path, "p16_recon.db")
+    with TestClient(app) as client:
+        headers_a, shop_a, uid_a = _register_owner(client, provider, "9876546001", "Kirana Reports")
+        headers_b, shop_b, _ = _register_owner(client, provider, "9876546002", "Other Shop")
+
+        engine = create_db_engine(get_database_config(sqlite_path=str(db_file)))
+        sf = create_session_factory(engine)
+
+        # Deterministic synthetic fixture:
+        # Jan (before Feb period): Ramesh +1000.00 (100000p), Suresh +500.00 (50000p), Archived +200.50 (20050p)
+        # Wait: let's test the exact ₹1000 opening + ₹500 credit - ₹300 repayment - ₹100 cr_rev + ₹50 pay_rev = ₹1150 on Shop A!
+        # Put Archived customer with +200.50, Settled customer (0), NoTx customer (0).
+        # Let's keep Shop A total opening = ₹1000 (Ramesh 79950 + Archived 20050 = 100000p)!
+        t_jan_10 = datetime(2026, 1, 10, 10, 0, tzinfo=timezone.utc)
+        t_jan_15 = datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc)
+        t_feb_01_start = datetime(2026, 1, 31, 18, 30, tzinfo=timezone.utc)  # exact 2026-02-01 00:00 IST inclusive!
+        t_feb_10 = datetime(2026, 2, 10, 8, 0, tzinfo=timezone.utc)
+        t_feb_15 = datetime(2026, 2, 15, 8, 0, tzinfo=timezone.utc)
+        t_mar_01_excl = datetime(2026, 2, 28, 18, 30, tzinfo=timezone.utc)  # exact 2026-03-01 00:00 IST exclusive!
+
+        with sf() as s:
+            ramesh = Customer(shop_id=shop_a, name="Ramesh", normalized_name="ramesh", phone="9876500001", created_at=t_jan_10, updated_at=t_jan_10)
+            archived_c = Customer(shop_id=shop_a, name="OldArch", normalized_name="oldarch", phone="9876500002", is_archived=True, created_at=t_jan_10, updated_at=t_jan_10)
+            settled_c = Customer(shop_id=shop_a, name="Settled", normalized_name="settled", phone="9876500003", created_at=t_jan_10, updated_at=t_jan_10)
+            notx_c = Customer(shop_id=shop_a, name="NoTx", normalized_name="notx", phone="", created_at=t_jan_10, updated_at=t_jan_10)
+            shopb_c = Customer(shop_id=shop_b, name="Ramesh", normalized_name="ramesh", phone="9876500001", created_at=t_jan_10, updated_at=t_jan_10)
+            s.add_all([ramesh, archived_c, settled_c, notx_c, shopb_c])
+            s.flush()
+
+            # Pre-Feb transactions (Opening = 79950 + 20050 = 100000 paise = ₹1,000.00)
+            c_jan = LedgerTransaction(shop_id=shop_a, customer_id=ramesh.id, client_tx_id="j1", tx_type="CREDIT", amount_paise=79950, note="Jan Cr", created_at=t_jan_10)
+            c_arch = LedgerTransaction(shop_id=shop_a, customer_id=archived_c.id, client_tx_id="j2", tx_type="CREDIT", amount_paise=20050, note="Arch Cr", created_at=t_jan_10)
+            c_set1 = LedgerTransaction(shop_id=shop_a, customer_id=settled_c.id, client_tx_id="j3", tx_type="CREDIT", amount_paise=10000, note="Set Cr", created_at=t_jan_10)
+            c_set2 = LedgerTransaction(shop_id=shop_a, customer_id=settled_c.id, client_tx_id="j4", tx_type="PAYMENT", amount_paise=10000, note="Set Pay", created_at=t_jan_15)
+            # Shop B unrelated tx
+            c_b = LedgerTransaction(shop_id=shop_b, customer_id=shopb_c.id, client_tx_id="jb1", tx_type="CREDIT", amount_paise=999900, note="ShopB", created_at=t_feb_10)
+            s.add_all([c_jan, c_arch, c_set1, c_set2, c_b])
+            s.flush()
+
+            # Feb transactions (exact boundary start + identical timestamps + cross-period reversal of c_jan? No, let's reverse a Feb credit & Feb payment, plus reverse c_jan in Mar!)
+            f_cr1 = LedgerTransaction(shop_id=shop_a, customer_id=ramesh.id, client_tx_id="f1", tx_type="CREDIT", amount_paise=50000, note="Feb Cr 500", created_at=t_feb_01_start)
+            f_pay1 = LedgerTransaction(shop_id=shop_a, customer_id=ramesh.id, client_tx_id="f2", tx_type="PAYMENT", amount_paise=30000, note="Feb Pay 300", created_at=t_feb_10)
+            s.add_all([f_cr1, f_pay1])
+            s.flush()
+            f_cr_rev = LedgerTransaction(shop_id=shop_a, customer_id=ramesh.id, client_tx_id="f3", tx_type="REVERSAL", amount_paise=10000, reverses_tx_id=f_cr1.id, note="Cr Rev 100", created_at=t_feb_10)
+            f_pay_rev = LedgerTransaction(shop_id=shop_a, customer_id=ramesh.id, client_tx_id="f4", tx_type="REVERSAL", amount_paise=5000, reverses_tx_id=f_pay1.id, note="Pay Rev 50", created_at=t_feb_15)
+            # March 1 00:00 IST (exclusive to Feb!): reverse ₹200 of Jan credit
+            m_rev = LedgerTransaction(shop_id=shop_a, customer_id=ramesh.id, client_tx_id="m1", tx_type="REVERSAL", amount_paise=20000, reverses_tx_id=c_jan.id, note="Mar Rev", created_at=t_mar_01_excl)
+            s.add_all([f_cr_rev, f_pay_rev, m_rev])
+            s.commit()
+
+        # Check Feb 2026 report: Opening 100000 + 50000 - 30000 - 10000 + 5000 = 115000 (₹1,150.00)!
+        # Current outstanding (includes Mar reversal of 20000) = 115000 - 20000 = 95000!
+        ov = client.get(
+            "/api/r3/reports/overview?preset=custom&start_date=2026-02-01&end_date=2026-02-28&granularity=daily",
+            headers=headers_a,
+        )
+        assert ov.status_code == 200, ov.text
+        m = ov.json()["metrics"]
+        assert m["opening_balance_paise"] == 100000
+        assert m["gross_credit_paise"] == 50000
+        assert m["gross_repayments_paise"] == 30000
+        assert m["credit_reversals_paise"] == 10000
+        assert m["payment_reversals_paise"] == 5000
+        assert m["net_credit_paise"] == 40000
+        assert m["net_repayments_paise"] == 25000
+        assert m["net_balance_movement_paise"] == 15000
+        assert m["closing_balance_paise"] == 115000
+        assert m["opening_balance_paise"] + m["net_balance_movement_paise"] == m["closing_balance_paise"]
+        assert m["current_outstanding_paise"] == 95000
+        assert m["archived_with_outstanding_count"] == 1
+        assert m["collection_to_credit_ratio_pct"] == "60.00"
+
+        # Trends: 28 daily buckets, zero-activity days carry forward closing balance, bucket totals reconcile!
+        tr = client.get(
+            "/api/r3/reports/trends?preset=custom&start_date=2026-02-01&end_date=2026-02-28&granularity=daily",
+            headers=headers_a,
+        ).json()
+        assert len(tr["buckets"]) == 28
+        assert sum(b["gross_credit_paise"] for b in tr["buckets"]) == 50000
+        assert sum(b["gross_repayments_paise"] for b in tr["buckets"]) == 30000
+        assert tr["buckets"][-1]["closing_balance_paise"] == 115000
+        assert tr["buckets"][1]["closing_balance_paise"] == tr["buckets"][0]["closing_balance_paise"]
+
+        # Customer report totals reconcile with shop totals
+        cust_rep = client.get(
+            "/api/r3/reports/customers?preset=custom&start_date=2026-02-01&end_date=2026-02-28",
+            headers=headers_a,
+        ).json()
+        assert sum(c["closing_balance_paise"] for c in cust_rep["items"]) == 115000
+        assert sum(c["current_outstanding_paise"] for c in cust_rep["items"]) == 95000
+
+        # Balance distribution & ties
+        bd = client.get("/api/r3/reports/balance-distribution?preset=custom&start_date=2026-02-01&end_date=2026-02-28", headers=headers_a).json()
+        assert bd["total_customers"] == 4
+        assert sum(b["customer_count"] for b in bd["bands"]) == 4
+        assert bd["total_positive_outstanding_paise"] == 95000
+
+
+def test_p16_authorization_isolation_reminders_and_csv_security(tmp_path: Path) -> None:
+    app, provider, db_file = _make_app(tmp_path, "p16_sec.db")
+    with TestClient(app) as client, TestClient(app) as emp_client:
+        headers_a, shop_a, _ = _register_owner(client, provider, "9876546011", "Owner Shop")
+        headers_b, shop_b, _ = _register_owner(client, provider, "9876546012", "Shop B")
+        emp_hdr, _, emp_uid = _register_owner(emp_client, provider, "9876546013", "Emp Temp")
+
+        engine = create_db_engine(get_database_config(sqlite_path=str(db_file)))
+        sf = create_session_factory(engine)
+        now = utc_now()
+        with sf() as s:
+            s.add(ShopMembership(shop_id=shop_a, user_id=emp_uid, role="EMPLOYEE", status="ACTIVE", created_at=now))
+            # Malicious formula-injection customer name & note, plus Unicode & negative movement
+            evil = Customer(
+                shop_id=shop_a,
+                name='=CMD("calc") రమేష్, "VIP"',
+                normalized_name="evil",
+                phone="9876500099",
+                created_at=now,
+                updated_at=now,
+            )
+            s.add(evil)
+            s.flush()
+            c_tx = LedgerTransaction(shop_id=shop_a, customer_id=evil.id, client_tx_id="s1", tx_type="CREDIT", amount_paise=15000, note="+SUM(A1:A2)\nline2", created_at=now)
+            p_tx = LedgerTransaction(shop_id=shop_a, customer_id=evil.id, client_tx_id="s2", tx_type="PAYMENT", amount_paise=30000, note="@HYPERLINK()", created_at=now)
+            s.add_all([c_tx, p_tx])
+
+            # Reminder analytics: 1 SIMULATION log, 1 TEST log with 2 attempts
+            job_sim = ReminderJob(shop_id=shop_a, billing_period="2026-12", delivery_namespace="SIMULATION", scheduled_at=now, status="COMPLETED", retry_count=0, created_at=now, updated_at=now)
+            job_test = ReminderJob(shop_id=shop_a, billing_period="2026-12", delivery_namespace="TEST", scheduled_at=now, status="COMPLETED", retry_count=0, created_at=now, updated_at=now)
+            s.add_all([job_sim, job_test])
+            s.flush()
+            l_sim = ReminderDeliveryLog(job_id=job_sim.id, shop_id=shop_a, customer_id=evil.id, channel="SMS", billing_period="2026-12", delivery_namespace="SIMULATION", status="SIMULATED", attempt_count=1, message_language="en-IN", template_version="v1", is_simulated=True, message_text="Sim", created_at=now, updated_at=now)
+            l_test = ReminderDeliveryLog(job_id=job_test.id, shop_id=shop_a, customer_id=evil.id, channel="WHATSAPP", billing_period="2026-12", delivery_namespace="TEST", status="TEST_COMPLETED", attempt_count=2, message_language="en-IN", template_version="v1", is_simulated=False, message_text="Test", created_at=now, updated_at=now)
+            s.add_all([l_sim, l_test])
+            s.flush()
+            s.add_all([
+                ReminderDeliveryAttempt(log_id=l_test.id, shop_id=shop_a, channel="WHATSAPP", delivery_namespace="TEST", attempt_id="att-1", attempt_number=1, provider_name="META_CLOUD_API", started_at=now, status="RETRYABLE_FAILURE", created_at=now),
+                ReminderDeliveryAttempt(log_id=l_test.id, shop_id=shop_a, channel="WHATSAPP", delivery_namespace="TEST", attempt_id="att-2", attempt_number=2, provider_name="META_CLOUD_API", started_at=now, status="TEST_COMPLETED", created_at=now),
+            ])
+            s.commit()
+            evil_id = evil.id
+
+        sel = emp_client.post("/api/auth/select-shop", headers={"Authorization": emp_hdr["Authorization"]}, json={"shop_id": shop_a}).json()
+        emp_a_hdr = {"Authorization": f"Bearer {sel['access_token']}", "X-Shop-Id": str(shop_a), "X-Shop-Context-Version": str(sel["shop_context_version"])}
+
+        # Employee blocked from reports and exports
+        assert emp_client.get("/api/r3/reports/overview", headers=emp_a_hdr).status_code == 403
+        assert emp_client.get("/api/r3/reports/export?report_type=balances", headers=emp_a_hdr).status_code == 403
+        # Cross-shop customer report denied (404 in Shop B)
+        assert client.get(f"/api/r3/reports/customers/{evil_id}", headers=headers_b).status_code == 404
+
+        # Reminder analytics strictly separates SIMULATION vs TEST and logical vs attempts
+        rem_rep = client.get("/api/r3/reports/reminders?preset=today", headers=headers_a).json()
+        assert rem_rep["live_enabled"] is False
+        assert rem_rep["total_logical_reminders"] == 2
+        assert rem_rep["total_attempts"] == 2
+
+        # CSV export security & formula neutralization
+        exp_tx = client.get("/api/r3/reports/export?report_type=transactions&preset=today", headers=headers_a)
+        assert exp_tx.status_code == 200
+        assert "text/csv" in exp_tx.headers["content-type"]
+        assert exp_tx.headers.get("cache-control") == "no-store"
+        assert exp_tx.content.startswith(b"\xef\xbb\xbf")
+
+        parsed = list(csv.reader(io.StringIO(exp_tx.content.decode("utf-8-sig"))))
+        assert len(parsed) == 3  # header + 2 tx
+        notes = [row[10] for row in parsed[1:]]
+        names = [row[3] for row in parsed[1:]]
+        signed_inr = [row[6] for row in parsed[1:]]
+        assert all(n.startswith("'") for n in names)
+        assert all(note.startswith("'") for note in notes)
+        assert "-300.00" in signed_inr  # negative numeric value preserved without quote prefix!
+
+        # Direct formula-sanitization and MAX_EXPORT_ROWS checks
+        assert sanitize_csv_text("  =1+1") == "'  =1+1"
+        assert sanitize_csv_text("\t@SUM()") == "'\t@SUM()"
+        assert paise_to_decimal_str(-15000) == "-150.00"
+        with pytest.raises(ReportExportLimitError):
+            build_csv_bytes(["A"], ([i] for i in range(MAX_EXPORT_ROWS + 1)))
+
+
+def test_p16_bounded_performance_100_customers_1000_transactions(tmp_path: Path) -> None:
+    app, provider, db_file = _make_app(tmp_path, "p16_perf.db")
+    with TestClient(app) as client:
+        headers_a, shop_a, _ = _register_owner(client, provider, "9876546099", "Perf Shop")
+        engine = create_db_engine(get_database_config(sqlite_path=str(db_file)))
+        sf = create_session_factory(engine)
+        now = utc_now()
+        with sf() as s:
+            custs = [
+                Customer(shop_id=shop_a, name=f"Cust {i}", normalized_name=f"cust {i}", phone=f"98765{i:05d}", created_at=now, updated_at=now)
+                for i in range(100)
+            ]
+            s.add_all(custs)
+            s.flush()
+            txs = [
+                LedgerTransaction(
+                    shop_id=shop_a,
+                    customer_id=custs[i % 100].id,
+                    client_tx_id=f"perf-{i}",
+                    tx_type="CREDIT" if i % 3 != 0 else "PAYMENT",
+                    amount_paise=10000,
+                    note="Perf",
+                    created_at=now - timedelta(days=i % 25),
+                )
+                for i in range(1000)
+            ]
+            s.add_all(txs)
+            s.commit()
+
+        t0 = time.perf_counter()
+        ov = client.get("/api/r3/reports/overview?preset=this_month", headers=headers_a)
+        t_ov = time.perf_counter() - t0
+        assert ov.status_code == 200 and ov.json()["metrics"]["transaction_count"] <= 1000
+
+        t1 = time.perf_counter()
+        cu = client.get("/api/r3/reports/customers?preset=this_month&limit=100", headers=headers_a)
+        t_cu = time.perf_counter() - t1
+        assert cu.status_code == 200 and cu.json()["total_count"] == 100
+
+        t_tr0 = time.perf_counter()
+        tr = client.get("/api/r3/reports/trends?preset=this_month&granularity=daily", headers=headers_a)
+        t_tr = time.perf_counter() - t_tr0
+        assert tr.status_code == 200
+
+        t2 = time.perf_counter()
+        ex = client.get("/api/r3/reports/export?report_type=transactions&preset=this_month", headers=headers_a)
+        t_ex = time.perf_counter() - t2
+        assert ex.status_code == 200
+        print(f"PERF_100C_1000TX overview={t_ov:.4f}s customers={t_cu:.4f}s trends={t_tr:.4f}s export={t_ex:.4f}s")
+        assert t_ov < 5.0 and t_cu < 5.0 and t_tr < 5.0 and t_ex < 5.0
+
+
+def test_p16_preflight_snapshot_concurrency_csv_edges_and_stale_context(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    app, provider, db_file = _make_app(tmp_path, "p16_conc.db")
+    with TestClient(app) as client:
+        headers_a, shop_a, _ = _register_owner(client, provider, "9876546088", "Conc Report Shop")
+        cust = client.post("/api/r3/customers", headers=headers_a, json={"name": "Ramesh", "phone": "9876500088"}).json()
+
+        # Unauthenticated and stale shop-context rejected
+        assert client.get("/api/r3/reports/overview").status_code == 401
+        stale_hdr = {**headers_a, "X-Shop-Context-Version": "999"}
+        assert client.get("/api/r3/reports/overview", headers=stale_hdr).status_code == 409
+
+        # Cache-Control: no-store on JSON report responses
+        ov0 = client.get("/api/r3/reports/overview?preset=today", headers=headers_a)
+        assert ov0.status_code == 200 and ov0.headers.get("cache-control") == "no-store"
+
+        # Concurrent credit commits while overview reports run must always yield internally consistent snapshots
+        def _write_credit(idx: int) -> int:
+            pv = client.post(
+                "/api/r3/transactions/preview",
+                headers=headers_a,
+                json={"customer_id": cust["id"], "tx_type": "CREDIT", "amount_rupees": "10", "note": f"C{idx}"},
+            ).json()
+            res = client.post(
+                "/api/r3/transactions",
+                headers=headers_a,
+                json={
+                    "customer_id": cust["id"],
+                    "tx_type": "CREDIT",
+                    "amount_paise": pv["amount_paise"],
+                    "note": f"C{idx}",
+                    "source": "MANUAL",
+                    "client_tx_id": pv["client_tx_id"],
+                    "confirmation_token": pv["confirmation_token"],
+                },
+            )
+            return res.status_code
+
+        def _read_ov(_: int) -> dict:
+            r = client.get("/api/r3/reports/overview?preset=today", headers=headers_a)
+            assert r.status_code == 200
+            return r.json()["metrics"]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_writes = [pool.submit(_write_credit, i) for i in range(4)]
+            f_reads = [pool.submit(_read_ov, i) for i in range(4)]
+            w_codes = [fw.result() for fw in f_writes]
+            assert all(code in (201, 409) for code in w_codes)
+            assert any(code == 201 for code in w_codes)
+            for fr in f_reads:
+                m = fr.result()
+                assert m["opening_balance_paise"] + m["net_balance_movement_paise"] == m["closing_balance_paise"]
+
+        # Exact MAX_EXPORT_ROWS boundary (10000 allowed, 10001 rejected) & CR/LF/minus triggers
+        ok_csv = build_csv_bytes(["T"], ([i] for i in range(MAX_EXPORT_ROWS)), numeric_columns=frozenset({0}))
+        assert ok_csv.startswith(b"\xef\xbb\xbf")
+        assert sanitize_csv_text("-1+1") == "'-1+1"
+        assert sanitize_csv_text("\r=CMD()") == "'\r=CMD()"
+        assert sanitize_csv_text("\n+1") == "'\n+1"

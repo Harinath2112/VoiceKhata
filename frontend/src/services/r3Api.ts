@@ -13,6 +13,15 @@ import type {
   R3ReminderMonthlySummary,
   R3ReminderPreviewItem,
   R3ReminderSettings,
+  R3ReportExportType,
+  R3ReportGranularity,
+  R3ReportPreset,
+  R3ReportsBalanceDistribution,
+  R3ReportsCustomers,
+  R3ReportsOverview,
+  R3ReportsReminders,
+  R3ReportsTransactions,
+  R3ReportsTrends,
   R3ReversalPreview,
   R3ShopSettings,
   R3SupportedLang,
@@ -624,5 +633,230 @@ export const r3Api = {
       accessToken,
       { method: 'POST' },
     );
+  },
+
+  getReportsOverview(
+    accessToken: string,
+    params: {
+      preset?: R3ReportPreset;
+      start_date?: string;
+      end_date?: string;
+      granularity?: R3ReportGranularity;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<R3ReportsOverview> {
+    const qs = new URLSearchParams();
+    if (params.preset) qs.set('preset', params.preset);
+    if (params.start_date) qs.set('start_date', params.start_date);
+    if (params.end_date) qs.set('end_date', params.end_date);
+    if (params.granularity) qs.set('granularity', params.granularity);
+    const q = qs.toString();
+    return r3Request<R3ReportsOverview>(
+      `/api/r3/reports/overview${q ? `?${q}` : ''}`,
+      accessToken,
+      { signal },
+    );
+  },
+
+  getReportsTrends(
+    accessToken: string,
+    params: {
+      preset?: R3ReportPreset;
+      start_date?: string;
+      end_date?: string;
+      granularity?: R3ReportGranularity;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<R3ReportsTrends> {
+    const qs = new URLSearchParams();
+    if (params.preset) qs.set('preset', params.preset);
+    if (params.start_date) qs.set('start_date', params.start_date);
+    if (params.end_date) qs.set('end_date', params.end_date);
+    if (params.granularity) qs.set('granularity', params.granularity);
+    const q = qs.toString();
+    return r3Request<R3ReportsTrends>(
+      `/api/r3/reports/trends${q ? `?${q}` : ''}`,
+      accessToken,
+      { signal },
+    );
+  },
+
+  getReportsCustomers(
+    accessToken: string,
+    params: {
+      preset?: R3ReportPreset;
+      start_date?: string;
+      end_date?: string;
+      search?: string;
+      balance_status?: string;
+      archived_filter?: string;
+      sort_by?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<R3ReportsCustomers> {
+    const qs = new URLSearchParams();
+    if (params.preset) qs.set('preset', params.preset);
+    if (params.start_date) qs.set('start_date', params.start_date);
+    if (params.end_date) qs.set('end_date', params.end_date);
+    if (params.search) qs.set('search', params.search);
+    if (params.balance_status) qs.set('balance_status', params.balance_status);
+    if (params.archived_filter) qs.set('archived_filter', params.archived_filter);
+    if (params.sort_by) qs.set('sort_by', params.sort_by);
+    if (params.limit != null) qs.set('limit', String(params.limit));
+    if (params.offset != null) qs.set('offset', String(params.offset));
+    const q = qs.toString();
+    return r3Request<R3ReportsCustomers>(
+      `/api/r3/reports/customers${q ? `?${q}` : ''}`,
+      accessToken,
+      { signal },
+    );
+  },
+
+  getReportsBalanceDistribution(
+    accessToken: string,
+    params: {
+      preset?: R3ReportPreset;
+      start_date?: string;
+      end_date?: string;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<R3ReportsBalanceDistribution> {
+    const qs = new URLSearchParams();
+    if (params.preset) qs.set('preset', params.preset);
+    if (params.start_date) qs.set('start_date', params.start_date);
+    if (params.end_date) qs.set('end_date', params.end_date);
+    const q = qs.toString();
+    return r3Request<R3ReportsBalanceDistribution>(
+      `/api/r3/reports/balance-distribution${q ? `?${q}` : ''}`,
+      accessToken,
+      { signal },
+    );
+  },
+
+  getReportsTransactions(
+    accessToken: string,
+    params: {
+      preset?: R3ReportPreset;
+      start_date?: string;
+      end_date?: string;
+      customer_id?: number;
+      tx_type?: string;
+      source?: string;
+      search?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<R3ReportsTransactions> {
+    const qs = new URLSearchParams();
+    if (params.preset) qs.set('preset', params.preset);
+    if (params.start_date) qs.set('start_date', params.start_date);
+    if (params.end_date) qs.set('end_date', params.end_date);
+    if (params.customer_id != null) qs.set('customer_id', String(params.customer_id));
+    if (params.tx_type) qs.set('tx_type', params.tx_type);
+    if (params.source) qs.set('source', params.source);
+    if (params.search) qs.set('search', params.search);
+    if (params.limit != null) qs.set('limit', String(params.limit));
+    if (params.offset != null) qs.set('offset', String(params.offset));
+    const q = qs.toString();
+    return r3Request<R3ReportsTransactions>(
+      `/api/r3/reports/transactions${q ? `?${q}` : ''}`,
+      accessToken,
+      { signal },
+    );
+  },
+
+  getReportsReminders(
+    accessToken: string,
+    params: {
+      preset?: R3ReportPreset;
+      start_date?: string;
+      end_date?: string;
+      channel?: string;
+      delivery_namespace?: string;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<R3ReportsReminders> {
+    const qs = new URLSearchParams();
+    if (params.preset) qs.set('preset', params.preset);
+    if (params.start_date) qs.set('start_date', params.start_date);
+    if (params.end_date) qs.set('end_date', params.end_date);
+    if (params.channel) qs.set('channel', params.channel);
+    if (params.delivery_namespace) qs.set('delivery_namespace', params.delivery_namespace);
+    const q = qs.toString();
+    return r3Request<R3ReportsReminders>(
+      `/api/r3/reports/reminders${q ? `?${q}` : ''}`,
+      accessToken,
+      { signal },
+    );
+  },
+
+  async downloadReportCsv(
+    accessToken: string,
+    params: {
+      report_type: R3ReportExportType;
+      preset?: R3ReportPreset;
+      start_date?: string;
+      end_date?: string;
+      granularity?: R3ReportGranularity;
+      customer_id?: number;
+      tx_type?: string;
+      source?: string;
+      search?: string;
+      balance_status?: string;
+      archived_filter?: string;
+      channel?: string;
+      delivery_namespace?: string;
+    },
+    shopContext?: R3ShopContextHeader,
+    signal?: AbortSignal,
+  ): Promise<{ blob: Blob; filename: string }> {
+    const qs = new URLSearchParams();
+    qs.set('report_type', params.report_type);
+    if (params.preset) qs.set('preset', params.preset);
+    if (params.start_date) qs.set('start_date', params.start_date);
+    if (params.end_date) qs.set('end_date', params.end_date);
+    if (params.granularity) qs.set('granularity', params.granularity);
+    if (params.customer_id != null) qs.set('customer_id', String(params.customer_id));
+    if (params.tx_type) qs.set('tx_type', params.tx_type);
+    if (params.source) qs.set('source', params.source);
+    if (params.search) qs.set('search', params.search);
+    if (params.balance_status) qs.set('balance_status', params.balance_status);
+    if (params.archived_filter) qs.set('archived_filter', params.archived_filter);
+    if (params.channel) qs.set('channel', params.channel);
+    if (params.delivery_namespace) qs.set('delivery_namespace', params.delivery_namespace);
+
+    const headers = new Headers();
+    headers.set('Authorization', `Bearer ${accessToken}`);
+    if (shopContext) {
+      headers.set('X-Shop-Id', String(shopContext.shopId));
+      if (shopContext.shopContextVersion != null) {
+        headers.set('X-Shop-Context-Version', String(shopContext.shopContextVersion));
+      }
+    }
+
+    const res = await fetch(`/api/r3/reports/export?${qs.toString()}`, {
+      method: 'GET',
+      headers,
+      credentials: 'include',
+      signal,
+    });
+    if (!res.ok) {
+      let detail = `Export failed (${res.status})`;
+      try {
+        const body = (await res.json()) as { detail?: string };
+        if (body?.detail) detail = body.detail;
+      } catch {
+        // ignore JSON parse error on non-JSON error body
+      }
+      throw new R3ApiError(res.status, detail);
+    }
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/i);
+    const filename = match?.[1] || `voicekhata_${params.report_type}.csv`;
+    const blob = await res.blob();
+    return { blob, filename };
   },
 };

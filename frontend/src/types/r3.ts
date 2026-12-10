@@ -1,8 +1,8 @@
-export type R3Tab = 'dashboard' | 'voice' | 'customers' | 'reminders' | 'team' | 'settings';
+export type R3Tab = 'dashboard' | 'voice' | 'customers' | 'reports' | 'reminders' | 'team' | 'settings';
 
 export function getVisibleR3Tabs(role: string): R3Tab[] {
   if (role === 'OWNER') {
-    return ['dashboard', 'voice', 'customers', 'reminders', 'team', 'settings'];
+    return ['dashboard', 'voice', 'customers', 'reports', 'reminders', 'team', 'settings'];
   }
   return ['dashboard', 'voice', 'customers', 'settings'];
 }
@@ -510,4 +510,222 @@ export interface R3AcceptInvitationResult {
   shop_name: string;
   role: string;
   membership_id: number;
+}
+
+export type R3ReportPreset =
+  | 'today'
+  | 'yesterday'
+  | 'this_week'
+  | 'last_week'
+  | 'this_month'
+  | 'last_month'
+  | 'this_year'
+  | 'last_year'
+  | 'custom';
+
+export type R3ReportGranularity = 'daily' | 'weekly' | 'monthly';
+
+export type R3ReportExportType =
+  | 'overview'
+  | 'balances'
+  | 'customer_activity'
+  | 'transactions'
+  | 'trends'
+  | 'reminders';
+
+export interface R3ReportMetadata {
+  report_type: string;
+  shop_id: number;
+  shop_name: string;
+  currency: string;
+  timezone: string;
+  preset: string;
+  start_date: string;
+  end_date: string;
+  start_utc: string;
+  effective_end_utc: string;
+  report_as_of_utc: string;
+  is_partial_current_period: boolean;
+  granularity: string;
+  semantics_note: string;
+}
+
+export interface R3OverviewMetrics {
+  current_outstanding_paise: number;
+  opening_balance_paise: number;
+  closing_balance_paise: number;
+  gross_credit_paise: number;
+  gross_repayments_paise: number;
+  credit_reversals_paise: number;
+  payment_reversals_paise: number;
+  net_credit_paise: number;
+  net_repayments_paise: number;
+  net_balance_movement_paise: number;
+  transaction_count: number;
+  active_customers_count: number;
+  customers_with_outstanding_count: number;
+  settled_customers_count: number;
+  archived_with_outstanding_count: number;
+  collection_to_credit_ratio_pct: string | null;
+  collection_ratio_note: string;
+}
+
+export interface R3ComparisonMetric {
+  metric: string;
+  current_paise: number;
+  previous_paise: number;
+  diff_paise: number;
+  pct_change: string | null;
+  pct_unavailable_reason: string | null;
+}
+
+export interface R3ReportsComparison {
+  metadata: R3ReportMetadata;
+  previous_start_date: string;
+  previous_end_date: string;
+  unequal_duration: boolean;
+  comparison_note: string;
+  metrics: R3ComparisonMetric[];
+}
+
+export interface R3ReportsOverview {
+  metadata: R3ReportMetadata;
+  metrics: R3OverviewMetrics;
+  comparison: R3ReportsComparison;
+}
+
+export interface R3TrendBucket {
+  bucket_key: string;
+  label: string;
+  start_date: string;
+  end_date: string;
+  gross_credit_paise: number;
+  gross_repayments_paise: number;
+  credit_reversals_paise: number;
+  payment_reversals_paise: number;
+  net_credit_paise: number;
+  net_repayments_paise: number;
+  net_movement_paise: number;
+  closing_balance_paise: number;
+  transaction_count: number;
+}
+
+export interface R3ReportsTrends {
+  metadata: R3ReportMetadata;
+  buckets: R3TrendBucket[];
+}
+
+export interface R3CustomerReportItem {
+  customer_id: number;
+  customer_name: string;
+  masked_phone: string;
+  is_archived: boolean;
+  opening_balance_paise: number;
+  gross_credit_paise: number;
+  gross_repayments_paise: number;
+  credit_reversals_paise: number;
+  payment_reversals_paise: number;
+  net_movement_paise: number;
+  closing_balance_paise: number;
+  current_outstanding_paise: number;
+  period_tx_count: number;
+  total_credit_count: number;
+  total_payment_count: number;
+  total_reversal_count: number;
+  last_transaction_at: string | null;
+  last_repayment_at: string | null;
+  days_since_last_transaction: number | null;
+  days_since_last_repayment: number | null;
+  activity_bucket: string;
+}
+
+export interface R3ReportsCustomers {
+  metadata: R3ReportMetadata;
+  total_count: number;
+  limit: number;
+  offset: number;
+  items: R3CustomerReportItem[];
+}
+
+export interface R3BalanceBand {
+  band_key: string;
+  label: string;
+  customer_count: number;
+  total_outstanding_paise: number;
+  pct_of_customers: string;
+  pct_of_positive_outstanding: string | null;
+}
+
+export interface R3CustomerRankingItem {
+  rank: number;
+  is_tied: boolean;
+  customer_id: number;
+  customer_name: string;
+  is_archived: boolean;
+  value_paise: number;
+  tx_count: number;
+  last_transaction_at: string | null;
+}
+
+export interface R3ReportsBalanceDistribution {
+  metadata: R3ReportMetadata;
+  total_customers: number;
+  total_positive_outstanding_paise: number;
+  bands: R3BalanceBand[];
+  rankings: {
+    highest_outstanding: R3CustomerRankingItem[];
+    highest_gross_credit: R3CustomerRankingItem[];
+    highest_gross_repayments: R3CustomerRankingItem[];
+    most_active: R3CustomerRankingItem[];
+  };
+}
+
+export interface R3TransactionReportItem {
+  tx_id: number;
+  client_tx_id: string;
+  customer_id: number;
+  customer_name: string;
+  tx_type: string;
+  amount_paise: number;
+  signed_effect_paise: number;
+  reverses_tx_id: number | null;
+  reverses_tx_type: string | null;
+  source: string;
+  note: string;
+  created_by_user_id: number | null;
+  created_at: string;
+}
+
+export interface R3ReportsTransactions {
+  metadata: R3ReportMetadata;
+  total_count: number;
+  limit: number;
+  offset: number;
+  items: R3TransactionReportItem[];
+}
+
+export interface R3ReminderBreakdown {
+  channel: string;
+  delivery_namespace: string;
+  logical_reminders_count: number;
+  attempts_count: number;
+  pending_count: number;
+  simulated_count: number;
+  test_completed_count: number;
+  skipped_count: number;
+  cancelled_count: number;
+  retry_pending_count: number;
+  failed_permanent_count: number;
+  delivery_unknown_count: number;
+  provider_accepted_count: number;
+  delivered_count: number;
+}
+
+export interface R3ReportsReminders {
+  metadata: R3ReportMetadata;
+  time_filter_basis: string;
+  live_enabled: boolean;
+  total_logical_reminders: number;
+  total_attempts: number;
+  breakdowns: R3ReminderBreakdown[];
 }
