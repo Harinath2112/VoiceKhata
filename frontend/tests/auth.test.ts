@@ -828,3 +828,94 @@ test('Phase 13 conversational context request construction and translation parit
     globalThis.fetch = origFetch;
   }
 });
+
+test('Phase 14 monthly reminder settings, summary, retry APIs and i18n parity', async () => {
+  const calls: Array<{ url: string; method?: string; body?: string; headers?: HeadersInit }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method,
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      headers: init?.headers,
+    });
+    if (String(input).includes('/reminders/settings')) {
+      return new Response(
+        JSON.stringify({
+          shop_id: 7,
+          auto_reminders_enabled: true,
+          reminder_time_local: '09:00',
+          timezone: 'Asia/Kolkata',
+          reminder_sms_enabled: true,
+          reminder_whatsapp_enabled: true,
+          next_scheduled_period: '2027-01',
+          next_scheduled_at_utc: '2027-01-01T03:30:00+00:00',
+          simulation_mode: true,
+          catchup_hours: 48,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (String(input).includes('/reminders/summary')) {
+      return new Response(
+        JSON.stringify({
+          billing_period: '2026-12',
+          eligible_customers_count: 2,
+          eligible_sms_jobs_count: 2,
+          eligible_whatsapp_jobs_count: 1,
+          total_eligible_outstanding_paise: 80000,
+          total_eligible_outstanding_display: '₹800',
+          simulated_count: 1,
+          pending_count: 0,
+          retry_pending_count: 1,
+          failed_count: 0,
+          skipped_or_cancelled_count: 0,
+          is_simulated: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        id: 10,
+        job_id: 2,
+        shop_id: 7,
+        customer_id: 1,
+        customer_name: 'Ramesh',
+        billing_period: '2026-12',
+        channel: 'SMS',
+        status: 'SIMULATED',
+        is_simulated: true,
+        message_text: 'Namaste Ramesh...',
+        created_at: '2026-12-10T00:00:00Z',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const st = await r3Api.updateReminderSettings(
+      'tok',
+      { auto_reminders_enabled: true, reminder_time_local: '09:00' },
+      { shopId: 7, shopContextVersion: 3 },
+    );
+    assert.equal(st.simulation_mode, true);
+    assert.equal(st.next_scheduled_period, '2027-01');
+    assert.ok(calls[0].body?.includes('"auto_reminders_enabled":true'));
+
+    const sum = await r3Api.getReminderMonthlySummary('tok', '2026-12');
+    assert.equal(sum.eligible_customers_count, 2);
+    assert.equal(sum.eligible_whatsapp_jobs_count, 1);
+
+    const ret = await r3Api.retryReminderLog('tok', 10, { shopId: 7, shopContextVersion: 3 });
+    assert.equal(ret.status, 'SIMULATED');
+
+    for (const locale of SUPPORTED_LOCALES) {
+      assert.ok(translate(locale, 'reminders.autoSettingsTitle').length > 0);
+      assert.ok(translate(locale, 'reminders.eligibleCustomersCard').length > 0);
+      assert.ok(translate(locale, 'reminders.retryAction').length > 0);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

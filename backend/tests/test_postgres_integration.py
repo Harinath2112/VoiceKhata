@@ -755,6 +755,47 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert pg_cmp.json()["can_commit"] is False
         assert pg_cmp.json()["query_result"]["result_kind"] == "comparison"
 
+        # Phase 14 PostgreSQL checks: monthly reminder settings, idempotency, SKIP LOCKED claim & revalidation
+        pg_rem_st = client_a.patch(
+            "/api/r3/reminders/settings",
+            headers=headers_a,
+            json={"auto_reminders_enabled": True, "reminder_time_local": "09:00"},
+        )
+        assert pg_rem_st.status_code == 200
+        assert pg_rem_st.json()["auto_reminders_enabled"] is True
+
+        # Grant WhatsApp consent for pg_ramesh_id (who still has positive balance from earlier credit)
+        pg_ramesh_phone = client_a.get(f"/api/r3/customers/{pg_ramesh_id}", headers=headers_a).json()["phone"]
+        assert (
+            client_a.patch(
+                f"/api/r3/customers/{pg_ramesh_id}/consents",
+                headers=headers_a,
+                json={"whatsapp_opted_in": True, "expected_phone": pg_ramesh_phone},
+            ).status_code
+            == 200
+        )
+        pg_d1 = client_a.post(
+            "/api/r3/reminders/dispatch",
+            headers=headers_a,
+            json={"channel": "WHATSAPP", "billing_period": "2026-08"},
+        )
+        assert pg_d1.status_code == 200
+        assert pg_d1.json()["is_simulated"] is True
+        # Repeated dispatch for same shop/period/channel is idempotent
+        pg_d2 = client_a.post(
+            "/api/r3/reminders/dispatch",
+            headers=headers_a,
+            json={"channel": "WHATSAPP", "billing_period": "2026-08"},
+        )
+        assert pg_d2.status_code == 200
+        pg_logs = client_a.get(
+            "/api/r3/reminders/logs",
+            headers=headers_a,
+            params={"billing_period": "2026-08", "channel": "WHATSAPP"},
+        ).json()
+        assert len([l for l in pg_logs if l["customer_id"] == pg_ramesh_id]) == 1
+        assert client_b.get("/api/r3/reminders/logs", headers=headers_b, params={"billing_period": "2026-08"}).json() == []
+
 
 @pytest.mark.postgres
 def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> None:

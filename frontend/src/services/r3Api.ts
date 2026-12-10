@@ -9,7 +9,9 @@ import type {
   R3Invitation,
   R3ReminderDispatchResult,
   R3ReminderLog,
+  R3ReminderMonthlySummary,
   R3ReminderPreviewItem,
+  R3ReminderSettings,
   R3ReversalPreview,
   R3ShopSettings,
   R3SupportedLang,
@@ -406,6 +408,46 @@ export const r3Api = {
     );
   },
 
+  getReminderSettings(
+    accessToken: string,
+    signal?: AbortSignal,
+  ): Promise<R3ReminderSettings> {
+    return r3Request<R3ReminderSettings>('/api/r3/reminders/settings', accessToken, { signal });
+  },
+
+  updateReminderSettings(
+    accessToken: string,
+    body: {
+      auto_reminders_enabled?: boolean;
+      reminder_time_local?: string;
+      timezone?: string;
+      reminder_sms_enabled?: boolean;
+      reminder_whatsapp_enabled?: boolean;
+    },
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3ReminderSettings> {
+    return r3Request<R3ReminderSettings>(
+      '/api/r3/reminders/settings',
+      accessToken,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
+  },
+
+  getReminderMonthlySummary(
+    accessToken: string,
+    billingPeriod?: string,
+    signal?: AbortSignal,
+  ): Promise<R3ReminderMonthlySummary> {
+    const qs = billingPeriod ? `?billing_period=${encodeURIComponent(billingPeriod)}` : '';
+    return r3Request<R3ReminderMonthlySummary>(`/api/r3/reminders/summary${qs}`, accessToken, {
+      signal,
+    });
+  },
+
   getReminderPreviews(
     accessToken: string,
     signal?: AbortSignal,
@@ -417,7 +459,7 @@ export const r3Api = {
 
   dispatchReminders(
     accessToken: string,
-    body: { channel: R3ChannelKind; customer_ids?: number[] },
+    body: { channel: R3ChannelKind; billing_period?: string; customer_ids?: number[] },
     shopContext?: R3ShopContextHeader,
   ): Promise<R3ReminderDispatchResult> {
     return r3Request<R3ReminderDispatchResult>(
@@ -431,8 +473,44 @@ export const r3Api = {
     );
   },
 
-  getReminderLogs(accessToken: string, signal?: AbortSignal): Promise<R3ReminderLog[]> {
-    return r3Request<R3ReminderLog[]>('/api/r3/reminders/logs', accessToken, { signal });
+  getReminderLogs(
+    accessToken: string,
+    signalOrFilters?:
+      | AbortSignal
+      | {
+          signal?: AbortSignal;
+          billing_period?: string;
+          channel?: string;
+          status?: string;
+          limit?: number;
+        },
+  ): Promise<R3ReminderLog[]> {
+    const isSignal = signalOrFilters && 'aborted' in signalOrFilters;
+    const signal = isSignal ? (signalOrFilters as AbortSignal) : signalOrFilters?.signal;
+    const params = new URLSearchParams();
+    if (!isSignal && signalOrFilters) {
+      if (signalOrFilters.billing_period) params.set('billing_period', signalOrFilters.billing_period);
+      if (signalOrFilters.channel) params.set('channel', signalOrFilters.channel);
+      if (signalOrFilters.status) params.set('status', signalOrFilters.status);
+      if (signalOrFilters.limit) params.set('limit', String(signalOrFilters.limit));
+    }
+    const qs = params.toString();
+    return r3Request<R3ReminderLog[]>(`/api/r3/reminders/logs${qs ? `?${qs}` : ''}`, accessToken, {
+      signal,
+    });
+  },
+
+  retryReminderLog(
+    accessToken: string,
+    logId: number,
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3ReminderLog> {
+    return r3Request<R3ReminderLog>(
+      `/api/r3/reminders/logs/${logId}/retry`,
+      accessToken,
+      { method: 'POST' },
+      shopContext,
+    );
   },
 
   getSettings(accessToken: string, signal?: AbortSignal): Promise<R3ShopSettings> {

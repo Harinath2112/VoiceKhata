@@ -121,6 +121,10 @@ class Shop(Base):
     default_language: Mapped[str] = mapped_column(String(16), nullable=False, default="en-IN")
     timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="Asia/Kolkata")
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="ACTIVE")
+    auto_reminders_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    reminder_time_local: Mapped[str] = mapped_column(String(5), nullable=False, default="09:00")
+    reminder_sms_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    reminder_whatsapp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
@@ -285,7 +289,8 @@ class ReminderJob(Base):
     shop_id: Mapped[int] = mapped_column(
         PKBigInt, ForeignKey("shops.id", ondelete="RESTRICT"), nullable=False
     )
-    billing_period: Mapped[str] = mapped_column(String(7), nullable=False)  # YYYY-MM (IST)
+    billing_period: Mapped[str] = mapped_column(String(7), nullable=False)  # YYYY-MM (shop local)
+    delivery_namespace: Mapped[str] = mapped_column(String(16), nullable=False, default="SIMULATION")
     scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -297,9 +302,13 @@ class ReminderJob(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint("shop_id", "billing_period", name="uq_reminder_jobs_shop_period"),
+        UniqueConstraint("shop_id", "billing_period", "delivery_namespace", name="uq_reminder_jobs_shop_period_ns"),
         UniqueConstraint("id", "shop_id", name="uq_reminder_jobs_id_shop"),
         UniqueConstraint("id", "shop_id", "billing_period", name="uq_reminder_jobs_id_shop_period"),
+        CheckConstraint(
+            "delivery_namespace IN ('SIMULATION', 'LIVE')",
+            name="ck_reminder_jobs_namespace",
+        ),
         CheckConstraint(
             "status IN ('PENDING', 'RUNNING', 'COMPLETED', 'PARTIAL', 'FAILED')",
             name="ck_reminder_jobs_status",
@@ -320,11 +329,23 @@ class ReminderDeliveryLog(Base):
     customer_id: Mapped[int] = mapped_column(PKBigInt, nullable=False)
     channel: Mapped[str] = mapped_column(String(16), nullable=False)
     billing_period: Mapped[str] = mapped_column(String(7), nullable=False)
-    status: Mapped[str] = mapped_column(String(24), nullable=False, default="QUEUED")
+    delivery_namespace: Mapped[str] = mapped_column(String(16), nullable=False, default="SIMULATION")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
     provider_message_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
-    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    eligibility_reason: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    planned_amount_paise: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    processed_amount_paise: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    recipient_phone: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
+    consent_granted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    message_language: Mapped[str] = mapped_column(String(16), nullable=False, default="en-IN")
+    template_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
+    claim_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     is_simulated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     message_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
@@ -350,15 +371,21 @@ class ReminderDeliveryLog(Base):
             "customer_id",
             "billing_period",
             "channel",
-            name="uq_reminder_logs_logical_delivery",
+            "delivery_namespace",
+            name="uq_reminder_logs_logical_ns",
         ),
         CheckConstraint("channel IN ('WHATSAPP', 'SMS')", name="ck_reminder_logs_channel"),
         CheckConstraint(
-            "status IN ('QUEUED', 'SIMULATED', 'SENT', 'DELIVERED', 'FAILED', 'SKIPPED')",
+            "delivery_namespace IN ('SIMULATION', 'LIVE')",
+            name="ck_reminder_logs_namespace",
+        ),
+        CheckConstraint(
+            "status IN ('PENDING', 'PROCESSING', 'QUEUED', 'SIMULATED', 'RETRY_PENDING', 'SENT', 'DELIVERED', 'FAILED', 'FAILED_PERMANENT', 'SKIPPED', 'CANCELLED')",
             name="ck_reminder_logs_status",
         ),
-        CheckConstraint("attempt_count >= 1", name="ck_reminder_logs_attempt_count"),
+        CheckConstraint("attempt_count >= 0", name="ck_reminder_logs_attempt_count"),
         Index("ix_reminder_logs_shop_period_channel", "shop_id", "billing_period", "channel"),
+        Index("ix_reminder_logs_claim_due", "status", "next_retry_at", "lease_expires_at"),
     )
 
 

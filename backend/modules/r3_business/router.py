@@ -29,7 +29,10 @@ from .schemas import (
     R3ReminderDispatchOut,
     R3ReminderDispatchRequest,
     R3ReminderLogOut,
+    R3ReminderMonthlySummaryOut,
     R3ReminderPreviewItemOut,
+    R3ReminderSettingsOut,
+    R3ReminderSettingsUpdate,
     R3ReversalCommitRequest,
     R3ReversalPreviewOut,
     R3ReversalPreviewRequest,
@@ -305,6 +308,35 @@ def create_r3_business_router(
         except R3BusinessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
+    @router.get("/reminders/settings", response_model=R3ReminderSettingsOut)
+    def get_reminder_settings(
+        ctx: ShopContext = Depends(get_current_shop),
+    ) -> R3ReminderSettingsOut:
+        try:
+            return service.get_reminder_settings(ctx)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.patch("/reminders/settings", response_model=R3ReminderSettingsOut)
+    def update_reminder_settings(
+        payload: R3ReminderSettingsUpdate,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> R3ReminderSettingsOut:
+        try:
+            return service.update_reminder_settings(ctx, payload)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.get("/reminders/summary", response_model=R3ReminderMonthlySummaryOut)
+    def get_reminder_monthly_summary(
+        billing_period: Optional[str] = Query(default=None, max_length=7),
+        ctx: ShopContext = Depends(get_current_shop),
+    ) -> R3ReminderMonthlySummaryOut:
+        try:
+            return service.get_reminder_monthly_summary(ctx, billing_period=billing_period)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
     @router.get("/reminders/preview", response_model=list[R3ReminderPreviewItemOut])
     def get_reminder_previews(
         ctx: ShopContext = Depends(get_current_shop),
@@ -327,10 +359,31 @@ def create_r3_business_router(
     @router.get("/reminders/logs", response_model=list[R3ReminderLogOut])
     def list_reminder_logs(
         limit: int = Query(default=50, ge=1, le=200),
+        billing_period: Optional[str] = Query(default=None, max_length=7),
+        channel: Optional[str] = Query(default=None, max_length=16),
+        status: Optional[str] = Query(default=None, max_length=24),
+        customer_id: Optional[int] = Query(default=None, ge=1),
         ctx: ShopContext = Depends(get_current_shop),
     ) -> list[R3ReminderLogOut]:
         try:
-            return service.list_reminder_logs(ctx, limit=limit)
+            return service.list_reminder_logs(
+                ctx,
+                limit=limit,
+                billing_period=billing_period,
+                channel=channel,
+                status_filter=status,
+                customer_id=customer_id,
+            )
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post("/reminders/logs/{log_id}/retry", response_model=R3ReminderLogOut)
+    def retry_reminder_log(
+        log_id: int,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> R3ReminderLogOut:
+        try:
+            return service.retry_reminder_log(ctx, log_id)
         except R3BusinessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 

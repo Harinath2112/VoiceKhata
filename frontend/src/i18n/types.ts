@@ -320,6 +320,22 @@ export interface TranslationDictionary {
     notOptedIn: string;
     dueAmount: string;
     recipientLangNote: string;
+    autoSettingsTitle: string;
+    autoEnabledLabel: string;
+    scheduleTimeLabel: string;
+    nextScheduledLabel: string;
+    smsEnabledLabel: string;
+    whatsappEnabledLabel: string;
+    saveSettings: string;
+    settingsSaved: string;
+    eligibleCustomersCard: string;
+    eligibleSmsCard: string;
+    eligibleWaCard: string;
+    eligibleBalanceCard: string;
+    simulatedJobsCard: string;
+    pendingFailedCard: string;
+    retryAction: string;
+    filterAllStatuses: string;
   };
   team: {
     title: string;

@@ -82,6 +82,23 @@ from .query_engine import (
     resolve_contextual_mutation,
     resolve_shop_date_range,
 )
+from backend.modules.r3_reminders.eligibility import (
+    evaluate_customer_channel_eligibility,
+    mask_phone_display,
+)
+from backend.modules.r3_reminders.engine import (
+    MAX_REMINDER_ATTEMPTS,
+    SIMULATION_NAMESPACE,
+    MonthlyReminderEngine,
+)
+from backend.modules.r3_reminders.scheduler import (
+    DEFAULT_CATCHUP_HOURS,
+    compute_month_schedule_utc,
+    compute_next_scheduled_run,
+    parse_reminder_time,
+)
+from backend.modules.r3_reminders.templates import render_reminder_message
+
 from .speech_responses import build_spoken_response, format_spoken_amount
 from .schemas import (
     R3ConsentUpdate,
@@ -101,7 +118,10 @@ from .schemas import (
     R3ReminderDispatchOut,
     R3ReminderDispatchRequest,
     R3ReminderLogOut,
+    R3ReminderMonthlySummaryOut,
     R3ReminderPreviewItemOut,
+    R3ReminderSettingsOut,
+    R3ReminderSettingsUpdate,
     R3ReversalCommitRequest,
     R3ReversalPreviewOut,
     R3ReversalPreviewRequest,
@@ -3156,10 +3176,149 @@ class R3BusinessService:
         finally:
             session.close()
 
+    def get_reminder_settings(self, ctx: ShopContext) -> R3ReminderSettingsOut:
+        assert_shop_permission(ctx, PERM_REMINDER_VIEW)
+        session = self.session_factory()
+        try:
+            shop = session.get(Shop, ctx.shop_id)
+            if shop is None:
+                raise R3BusinessError("Shop not found.", status_code=404)
+            next_period, next_utc = compute_next_scheduled_run(
+                tz_name=shop.timezone,
+                time_hhmm=shop.reminder_time_local,
+            )
+            return R3ReminderSettingsOut(
+                shop_id=shop.id,
+                auto_reminders_enabled=bool(shop.auto_reminders_enabled),
+                reminder_time_local=shop.reminder_time_local,
+                timezone=shop.timezone,
+                reminder_sms_enabled=bool(shop.reminder_sms_enabled),
+                reminder_whatsapp_enabled=bool(shop.reminder_whatsapp_enabled),
+                next_scheduled_period=next_period,
+                next_scheduled_at_utc=next_utc.isoformat(),
+                simulation_mode=True,
+                catchup_hours=DEFAULT_CATCHUP_HOURS,
+            )
+        finally:
+            session.close()
+
+    def update_reminder_settings(
+        self, ctx: ShopContext, payload: R3ReminderSettingsUpdate
+    ) -> R3ReminderSettingsOut:
+        assert_shop_permission(ctx, PERM_SETTINGS_UPDATE)
+        assert_shop_permission(ctx, PERM_REMINDER_DISPATCH)
+        if payload.reminder_time_local is not None:
+            try:
+                parse_reminder_time(payload.reminder_time_local)
+            except ValueError as exc:
+                raise R3BusinessError(str(exc), status_code=400) from exc
+        if payload.timezone is not None:
+            try:
+                ZoneInfo(payload.timezone.strip())
+            except ZoneInfoNotFoundError as exc:
+                raise R3BusinessError("Invalid shop timezone.", status_code=400) from exc
+        session = self.session_factory()
+        try:
+            shop = session.get(Shop, ctx.shop_id)
+            if shop is None:
+                raise R3BusinessError("Shop not found.", status_code=404)
+            if payload.auto_reminders_enabled is not None:
+                shop.auto_reminders_enabled = bool(payload.auto_reminders_enabled)
+            if payload.reminder_time_local is not None:
+                shop.reminder_time_local = payload.reminder_time_local.strip()
+            if payload.timezone is not None:
+                shop.timezone = payload.timezone.strip()
+            if payload.reminder_sms_enabled is not None:
+                shop.reminder_sms_enabled = bool(payload.reminder_sms_enabled)
+            if payload.reminder_whatsapp_enabled is not None:
+                shop.reminder_whatsapp_enabled = bool(payload.reminder_whatsapp_enabled)
+            shop.updated_at = utc_now()
+            self._log_audit(
+                session,
+                shop_id=ctx.shop_id,
+                actor_user_id=ctx.user_id,
+                action="REMINDER_SETTINGS_UPDATED",
+                entity_type="shop",
+                entity_id=str(shop.id),
+                metadata={
+                    "auto_reminders_enabled": shop.auto_reminders_enabled,
+                    "reminder_time_local": shop.reminder_time_local,
+                    "reminder_sms_enabled": shop.reminder_sms_enabled,
+                    "reminder_whatsapp_enabled": shop.reminder_whatsapp_enabled,
+                },
+            )
+            session.commit()
+            next_period, next_utc = compute_next_scheduled_run(
+                tz_name=shop.timezone,
+                time_hhmm=shop.reminder_time_local,
+            )
+            return R3ReminderSettingsOut(
+                shop_id=shop.id,
+                auto_reminders_enabled=bool(shop.auto_reminders_enabled),
+                reminder_time_local=shop.reminder_time_local,
+                timezone=shop.timezone,
+                reminder_sms_enabled=bool(shop.reminder_sms_enabled),
+                reminder_whatsapp_enabled=bool(shop.reminder_whatsapp_enabled),
+                next_scheduled_period=next_period,
+                next_scheduled_at_utc=next_utc.isoformat(),
+                simulation_mode=True,
+                catchup_hours=DEFAULT_CATCHUP_HOURS,
+            )
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def get_reminder_monthly_summary(
+        self, ctx: ShopContext, *, billing_period: Optional[str] = None
+    ) -> R3ReminderMonthlySummaryOut:
+        assert_shop_permission(ctx, PERM_REMINDER_VIEW)
+        period = (billing_period or "").strip() or _current_billing_period(ctx.timezone)
+        previews = self.get_reminder_previews(ctx)
+        elig_custs = [p for p in previews if p.eligible_sms or p.eligible_whatsapp]
+        elig_sms = sum(1 for p in previews if p.eligible_sms)
+        elig_wa = sum(1 for p in previews if p.eligible_whatsapp)
+        total_bal = sum(p.balance_paise for p in elig_custs)
+
+        session = self.session_factory()
+        try:
+            logs = session.scalars(
+                select(ReminderDeliveryLog).where(
+                    ReminderDeliveryLog.shop_id == ctx.shop_id,
+                    ReminderDeliveryLog.billing_period == period,
+                    ReminderDeliveryLog.delivery_namespace == SIMULATION_NAMESPACE,
+                )
+            ).all()
+            sim_c = sum(1 for l in logs if l.status == "SIMULATED")
+            pend_c = sum(1 for l in logs if l.status in ("PENDING", "PROCESSING", "QUEUED"))
+            retry_c = sum(1 for l in logs if l.status == "RETRY_PENDING")
+            fail_c = sum(1 for l in logs if l.status in ("FAILED", "FAILED_PERMANENT"))
+            skip_c = sum(1 for l in logs if l.status in ("SKIPPED", "CANCELLED"))
+            return R3ReminderMonthlySummaryOut(
+                billing_period=period,
+                eligible_customers_count=len(elig_custs),
+                eligible_sms_jobs_count=elig_sms,
+                eligible_whatsapp_jobs_count=elig_wa,
+                total_eligible_outstanding_paise=total_bal,
+                total_eligible_outstanding_display=format_inr(total_bal),
+                simulated_count=sim_c,
+                pending_count=pend_c,
+                retry_pending_count=retry_c,
+                failed_count=fail_c,
+                skipped_or_cancelled_count=skip_c,
+                is_simulated=True,
+            )
+        finally:
+            session.close()
+
     def get_reminder_previews(self, ctx: ShopContext) -> list[R3ReminderPreviewItemOut]:
         assert_shop_permission(ctx, PERM_REMINDER_VIEW)
         session = self.session_factory()
         try:
+            shop = session.get(Shop, ctx.shop_id)
+            if shop is None:
+                raise R3BusinessError("Shop not found.", status_code=404)
             customers = session.scalars(
                 select(Customer).where(
                     Customer.shop_id == ctx.shop_id,
@@ -3168,33 +3327,58 @@ class R3BusinessService:
             ).all()
             cids = [c.id for c in customers]
             balances = self._compute_shop_balances(session, shop_id=ctx.shop_id, customer_ids=cids)
-            consents = self._get_consents_map(session, shop_id=ctx.shop_id, customer_ids=cids)
+            consent_rows = {
+                (r.customer_id, r.channel): r
+                for r in session.scalars(
+                    select(CustomerConsent).where(CustomerConsent.shop_id == ctx.shop_id)
+                ).all()
+            }
             previews: list[R3ReminderPreviewItemOut] = []
             for c in customers:
                 bal = balances.get(c.id, 0)
                 if bal <= 0:
                     continue
-                wa, sms = consents.get(c.id, (False, False))
-                bal_disp = format_inr(bal)
-                msg = ReminderService.render_message(
-                    customer_name=c.name,
-                    balance_display=bal_disp,
-                    language=c.preferred_language,
-                    shop_name=ctx.shop_name,
+                wa_c = consent_rows.get((c.id, "WHATSAPP"))
+                sms_c = consent_rows.get((c.id, "SMS"))
+                wa_el = evaluate_customer_channel_eligibility(
+                    shop=shop, customer=c, channel="WHATSAPP", balance_paise=bal, consent=wa_c
                 )
+                sms_el = evaluate_customer_channel_eligibility(
+                    shop=shop, customer=c, channel="SMS", balance_paise=bal, consent=sms_c
+                )
+                wa_msg = render_reminder_message(
+                    channel="WHATSAPP",
+                    customer_name=c.name,
+                    shop_name=shop.name,
+                    balance_paise=bal,
+                    customer_language=c.preferred_language,
+                    shop_default_language=shop.default_language,
+                ).text
+                sms_msg = render_reminder_message(
+                    channel="SMS",
+                    customer_name=c.name,
+                    shop_name=shop.name,
+                    balance_paise=bal,
+                    customer_language=c.preferred_language,
+                    shop_default_language=shop.default_language,
+                ).text
                 previews.append(
                     R3ReminderPreviewItemOut(
                         customer_id=c.id,
                         customer_name=c.name,
                         phone=c.phone,
+                        masked_phone=mask_phone_display(c.phone),
                         preferred_language=c.preferred_language,
                         balance_paise=bal,
-                        balance_display=bal_disp,
-                        whatsapp_opted_in=wa,
-                        sms_opted_in=sms,
-                        eligible_whatsapp=bool(wa and c.phone),
-                        eligible_sms=bool(sms and c.phone),
-                        message_text=msg,
+                        balance_display=format_inr(bal),
+                        whatsapp_opted_in=bool(wa_c and wa_c.is_consented),
+                        sms_opted_in=bool(sms_c and sms_c.is_consented),
+                        eligible_whatsapp=wa_el.eligible,
+                        eligible_sms=sms_el.eligible,
+                        whatsapp_reason=wa_el.reason,
+                        sms_reason=sms_el.reason,
+                        message_text=wa_msg,
+                        sms_message_text=sms_msg,
                     )
                 )
             previews.sort(key=lambda p: (-p.balance_paise, p.customer_name.lower()))
@@ -3207,116 +3391,86 @@ class R3BusinessService:
     ) -> R3ReminderDispatchOut:
         assert_shop_permission(ctx, PERM_REMINDER_DISPATCH)
         billing_period = (payload.billing_period or "").strip() or _current_billing_period(ctx.timezone)
-        now = utc_now()
+        if not re.match(r"^\d{4}-(0[1-9]|1[0-2])$", billing_period):
+            raise R3BusinessError("billing_period must be in YYYY-MM format.", status_code=400)
+        yr, mo = int(billing_period[:4]), int(billing_period[5:7])
+        _, sched_utc = compute_month_schedule_utc(yr, mo, tz_name=ctx.timezone)
+
         session = self.session_factory()
         try:
             if payload.customer_ids is not None:
-                target_customers: list[Customer] = []
                 for cid in payload.customer_ids:
                     cust = self._get_scoped_customer(session, shop_id=ctx.shop_id, customer_id=cid)
                     if cust.is_archived:
                         raise R3BusinessError("Archived customer cannot receive reminders.", status_code=400)
-                    target_customers.append(cust)
-            else:
-                target_customers = list(
-                    session.scalars(
-                        select(Customer).where(
-                            Customer.shop_id == ctx.shop_id,
-                            Customer.is_archived.is_(False),
-                        )
-                    ).all()
-                )
+        finally:
+            session.close()
 
-            cids = [c.id for c in target_customers]
-            balances = self._compute_shop_balances(session, shop_id=ctx.shop_id, customer_ids=cids)
-            consents = self._get_consents_map(session, shop_id=ctx.shop_id, customer_ids=cids)
-
-            job = session.scalar(
-                select(ReminderJob).where(
-                    ReminderJob.shop_id == ctx.shop_id,
-                    ReminderJob.billing_period == billing_period,
-                )
-            )
-            if job is None:
-                job = ReminderJob(
-                    shop_id=ctx.shop_id,
-                    billing_period=billing_period,
-                    scheduled_at=now,
-                    status="COMPLETED",
-                    created_at=now,
-                    completed_at=now,
-                )
-                session.add(job)
-                session.flush()
-            else:
-                job.status = "COMPLETED"
-                job.completed_at = now
-
-            sent_count = 0
-            skipped_count = 0
-            items: list[dict] = []
-
-            for c in target_customers:
-                bal = balances.get(c.id, 0)
-                if bal <= 0:
-                    continue
-                wa, sms = consents.get(c.id, (False, False))
-                has_consent = wa if payload.channel == "WHATSAPP" else sms
-                bal_disp = format_inr(bal)
-                msg = ReminderService.render_message(
-                    customer_name=c.name,
-                    balance_display=bal_disp,
-                    language=c.preferred_language,
-                    shop_name=ctx.shop_name,
-                )
-                if not has_consent or not c.phone:
-                    skipped_count += 1
-                    status_str = "SKIPPED"
-                else:
-                    sent_count += 1
-                    status_str = "SIMULATED"
-
-                log_row = ReminderDeliveryLog(
-                    job_id=job.id,
-                    shop_id=ctx.shop_id,
-                    customer_id=c.id,
-                    billing_period=billing_period,
-                    channel=payload.channel,
-                    status=status_str,
-                    is_simulated=True,
-                    message_text=msg,
-                    created_at=now,
-                )
-                session.add(log_row)
-                items.append(
-                    {
-                        "customer_id": c.id,
-                        "customer_name": c.name,
-                        "balance_display": bal_disp,
-                        "channel": payload.channel,
-                        "status": status_str,
-                        "message_text": msg,
-                    }
-                )
-
-            self._log_audit(
-                session,
-                shop_id=ctx.shop_id,
+        rem_engine = MonthlyReminderEngine(self.session_factory)
+        job_id, _ = rem_engine.enqueue_shop_period(
+            shop_id=ctx.shop_id,
+            billing_period=billing_period,
+            scheduled_at_utc=sched_utc,
+            channels=(payload.channel,),
+            customer_ids=payload.customer_ids,
+            require_shop_auto_enabled=False,
+            actor_user_id=ctx.user_id,
+        )
+        claimed = rem_engine.claim_due_logs(limit=200, shop_id=ctx.shop_id)
+        for log_id, tok in claimed:
+            rem_engine.process_claimed_log(
+                log_id=log_id,
+                claim_token=tok,
+                require_shop_auto_enabled=False,
                 actor_user_id=ctx.user_id,
-                action="REMINDER_DISPATCH_SIMULATED",
-                entity_type="reminder_job",
-                entity_id=str(job.id),
-                metadata={
-                    "billing_period": billing_period,
-                    "channel": payload.channel,
-                    "sent_count": sent_count,
-                    "skipped_count": skipped_count,
-                },
             )
-            session.commit()
 
+        session = self.session_factory()
+        try:
+            logs = session.scalars(
+                select(ReminderDeliveryLog).where(
+                    ReminderDeliveryLog.shop_id == ctx.shop_id,
+                    ReminderDeliveryLog.billing_period == billing_period,
+                    ReminderDeliveryLog.channel == payload.channel,
+                    ReminderDeliveryLog.delivery_namespace == SIMULATION_NAMESPACE,
+                )
+            ).all()
+            names = {
+                c.id: c.name
+                for c in session.scalars(select(Customer).where(Customer.shop_id == ctx.shop_id)).all()
+            }
+            sent_count = sum(1 for l in logs if l.status == "SIMULATED")
+            db_skipped = sum(1 for l in logs if l.status in ("SKIPPED", "CANCELLED"))
+            logged_cids = {l.customer_id for l in logs}
+            all_custs = session.scalars(
+                select(Customer).where(
+                    Customer.shop_id == ctx.shop_id,
+                    Customer.is_archived.is_(False),
+                )
+            ).all()
+            if payload.customer_ids is not None:
+                id_set = set(payload.customer_ids)
+                all_custs = [c for c in all_custs if c.id in id_set]
+            bal_map = self._compute_shop_balances(
+                session, shop_id=ctx.shop_id, customer_ids=[c.id for c in all_custs]
+            )
+            manual_skipped = sum(
+                1 for c in all_custs if c.id not in logged_cids and bal_map.get(c.id, 0) > 0
+            )
+            skipped_count = db_skipped + manual_skipped
+            items = [
+                {
+                    "customer_id": l.customer_id,
+                    "customer_name": names.get(l.customer_id, "Customer"),
+                    "balance_display": format_inr(l.processed_amount_paise or l.planned_amount_paise or 0),
+                    "channel": l.channel,
+                    "status": l.status,
+                    "message_text": l.message_text,
+                }
+                for l in logs
+            ]
             return R3ReminderDispatchOut(
-                job_id=job.id,
+                job_id=job_id or 0,
                 shop_id=ctx.shop_id,
                 billing_period=billing_period,
                 channel=payload.channel,
@@ -3327,24 +3481,79 @@ class R3BusinessService:
                 simulation_notice=SIMULATION_NOTICE,
                 items=items,
             )
+        finally:
+            session.close()
+
+    def retry_reminder_log(self, ctx: ShopContext, log_id: int) -> R3ReminderLogOut:
+        assert_shop_permission(ctx, PERM_REMINDER_DISPATCH)
+        session = self.session_factory()
+        try:
+            log_row = session.scalar(
+                select(ReminderDeliveryLog).where(
+                    ReminderDeliveryLog.id == log_id,
+                    ReminderDeliveryLog.shop_id == ctx.shop_id,
+                )
+            )
+            if log_row is None:
+                raise R3BusinessError("Reminder log not found in this shop.", status_code=404)
+            if log_row.status in ("SIMULATED", "SENT", "DELIVERED"):
+                raise R3BusinessError("Completed reminders cannot be retried.", status_code=400)
+            if log_row.status == "FAILED_PERMANENT" or log_row.attempt_count >= MAX_REMINDER_ATTEMPTS:
+                raise R3BusinessError("Permanent failure cannot be retried.", status_code=400)
+            if log_row.status not in ("RETRY_PENDING", "FAILED", "PENDING"):
+                raise R3BusinessError("Reminder is not in a retryable state.", status_code=400)
+            tok = uuid.uuid4().hex
+            log_row.status = "PROCESSING"
+            log_row.claim_token = tok
+            log_row.lease_expires_at = utc_now() + timedelta(seconds=120)
+            log_row.updated_at = utc_now()
+            session.commit()
         except Exception:
             session.rollback()
             raise
         finally:
             session.close()
 
-    def list_reminder_logs(self, ctx: ShopContext, *, limit: int = 50) -> list[R3ReminderLogOut]:
+        rem_engine = MonthlyReminderEngine(self.session_factory)
+        rem_engine.process_claimed_log(
+            log_id=log_id,
+            claim_token=tok,
+            require_shop_auto_enabled=False,
+            actor_user_id=ctx.user_id,
+        )
+        rows = self.list_reminder_logs(ctx, limit=200)
+        found = next((r for r in rows if r.id == log_id), None)
+        if found is None:
+            raise R3BusinessError("Reminder log not found after retry.", status_code=404)
+        return found
+
+    def list_reminder_logs(
+        self,
+        ctx: ShopContext,
+        *,
+        limit: int = 50,
+        billing_period: Optional[str] = None,
+        channel: Optional[str] = None,
+        status_filter: Optional[str] = None,
+        customer_id: Optional[int] = None,
+    ) -> list[R3ReminderLogOut]:
         assert_shop_permission(ctx, PERM_REMINDER_VIEW)
         session = self.session_factory()
         try:
+            stmt = select(ReminderDeliveryLog).where(ReminderDeliveryLog.shop_id == ctx.shop_id)
+            if billing_period:
+                stmt = stmt.where(ReminderDeliveryLog.billing_period == billing_period.strip())
+            if channel:
+                stmt = stmt.where(ReminderDeliveryLog.channel == channel.strip().upper())
+            if status_filter:
+                stmt = stmt.where(ReminderDeliveryLog.status == status_filter.strip().upper())
+            if customer_id is not None:
+                stmt = stmt.where(ReminderDeliveryLog.customer_id == customer_id)
             logs = session.scalars(
-                select(ReminderDeliveryLog)
-                .where(ReminderDeliveryLog.shop_id == ctx.shop_id)
-                .order_by(desc(ReminderDeliveryLog.created_at), desc(ReminderDeliveryLog.id))
-                .limit(limit)
+                stmt.order_by(desc(ReminderDeliveryLog.created_at), desc(ReminderDeliveryLog.id)).limit(limit)
             ).all()
-            names = {
-                c.id: c.name
+            custs = {
+                c.id: c
                 for c in session.scalars(
                     select(Customer).where(Customer.shop_id == ctx.shop_id)
                 ).all()
@@ -3355,10 +3564,25 @@ class R3BusinessService:
                     job_id=row.job_id,
                     shop_id=row.shop_id,
                     customer_id=row.customer_id,
-                    customer_name=names.get(row.customer_id, "Customer"),
+                    customer_name=custs[row.customer_id].name if row.customer_id in custs else "Customer",
+                    masked_phone=mask_phone_display(
+                        row.recipient_phone or (custs[row.customer_id].phone if row.customer_id in custs else "")
+                    ),
                     billing_period=row.billing_period,
                     channel=row.channel,
+                    delivery_namespace=row.delivery_namespace,
                     status=row.status,
+                    attempt_count=int(row.attempt_count),
+                    next_retry_at=_ensure_utc(row.next_retry_at).isoformat() if row.next_retry_at else None,
+                    last_attempt_at=_ensure_utc(row.last_attempt_at).isoformat() if row.last_attempt_at else None,
+                    completed_at=_ensure_utc(row.completed_at).isoformat() if row.completed_at else None,
+                    error_message=row.error_message,
+                    eligibility_reason=row.eligibility_reason,
+                    planned_amount_paise=row.planned_amount_paise,
+                    processed_amount_paise=row.processed_amount_paise,
+                    message_language=row.message_language,
+                    template_version=row.template_version,
+                    provider_message_id=row.provider_message_id,
                     is_simulated=bool(row.is_simulated),
                     message_text=row.message_text,
                     created_at=_ensure_utc(row.created_at).isoformat(),

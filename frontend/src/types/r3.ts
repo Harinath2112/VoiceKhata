@@ -309,10 +309,39 @@ export interface R3StructuredQueryResult {
   suggested_followups?: string[];
 }
 
+export interface R3ReminderSettings {
+  shop_id: number;
+  auto_reminders_enabled: boolean;
+  reminder_time_local: string;
+  timezone: string;
+  reminder_sms_enabled: boolean;
+  reminder_whatsapp_enabled: boolean;
+  next_scheduled_period: string;
+  next_scheduled_at_utc: string;
+  simulation_mode: boolean;
+  catchup_hours: number;
+}
+
+export interface R3ReminderMonthlySummary {
+  billing_period: string;
+  eligible_customers_count: number;
+  eligible_sms_jobs_count: number;
+  eligible_whatsapp_jobs_count: number;
+  total_eligible_outstanding_paise: number;
+  total_eligible_outstanding_display: string;
+  simulated_count: number;
+  pending_count: number;
+  retry_pending_count: number;
+  failed_count: number;
+  skipped_or_cancelled_count: number;
+  is_simulated: boolean;
+}
+
 export interface R3ReminderPreviewItem {
   customer_id: number;
   customer_name: string;
   phone: string;
+  masked_phone?: string;
   preferred_language: string;
   balance_paise: number;
   balance_display: string;
@@ -320,7 +349,10 @@ export interface R3ReminderPreviewItem {
   sms_opted_in: boolean;
   eligible_whatsapp: boolean;
   eligible_sms: boolean;
+  whatsapp_reason?: string;
+  sms_reason?: string;
   message_text: string;
+  sms_message_text?: string;
 }
 
 export interface R3ReminderDispatchResult {
@@ -349,9 +381,22 @@ export interface R3ReminderLog {
   shop_id: number;
   customer_id: number;
   customer_name: string;
+  masked_phone?: string;
   billing_period: string;
   channel: string;
+  delivery_namespace?: string;
   status: string;
+  attempt_count?: number;
+  next_retry_at?: string | null;
+  last_attempt_at?: string | null;
+  completed_at?: string | null;
+  error_message?: string | null;
+  eligibility_reason?: string | null;
+  planned_amount_paise?: number | null;
+  processed_amount_paise?: number | null;
+  message_language?: string;
+  template_version?: string;
+  provider_message_id?: string | null;
   is_simulated: boolean;
   message_text: string;
   created_at: string;

@@ -370,6 +370,42 @@ class R3VoiceParseOut(BaseModel):
     used_context: bool = False
 
 
+class R3ReminderSettingsUpdate(BaseModel):
+    auto_reminders_enabled: Optional[bool] = None
+    reminder_time_local: Optional[str] = Field(default=None, min_length=5, max_length=5)
+    timezone: Optional[str] = Field(default=None, min_length=3, max_length=64)
+    reminder_sms_enabled: Optional[bool] = None
+    reminder_whatsapp_enabled: Optional[bool] = None
+
+
+class R3ReminderSettingsOut(BaseModel):
+    shop_id: int
+    auto_reminders_enabled: bool
+    reminder_time_local: str
+    timezone: str
+    reminder_sms_enabled: bool
+    reminder_whatsapp_enabled: bool
+    next_scheduled_period: str
+    next_scheduled_at_utc: str
+    simulation_mode: bool = True
+    catchup_hours: int = 48
+
+
+class R3ReminderMonthlySummaryOut(BaseModel):
+    billing_period: str
+    eligible_customers_count: int
+    eligible_sms_jobs_count: int
+    eligible_whatsapp_jobs_count: int
+    total_eligible_outstanding_paise: int
+    total_eligible_outstanding_display: str
+    simulated_count: int
+    pending_count: int
+    retry_pending_count: int
+    failed_count: int
+    skipped_or_cancelled_count: int
+    is_simulated: bool = True
+
+
 class R3ReminderDispatchRequest(BaseModel):
     billing_period: Optional[str] = Field(default=None, max_length=16)
     channel: ChannelKind = "WHATSAPP"
@@ -380,6 +416,7 @@ class R3ReminderPreviewItemOut(BaseModel):
     customer_id: int
     customer_name: str
     phone: str
+    masked_phone: str = ""
     preferred_language: str
     balance_paise: int
     balance_display: str
@@ -387,7 +424,10 @@ class R3ReminderPreviewItemOut(BaseModel):
     sms_opted_in: bool
     eligible_whatsapp: bool
     eligible_sms: bool
+    whatsapp_reason: str = ""
+    sms_reason: str = ""
     message_text: str
+    sms_message_text: str = ""
 
 
 class R3ReminderDispatchOut(BaseModel):
@@ -409,9 +449,22 @@ class R3ReminderLogOut(BaseModel):
     shop_id: int
     customer_id: int
     customer_name: str
+    masked_phone: str = ""
     billing_period: str
     channel: str
+    delivery_namespace: str = "SIMULATION"
     status: str
+    attempt_count: int = 1
+    next_retry_at: Optional[str] = None
+    last_attempt_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    error_message: Optional[str] = None
+    eligibility_reason: Optional[str] = None
+    planned_amount_paise: Optional[int] = None
+    processed_amount_paise: Optional[int] = None
+    message_language: str = "en-IN"
+    template_version: str = "v1"
+    provider_message_id: Optional[str] = None
     is_simulated: bool
     message_text: str
     created_at: str
