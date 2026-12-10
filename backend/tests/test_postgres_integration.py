@@ -755,7 +755,49 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert pg_cmp.json()["can_commit"] is False
         assert pg_cmp.json()["query_result"]["result_kind"] == "comparison"
 
-        # Phase 14 PostgreSQL checks: monthly reminder settings, idempotency, SKIP LOCKED claim & revalidation
+        # Phase 14 PostgreSQL checks: dedicated customer fixture, settings, idempotency,
+        # SKIP LOCKED concurrent claiming, stale claim fencing, consent & balance revalidation
+        from datetime import timedelta
+        from backend.db.models import ReminderDeliveryLog
+        from backend.modules.r3_reminders.engine import MonthlyReminderEngine
+
+        pg_rem_cust = client_a.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": "PG Reminder Cust", "phone": "9876598765", "preferred_language": "te-IN"},
+        )
+        assert pg_rem_cust.status_code == 201, pg_rem_cust.text
+        rem_cid = pg_rem_cust.json()["id"]
+
+        rem_pv = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": rem_cid, "tx_type": "CREDIT", "amount_rupees": "500", "note": "PG Reminder Credit"},
+        )
+        assert rem_pv.status_code == 200, rem_pv.text
+        rem_pv_b = rem_pv.json()
+        rem_cm = client_a.post(
+            "/api/r3/transactions",
+            headers=headers_a,
+            json={
+                "customer_id": rem_cid,
+                "tx_type": "CREDIT",
+                "amount_paise": rem_pv_b["amount_paise"],
+                "note": "PG Reminder Credit",
+                "source": "MANUAL",
+                "client_tx_id": rem_pv_b["client_tx_id"],
+                "confirmation_token": rem_pv_b["confirmation_token"],
+            },
+        )
+        assert rem_cm.status_code == 201, rem_cm.text
+
+        rem_det = client_a.get(f"/api/r3/customers/{rem_cid}", headers=headers_a)
+        assert rem_det.status_code == 200
+        rem_det_b = rem_det.json()
+        assert rem_det_b["financial_summary"]["current_balance_paise"] == 50000
+        rem_phone = rem_det_b["customer"]["phone"]
+        assert rem_phone == "9876598765"
+
         pg_rem_st = client_a.patch(
             "/api/r3/reminders/settings",
             headers=headers_a,
@@ -764,37 +806,125 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert pg_rem_st.status_code == 200
         assert pg_rem_st.json()["auto_reminders_enabled"] is True
 
-        # Grant WhatsApp consent for pg_ramesh_id (who still has positive balance from earlier credit)
-        pg_ramesh_phone = client_a.get(f"/api/r3/customers/{pg_ramesh_id}", headers=headers_a).json()["phone"]
         assert (
             client_a.patch(
-                f"/api/r3/customers/{pg_ramesh_id}/consents",
+                f"/api/r3/customers/{rem_cid}/consents",
                 headers=headers_a,
-                json={"whatsapp_opted_in": True, "expected_phone": pg_ramesh_phone},
+                json={"whatsapp_opted_in": True, "expected_phone": rem_phone},
             ).status_code
             == 200
         )
         pg_d1 = client_a.post(
             "/api/r3/reminders/dispatch",
             headers=headers_a,
-            json={"channel": "WHATSAPP", "billing_period": "2026-08"},
+            json={"channel": "WHATSAPP", "billing_period": "2026-08", "customer_ids": [rem_cid]},
         )
         assert pg_d1.status_code == 200
         assert pg_d1.json()["is_simulated"] is True
+        assert pg_d1.json()["sent_count"] == 1
         # Repeated dispatch for same shop/period/channel is idempotent
         pg_d2 = client_a.post(
             "/api/r3/reminders/dispatch",
             headers=headers_a,
-            json={"channel": "WHATSAPP", "billing_period": "2026-08"},
+            json={"channel": "WHATSAPP", "billing_period": "2026-08", "customer_ids": [rem_cid]},
         )
         assert pg_d2.status_code == 200
         pg_logs = client_a.get(
             "/api/r3/reminders/logs",
             headers=headers_a,
-            params={"billing_period": "2026-08", "channel": "WHATSAPP"},
+            params={"billing_period": "2026-08", "channel": "WHATSAPP", "customer_id": rem_cid},
         ).json()
-        assert len([l for l in pg_logs if l["customer_id"] == pg_ramesh_id]) == 1
+        assert len(pg_logs) == 1
+        assert pg_logs[0]["status"] == "SIMULATED"
+        assert pg_logs[0]["processed_amount_paise"] == 50000
+        assert pg_logs[0]["delivery_namespace"] == "SIMULATION"
+        assert pg_logs[0]["is_simulated"] is True
         assert client_b.get("/api/r3/reminders/logs", headers=headers_b, params={"billing_period": "2026-08"}).json() == []
+
+        # Concurrent enqueue & SKIP LOCKED claim on PostgreSQL + stale claim fencing
+        pg_sched_now = datetime(2026, 9, 1, 4, 0, tzinfo=timezone.utc)
+        with ThreadPoolExecutor(max_workers=2) as pg_pool:
+            list(
+                pg_pool.map(
+                    lambda _: MonthlyReminderEngine(factory, now_fn=lambda: pg_sched_now).enqueue_shop_period(
+                        shop_id=shop_a,
+                        billing_period="2026-09",
+                        scheduled_at_utc=pg_sched_now,
+                        channels=("WHATSAPP",),
+                        customer_ids=[rem_cid],
+                    ),
+                    range(2),
+                )
+            )
+            pg_claims = list(
+                pg_pool.map(
+                    lambda _: MonthlyReminderEngine(factory, now_fn=lambda: pg_sched_now).claim_due_logs(
+                        limit=10, shop_id=shop_a, lease_seconds=30
+                    ),
+                    range(2),
+                )
+            )
+        flat_claims = [item for sub in pg_claims for item in sub]
+        assert len(flat_claims) == 1
+        stale_lid, stale_tok = flat_claims[0]
+
+        pg_after_lease = pg_sched_now + timedelta(seconds=60)
+        e_rec = MonthlyReminderEngine(factory, now_fn=lambda: pg_after_lease)
+        reclaimed = e_rec.claim_due_logs(limit=10, shop_id=shop_a, lease_seconds=30)
+        assert len(reclaimed) == 1 and reclaimed[0][0] == stale_lid
+        assert e_rec.process_claimed_log(log_id=stale_lid, claim_token=reclaimed[0][1]) == "SIMULATED"
+        assert MonthlyReminderEngine(factory, now_fn=lambda: pg_sched_now).process_claimed_log(
+            log_id=stale_lid, claim_token=stale_tok
+        ) == "IGNORED"
+
+        # Consent withdrawal & partial repayment balance revalidation on PostgreSQL
+        e_oct = MonthlyReminderEngine(factory, now_fn=lambda: pg_sched_now)
+        e_oct.enqueue_shop_period(
+            shop_id=shop_a, billing_period="2026-10", scheduled_at_utc=pg_sched_now, channels=("WHATSAPP",), customer_ids=[rem_cid]
+        )
+        assert client_a.patch(f"/api/r3/customers/{rem_cid}/consents", headers=headers_a, json={"whatsapp_opted_in": False}).status_code == 200
+        oct_claims = e_oct.claim_due_logs(limit=10, shop_id=shop_a)
+        assert len(oct_claims) == 1
+        assert e_oct.process_claimed_log(log_id=oct_claims[0][0], claim_token=oct_claims[0][1]) == "CANCELLED"
+
+        assert (
+            client_a.patch(
+                f"/api/r3/customers/{rem_cid}/consents",
+                headers=headers_a,
+                json={"whatsapp_opted_in": True, "expected_phone": rem_phone},
+            ).status_code
+            == 200
+        )
+        e_oct.enqueue_shop_period(
+            shop_id=shop_a, billing_period="2026-11", scheduled_at_utc=pg_sched_now, channels=("WHATSAPP",), customer_ids=[rem_cid]
+        )
+        pay_pv = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": rem_cid, "tx_type": "PAYMENT", "amount_rupees": "200", "note": "Partial"},
+        ).json()
+        assert (
+            client_a.post(
+                "/api/r3/transactions",
+                headers=headers_a,
+                json={
+                    "customer_id": rem_cid,
+                    "tx_type": "PAYMENT",
+                    "amount_paise": pay_pv["amount_paise"],
+                    "note": "Partial",
+                    "source": "MANUAL",
+                    "client_tx_id": pay_pv["client_tx_id"],
+                    "confirmation_token": pay_pv["confirmation_token"],
+                },
+            ).status_code
+            == 201
+        )
+        nov_claims = e_oct.claim_due_logs(limit=10, shop_id=shop_a)
+        assert len(nov_claims) == 1
+        assert e_oct.process_claimed_log(log_id=nov_claims[0][0], claim_token=nov_claims[0][1]) == "SIMULATED"
+        with factory() as s:
+            nov_log = s.get(ReminderDeliveryLog, nov_claims[0][0])
+            assert nov_log is not None and nov_log.processed_amount_paise == 30000
 
 
 @pytest.mark.postgres
