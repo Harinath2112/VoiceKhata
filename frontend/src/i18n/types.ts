@@ -294,6 +294,12 @@ export interface TranslationDictionary {
     netCredit: string;
     netRepaid: string;
     totalMatchesLabel: string;
+    contextCustomerLabel: string;
+    clearConversation: string;
+    contextExpiredNotice: string;
+    usedContextBadge: string;
+    comparisonDifference: string;
+    followUpSectionTitle: string;
   };
   reminders: {
     title: string;

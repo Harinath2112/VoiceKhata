@@ -156,6 +156,11 @@ export function R3VoiceTab({
   );
   const [result, setResult] = useState<R3VoiceParseResult | null>(null);
   const [committedTx, setCommittedTx] = useState<R3Transaction | null>(null);
+  const [contextToken, setContextToken] = useState<string | null>(null);
+  const [conversationContext, setConversationContext] = useState<
+    R3VoiceParseResult['conversation_context'] | null
+  >(null);
+  const [contextExpiredNotice, setContextExpiredNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mobileCommandsOpen, setMobileCommandsOpen] = useState(false);
   const [confirmSnapshot, setConfirmSnapshot] = useState<ConfirmationSnapshot | null>(null);
@@ -167,6 +172,7 @@ export function R3VoiceTab({
   const prevShopIdRef = useRef<number>(shopId);
   const unmountedRef = useRef<boolean>(false);
   const parseAbortRef = useRef<AbortController | null>(null);
+  const parseEpochRef = useRef<number>(0);
   const invalidationRef = useRef(new PendingInvalidationController());
   const confirmLockRef = useRef<boolean>(false);
   const confirmLifecycleRef = useRef<ConfirmationLifecycleController | null>(null);
@@ -332,6 +338,7 @@ export function R3VoiceTab({
     micEpochRef.current += 1;
     micRef.current?.abort();
     micRef.current = null;
+    parseEpochRef.current += 1;
     parseAbortRef.current?.abort();
     parseAbortRef.current = null;
     stopSpeaking();
@@ -344,9 +351,12 @@ export function R3VoiceTab({
     setTranscript('');
     setResult(null);
     setCommittedTx(null);
+    setContextToken(null);
+    setConversationContext(null);
+    setContextExpiredNotice(false);
     setError(null);
     setUiState(isSpeechRecognitionSupported() ? 'Ready' : 'Microphone unavailable');
-  }, [shopId]);
+  }, [shopId, shopContextVersion]);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -379,6 +389,8 @@ export function R3VoiceTab({
     parseAbortRef.current?.abort();
     const controller = new AbortController();
     parseAbortRef.current = controller;
+    parseEpochRef.current += 1;
+    const startParseEpoch = parseEpochRef.current;
 
     const interactionLang = language;
     setBusy(true);
@@ -392,12 +404,24 @@ export function R3VoiceTab({
           transcript: clean,
           language: interactionLang,
           selected_customer_id: selectedCustomerContext?.id,
+          context_token: contextToken,
         },
         controller.signal,
         { shopId, shopContextVersion },
       );
-      if (controller.signal.aborted || res.shop_id !== shopId) return;
+      if (
+        controller.signal.aborted ||
+        unmountedRef.current ||
+        parseEpochRef.current !== startParseEpoch ||
+        res.shop_id !== shopId ||
+        res.shop_context_version !== shopContextVersion
+      ) {
+        return;
+      }
       setResult(res);
+      setContextToken(res.context_token ?? null);
+      setConversationContext(res.conversation_context ?? null);
+      setContextExpiredNotice(Boolean(res.context_expired));
       setUiState(res.can_commit && res.confirmation_token ? 'Awaiting confirmation' : 'Ready');
       if (res.can_commit && res.confirmation_token && fromVoice && speechAvailable && spokenEnabled) {
         getConfirmLifecycle().begin(
@@ -609,6 +633,24 @@ export function R3VoiceTab({
     'Microphone unavailable': t('voice.micUnavailable'),
   };
 
+  const handleClearConversation = async () => {
+    parseEpochRef.current += 1;
+    parseAbortRef.current?.abort();
+    parseAbortRef.current = null;
+    const ok = await ensurePendingCancelled();
+    if (!ok) return;
+    stopSpeaking();
+    setSpeaking(false);
+    setContextToken(null);
+    setConversationContext(null);
+    setContextExpiredNotice(false);
+    setResult(null);
+    setCommittedTx(null);
+    setTranscript('');
+    setError(null);
+    onClearCustomerContext?.();
+  };
+
   const groupTitles: Record<string, string> = {
     'Record Credit (Udhar)': t('voice.groupCredit'),
     'Record Repayment': t('voice.groupRepayment'),
@@ -637,6 +679,26 @@ export function R3VoiceTab({
                   </button>
                 )}
               </span>
+            )}
+            {conversationContext?.active_customer_name && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-semibold text-teal-900">
+                {t('voice.contextCustomerLabel', { name: conversationContext.active_customer_name })}
+                {conversationContext.last_period && (
+                  <span className="rounded bg-teal-100 px-1.5 py-0.5 text-[10px]">
+                    {conversationContext.last_period}
+                  </span>
+                )}
+              </span>
+            )}
+            {(contextToken || conversationContext || result) && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void handleClearConversation()}
+              >
+                {t('voice.clearConversation')}
+              </Button>
             )}
             <StatusBadge label={stateLabelMap[uiState]} tone={stateTone} />
             <Button
@@ -976,20 +1038,83 @@ export function R3VoiceTab({
                     </div>
                   )}
 
+                  {contextExpiredNotice && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+                      {t('voice.contextExpiredNotice')}
+                    </div>
+                  )}
+
                   {!result.can_commit && result.query_result && (
                     <div className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-sm space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-[#064E3B]">
                           {result.query_result.headline}
                         </span>
-                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
-                          {t('voice.queryAnswerBadge')}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {(result.used_context || result.query_result.used_context) && (
+                            <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-semibold text-teal-800">
+                              {t('voice.usedContextBadge')}
+                            </span>
+                          )}
+                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                            {t('voice.queryAnswerBadge')}
+                          </span>
+                        </div>
                       </div>
 
                       {result.query_result.amount_paise != null && (
                         <div className="text-2xl font-bold text-[#064E3B] tabular-nums">
                           {formatCurrency(result.query_result.amount_paise)}
+                        </div>
+                      )}
+
+                      {result.query_result.comparison && (
+                        <div className="space-y-2 rounded-xl border border-emerald-100 bg-emerald-50/50 p-3 text-xs">
+                          <div className="font-semibold text-[#064E3B]">
+                            {result.query_result.comparison.metric_label}
+                          </div>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                            <div>
+                              <div className="text-[#475569]">
+                                {result.query_result.comparison.first_period_label}
+                              </div>
+                              <div className="font-bold text-[#0F172A] tabular-nums">
+                                {formatCurrency(result.query_result.comparison.first_amount_paise)}
+                              </div>
+                              <div className="text-[10px] text-[#64748B]">
+                                {result.query_result.comparison.first_start_date} –{' '}
+                                {result.query_result.comparison.first_end_date}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[#475569]">
+                                {result.query_result.comparison.second_period_label}
+                              </div>
+                              <div className="font-bold text-[#0F172A] tabular-nums">
+                                {formatCurrency(result.query_result.comparison.second_amount_paise)}
+                              </div>
+                              <div className="text-[10px] text-[#64748B]">
+                                {result.query_result.comparison.second_start_date} –{' '}
+                                {result.query_result.comparison.second_end_date}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[#475569]">{t('voice.comparisonDifference')}</div>
+                              <div className="font-bold text-[#064E3B] tabular-nums">
+                                {formatCurrency(Math.abs(result.query_result.comparison.difference_paise))}
+                                {result.query_result.comparison.percentage_change_display && (
+                                  <span className="ml-1 text-[11px] font-semibold">
+                                    ({result.query_result.comparison.percentage_change_display})
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                          {result.query_result.comparison.comparison_note && (
+                            <div className="text-[11px] text-amber-800">
+                              {result.query_result.comparison.comparison_note}
+                            </div>
+                          )}
                         </div>
                       )}
 

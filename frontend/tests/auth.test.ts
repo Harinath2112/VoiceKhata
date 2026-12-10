@@ -720,3 +720,111 @@ test('Phase 12 structured query response handling and consent expected_phone con
     globalThis.fetch = origFetch;
   }
 });
+
+test('Phase 13 conversational context request construction and translation parity', async () => {
+  const calls: Array<{ url: string; body?: string }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), body: typeof init?.body === 'string' ? init.body : undefined });
+    return new Response(
+      JSON.stringify({
+        shop_id: 7,
+        shop_context_version: 3,
+        intent: 'COMPARE_PERIODS',
+        confidence: 0.95,
+        language_detected: 'en-IN',
+        transcript: 'Compare today and yesterday',
+        parsed: { query_intent: 'COMPARE_PERIODS', matched_customer_id: null },
+        assistant_reply: 'Net Collections: Today vs Yesterday',
+        spoken_reply: 'Net collections for Today...',
+        can_commit: false,
+        confirmation_prompt: null,
+        confirmation_token: null,
+        client_tx_id: null,
+        current_balance_paise: 10000,
+        projected_balance_paise: null,
+        history_transactions: [],
+        context_token: 'ctx.tok.v1',
+        conversation_context: {
+          active_customer_id: null,
+          active_customer_name: null,
+          last_intent: 'COMPARE_PERIODS',
+          last_metric: null,
+          last_period: 'TODAY',
+          expires_at: 1700000600,
+        },
+        context_expired: false,
+        context_invalidated: false,
+        used_context: true,
+        query_result: {
+          query_intent: 'COMPARE_PERIODS',
+          result_kind: 'comparison',
+          headline: 'Today vs Yesterday',
+          text_reply: 'Net Collections: Today vs Yesterday',
+          spoken_reply: 'Net collections for Today...',
+          amount_paise: 10000,
+          amount_display: '₹100',
+          count_value: null,
+          total_matches: 0,
+          displayed_count: 0,
+          date_range_label: 'Today vs Yesterday',
+          applied_filters: {},
+          customer_ids: [],
+          customers: [],
+          transactions: [],
+          date_summary: null,
+          comparison: {
+            metric_key: 'net_payment',
+            metric_label: 'Net Collections',
+            first_period_label: 'Today',
+            first_start_date: '2026-12-09',
+            first_end_date: '2026-12-09',
+            first_amount_paise: 30000,
+            first_amount_display: '₹300',
+            second_period_label: 'Yesterday',
+            second_start_date: '2026-12-08',
+            second_end_date: '2026-12-08',
+            second_amount_paise: 20000,
+            second_amount_display: '₹200',
+            difference_paise: 10000,
+            difference_display: '₹100',
+            direction: 'higher',
+            percentage_change_display: '+50.00%',
+            unequal_lengths: false,
+            comparison_note: null,
+          },
+          guidance_steps: [],
+          used_context: true,
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await r3Api.parseVoice(
+      'tok',
+      {
+        transcript: 'Compare today and yesterday',
+        language: 'en-IN',
+        context_token: 'prev.ctx.tok',
+        clear_context: false,
+      },
+      undefined,
+      { shopId: 7, shopContextVersion: 3 },
+    );
+    assert.ok(calls[0].body?.includes('"context_token":"prev.ctx.tok"'));
+    assert.equal(res.can_commit, false);
+    assert.equal(res.confirmation_token, null);
+    assert.equal(res.used_context, true);
+    assert.equal(res.query_result?.comparison?.percentage_change_display, '+50.00%');
+    for (const locale of SUPPORTED_LOCALES) {
+      assert.ok(translate(locale, 'voice.clearConversation').length > 0);
+      assert.ok(translate(locale, 'voice.contextExpiredNotice').length > 0);
+      assert.ok(translate(locale, 'voice.usedContextBadge').length > 0);
+      assert.ok(translate(locale, 'voice.comparisonDifference').length > 0);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

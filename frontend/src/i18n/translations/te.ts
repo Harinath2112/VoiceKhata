@@ -292,6 +292,12 @@ export const te: TranslationDictionary = {
     netCredit: 'నికర బాకీ',
     netRepaid: 'నికర వసూలు',
     totalMatchesLabel: '{total} లో {shown} చూపిస్తోంది',
+    contextCustomerLabel: 'ప్రస్తుత సందర్భం: {name}',
+    clearConversation: 'సంభాషణ క్లియర్ చేయండి',
+    contextExpiredNotice: 'మునుపటి సందర్భం గడువు ముగిసింది. దయచేసి కస్టమర్ పేరు మళ్ళీ చెప్పండి.',
+    usedContextBadge: 'మునుపటి సందర్భం ఉపయోగించబడింది',
+    comparisonDifference: 'తేడా',
+    followUpSectionTitle: 'తదుపరి ప్రశ్న సూచనలు',
   },
   reminders: {
     title: 'చెల్లింపు రిమైండర్లు',

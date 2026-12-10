@@ -292,6 +292,12 @@ export const hi: TranslationDictionary = {
     netCredit: 'शुद्ध उधार',
     netRepaid: 'शुद्ध वसूली',
     totalMatchesLabel: '{total} में से {shown} दिखाए गए',
+    contextCustomerLabel: 'वर्तमान संदर्भ: {name}',
+    clearConversation: 'बातचीत साफ़ करें',
+    contextExpiredNotice: 'पिछला बातचीत संदर्भ समाप्त हो गया है। कृपया ग्राहक का नाम फिर से बताएं।',
+    usedContextBadge: 'पिछला संदर्भ उपयोग हुआ',
+    comparisonDifference: 'अंतर',
+    followUpSectionTitle: 'अगले प्रश्न सुझाव',
   },
   reminders: {
     title: 'भुगतान रिमाइंडर',

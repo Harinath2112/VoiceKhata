@@ -175,6 +175,36 @@ export interface R3TransactionPreview {
   warning: string | null;
 }
 
+export interface R3QueryComparisonSummary {
+  metric_key: string;
+  metric_label: string;
+  first_period_label: string;
+  first_start_date: string;
+  first_end_date: string;
+  first_amount_paise: number;
+  first_amount_display: string;
+  second_period_label: string;
+  second_start_date: string;
+  second_end_date: string;
+  second_amount_paise: number;
+  second_amount_display: string;
+  difference_paise: number;
+  difference_display: string;
+  direction: 'higher' | 'lower' | 'equal';
+  percentage_change_display: string | null;
+  unequal_lengths: boolean;
+  comparison_note: string | null;
+}
+
+export interface R3ConversationContextSummary {
+  active_customer_id: number | null;
+  active_customer_name: string | null;
+  last_intent: string | null;
+  last_metric: string | null;
+  last_period: string | null;
+  expires_at: number | null;
+}
+
 export interface R3VoiceParseResult {
   shop_id: number;
   shop_context_version: number;
@@ -208,6 +238,11 @@ export interface R3VoiceParseResult {
   projected_balance_paise: number | null;
   history_transactions: R3Transaction[];
   query_result?: R3StructuredQueryResult | null;
+  context_token?: string | null;
+  conversation_context?: R3ConversationContextSummary | null;
+  context_expired?: boolean;
+  context_invalidated?: boolean;
+  used_context?: boolean;
 }
 
 export interface R3QueryCustomerItem {
@@ -247,6 +282,7 @@ export interface R3StructuredQueryResult {
     | 'customers'
     | 'transactions'
     | 'date_summary'
+    | 'comparison'
     | 'customer_detail'
     | 'guidance'
     | 'clarification'
@@ -266,7 +302,11 @@ export interface R3StructuredQueryResult {
   customers: R3QueryCustomerItem[];
   transactions: R3Transaction[];
   date_summary: R3QueryDateRangeSummary | null;
+  comparison?: R3QueryComparisonSummary | null;
   guidance_steps: string[];
+  used_context?: boolean;
+  has_tie?: boolean;
+  suggested_followups?: string[];
 }
 
 export interface R3ReminderPreviewItem {

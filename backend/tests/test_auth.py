@@ -275,16 +275,21 @@ def test_scoped_refresh_replay_and_concurrent_refresh_preserves_other_sessions(t
     family2_token = v2.json()["access_token"]
 
     # Concurrent refresh on Device 1 using the same refresh token
-    def _do_refresh():
-        with TestClient(app) as c:
-            c.cookies.set(cfg.refresh_cookie_name, family1_old_refresh)
-            return c.post(
-                "/api/auth/refresh",
-                headers={"Origin": "http://127.0.0.1:3000"},
-            )
+    import threading
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: _do_refresh(), range(2)))
+    barrier = threading.Barrier(2)
+
+    def _do_refresh(client_inst: TestClient):
+        client_inst.cookies.set(cfg.refresh_cookie_name, family1_old_refresh)
+        barrier.wait(timeout=5)
+        return client_inst.post(
+            "/api/auth/refresh",
+            headers={"Origin": "http://127.0.0.1:3000"},
+        )
+
+    with TestClient(app) as rc1, TestClient(app) as rc2:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(_do_refresh, [rc1, rc2]))
 
     codes = sorted(r.status_code for r in results)
     assert codes == [200, 401] or codes == [200, 409]

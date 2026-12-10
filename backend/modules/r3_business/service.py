@@ -6,7 +6,8 @@ import hashlib
 import json
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from difflib import SequenceMatcher
 from types import SimpleNamespace
 from typing import Optional
@@ -64,17 +65,27 @@ from .confirmation import (
     verify_confirmation_token,
     verify_confirmation_token_for_cancel,
 )
+from .conversation_context import (
+    ConversationContextError,
+    VerifiedConversationContext,
+    sign_conversation_context,
+    verify_conversation_context,
+)
 from .query_engine import (
     ParsedFinancialQuery,
+    build_clarification_result,
     build_guidance_result,
     classify_financial_query,
     format_query_summary_messages,
     is_explicit_query,
+    localize_period_label,
+    resolve_contextual_mutation,
     resolve_shop_date_range,
 )
 from .speech_responses import build_spoken_response, format_spoken_amount
 from .schemas import (
     R3ConsentUpdate,
+    R3ConversationContextSummary,
     R3CustomerCreate,
     R3CustomerDetailOut,
     R3CustomerDirectoryOut,
@@ -85,6 +96,7 @@ from .schemas import (
     R3DashboardSummaryOut,
     R3DuplicateWarningOut,
     R3QueryCustomerItem,
+    R3QueryComparisonSummary,
     R3QueryDateRangeSummary,
     R3ReminderDispatchOut,
     R3ReminderDispatchRequest,
@@ -2066,6 +2078,8 @@ class R3BusinessService:
         transcript: str,
         language: str,
         selected_customer_id: Optional[int],
+        context: Optional[VerifiedConversationContext] = None,
+        context_expired: bool = False,
     ) -> R3StructuredQueryResult:
         assert_shop_permission(ctx, PERM_CUSTOMER_VIEW)
         assert_shop_permission(ctx, PERM_TRANSACTION_VIEW)
@@ -2095,6 +2109,8 @@ class R3BusinessService:
             language=language,
             customer_rows=rows,
             selected_customer_id=selected_customer_id,
+            context=context,
+            context_expired=context_expired,
         )
         lang = parsed_q.language
 
@@ -2117,19 +2133,7 @@ class R3BusinessService:
             return build_guidance_result(lang, parsed_q.guidance_topic or "general")
 
         if parsed_q.intent == "CLARIFICATION_NEEDED":
-            msg = (
-                "Multiple customers matched. Please specify the full customer name."
-                if parsed_q.clarification_reason == "ambiguous_customer"
-                else "Did you want to check a transaction or record a new entry? Please clarify."
-            )
-            return R3StructuredQueryResult(
-                query_intent=parsed_q.intent,
-                result_kind="clarification",
-                headline="Clarification needed",
-                text_reply=msg,
-                spoken_reply=msg,
-                applied_filters={"reason": parsed_q.clarification_reason or "ambiguous"},
-            )
+            return build_clarification_result(lang, parsed_q.clarification_reason or "unknown_customer")
 
         if parsed_q.intent == "UNSUPPORTED_QUERY":
             msg = "Sorry, I can answer shop balance, customer due, ranking, date-range collection, or app guidance questions."
@@ -2285,12 +2289,18 @@ class R3BusinessService:
                 )
             if parsed_q.intent in ("HIGHEST_DUE", "LOWEST_POSITIVE_DUE"):
                 top = q_items[0]
+                is_tied = (
+                    len(matched) > 1
+                    and balances.get(matched[0].id, 0) == balances.get(matched[1].id, 0)
+                )
                 txt, spk = format_query_summary_messages(
                     lang=lang,
                     kind="HIGHEST_DUE",
                     paise=top.balance_paise,
                     customer_name=top.name,
                 )
+                if is_tied:
+                    txt = f"{txt} (Tied with {sum(1 for m in matched if balances.get(m.id, 0) == top.balance_paise)} customers.)"
                 return R3StructuredQueryResult(
                     query_intent=parsed_q.intent,
                     result_kind="ranking",
@@ -2303,6 +2313,8 @@ class R3BusinessService:
                     displayed_count=len(q_items),
                     customer_ids=[x.customer_id for x in q_items],
                     customers=q_items,
+                    has_tie=is_tied,
+                    used_context=parsed_q.used_context,
                 )
             txt, spk = format_query_summary_messages(
                 lang=lang, kind="CUSTOMER_COUNT_LIST", count=total_matches
@@ -2318,6 +2330,104 @@ class R3BusinessService:
                 displayed_count=len(q_items),
                 customer_ids=[x.customer_id for x in q_items],
                 customers=q_items,
+            )
+
+        # C2. Deterministic period comparison
+        if parsed_q.intent == "COMPARE_PERIODS":
+            p1_code = parsed_q.compare_period_1 or "TODAY"
+            p2_code = parsed_q.compare_period_2 or "YESTERDAY"
+            s1_u, e1_u, p1_lbl, s1_iso, e1_iso = resolve_shop_date_range(
+                period=p1_code, tz_name=ctx.timezone
+            )
+            s2_u, e2_u, p2_lbl, s2_iso, e2_iso = resolve_shop_date_range(
+                period=p2_code, tz_name=ctx.timezone
+            )
+            all_txs = session.scalars(
+                select(LedgerTransaction).where(LedgerTransaction.shop_id == ctx.shop_id)
+            ).all()
+            tx_by_id = {t.id: t for t in all_txs}
+
+            def _net_for_window(w_start: datetime, w_end: datetime, focus_kind: str) -> int:
+                win_txs = [t for t in all_txs if w_start <= _ensure_utc(t.created_at) < w_end]
+                if focus_kind == "CREDIT":
+                    gross = sum(int(t.amount_paise) for t in win_txs if t.tx_type == "CREDIT")
+                    rev = sum(
+                        int(t.amount_paise)
+                        for t in win_txs
+                        if t.tx_type == "REVERSAL" and t.reverses_tx_id in tx_by_id and tx_by_id[t.reverses_tx_id].tx_type == "CREDIT"
+                    )
+                    return gross - rev
+                gross = sum(int(t.amount_paise) for t in win_txs if t.tx_type == "PAYMENT")
+                rev = sum(
+                    int(t.amount_paise)
+                    for t in win_txs
+                    if t.tx_type == "REVERSAL" and t.reverses_tx_id in tx_by_id and tx_by_id[t.reverses_tx_id].tx_type == "PAYMENT"
+                )
+                return gross - rev
+
+            m_key = "net_credit" if parsed_q.focus == "CREDIT" else "net_payment"
+            m_label = "Net Credit Issued" if m_key == "net_credit" else "Net Collections"
+            amt1 = _net_for_window(s1_u, e1_u, "CREDIT" if m_key == "net_credit" else "PAYMENT")
+            amt2 = _net_for_window(s2_u, e2_u, "CREDIT" if m_key == "net_credit" else "PAYMENT")
+            diff = amt1 - amt2
+            direction: Literal["higher", "lower", "equal"] = (
+                "higher" if diff > 0 else "lower" if diff < 0 else "equal"
+            )
+            pct_disp: Optional[str] = None
+            if amt2 > 0:
+                pct = ((Decimal(diff) * Decimal(100)) / Decimal(amt2)).quantize(Decimal("0.01"))
+                sign = "+" if pct > 0 else ""
+                pct_disp = f"{sign}{pct}%"
+            len1 = (date.fromisoformat(e1_iso) - date.fromisoformat(s1_iso)).days + 1
+            len2 = (date.fromisoformat(e2_iso) - date.fromisoformat(s2_iso)).days + 1
+            unequal = len1 != len2
+            comp_note = (
+                f"Note: {p1_lbl} ({s1_iso} to {e1_iso}, {len1}d) and {p2_lbl} ({s2_iso} to {e2_iso}, {len2}d) cover unequal durations."
+                if unequal
+                else None
+            )
+            l_p1 = localize_period_label(p1_lbl, lang)
+            l_p2 = localize_period_label(p2_lbl, lang)
+            diff_abs = abs(diff)
+            pct_clause = f" ({pct_disp})" if pct_disp is not None else ""
+            txt = (
+                f"{m_label}: {l_p1} ({format_inr(amt1)}) vs {l_p2} ({format_inr(amt2)}). "
+                f"Difference: {format_inr(diff_abs)} {direction}{pct_clause}."
+            )
+            spk = (
+                f"{m_label} for {l_p1} is {format_spoken_amount(amt1, lang)}, compared to "
+                f"{format_spoken_amount(amt2, lang)} for {l_p2}."
+            )
+            return R3StructuredQueryResult(
+                query_intent="COMPARE_PERIODS",
+                result_kind="comparison",
+                headline=f"{l_p1} vs {l_p2}",
+                text_reply=txt,
+                spoken_reply=spk,
+                amount_paise=diff,
+                amount_display=format_inr(diff_abs),
+                date_range_label=f"{l_p1} vs {l_p2}",
+                used_context=parsed_q.used_context,
+                comparison=R3QueryComparisonSummary(
+                    metric_key=m_key,
+                    metric_label=m_label,
+                    first_period_label=l_p1,
+                    first_start_date=s1_iso,
+                    first_end_date=e1_iso,
+                    first_amount_paise=amt1,
+                    first_amount_display=format_inr(amt1),
+                    second_period_label=l_p2,
+                    second_start_date=s2_iso,
+                    second_end_date=e2_iso,
+                    second_amount_paise=amt2,
+                    second_amount_display=format_inr(amt2),
+                    difference_paise=diff,
+                    difference_display=format_inr(diff_abs),
+                    direction=direction,
+                    percentage_change_display=pct_disp,
+                    unequal_lengths=unequal,
+                    comparison_note=comp_note,
+                ),
             )
 
         # C. Date-based activity (shop-wide)
@@ -2377,12 +2487,13 @@ class R3BusinessService:
             return R3StructuredQueryResult(
                 query_intent="DATE_ACTIVITY",
                 result_kind="date_summary",
-                headline=f"{p_label} Activity",
+                headline=f"{localize_period_label(p_label, lang)} Activity",
                 text_reply=txt,
                 spoken_reply=spk,
                 amount_paise=focus_amt,
                 amount_display=format_inr(focus_amt),
                 date_range_label=f"{s_iso} to {e_iso}",
+                used_context=parsed_q.used_context,
                 applied_filters={"period": parsed_q.period or "TODAY", "focus": parsed_q.focus},
                 date_summary=R3QueryDateRangeSummary(
                     period_label=p_label,
@@ -2458,9 +2569,10 @@ class R3BusinessService:
             )
 
         # D. Individual customer enquiries
-        cust = next(
-            (c for c in active_customers if c.name == parsed_q.customer_query),
-            None,
+        cust = (
+            next((c for c in active_customers if c.id == parsed_q.resolved_customer_id), None)
+            if parsed_q.resolved_customer_id is not None
+            else next((c for c in active_customers if c.name == parsed_q.customer_query), None)
         )
         if cust is None:
             return R3StructuredQueryResult(
@@ -2505,6 +2617,7 @@ class R3BusinessService:
                 amount_display=format_inr(net_credit),
                 customer_ids=[cust.id],
                 customers=[_to_q_item(cust)],
+                used_context=parsed_q.used_context,
             )
         if parsed_q.intent == "CUSTOMER_TOTAL_REPAID":
             txt = f"Net repayments from {cust.name}: {format_inr(net_pay)}."
@@ -2519,6 +2632,7 @@ class R3BusinessService:
                 amount_display=format_inr(net_pay),
                 customer_ids=[cust.id],
                 customers=[_to_q_item(cust)],
+                used_context=parsed_q.used_context,
             )
         if parsed_q.intent in ("CUSTOMER_HISTORY", "CUSTOMER_DATE_RANGE_TX", "CUSTOMER_LAST_CREDIT", "CUSTOMER_LAST_PAYMENT", "CUSTOMER_LAST_TX"):
             filtered = list(reversed(cust_txs))
@@ -2572,6 +2686,7 @@ class R3BusinessService:
                 customer_ids=[cust.id],
                 customers=[_to_q_item(cust)],
                 transactions=tx_outs,
+                used_context=parsed_q.used_context,
             )
 
         if parsed_q.intent == "CUSTOMER_TX_COUNT":
@@ -2587,6 +2702,7 @@ class R3BusinessService:
                 amount_display=format_inr(bal),
                 customer_ids=[cust.id],
                 customers=[_to_q_item(cust)],
+                used_context=parsed_q.used_context,
             )
 
         # Default: CUSTOMER_BALANCE / CUSTOMER_STATUS
@@ -2604,11 +2720,84 @@ class R3BusinessService:
             amount_display=format_inr(bal),
             customer_ids=[cust.id],
             customers=[_to_q_item(cust)],
+            used_context=parsed_q.used_context,
+        )
+
+    def _build_next_context(
+        self,
+        *,
+        ctx: ShopContext,
+        prev_ctx: Optional[VerifiedConversationContext],
+        clear_context: bool,
+        language: str,
+        customer_id: Optional[int] = None,
+        customer_name: Optional[str] = None,
+        intent: Optional[str] = None,
+        metric: Optional[str] = None,
+        period: Optional[str] = None,
+        focus: Optional[str] = None,
+        limit: Optional[int] = None,
+        preserve_customer: bool = False,
+    ) -> tuple[Optional[str], Optional[R3ConversationContextSummary]]:
+        if clear_context:
+            return None, None
+        eff_cid = customer_id if customer_id is not None else (prev_ctx.customer_id if preserve_customer and prev_ctx else None)
+        eff_cname = customer_name if customer_name is not None else (prev_ctx.customer_name if preserve_customer and prev_ctx and eff_cid == prev_ctx.customer_id else None)
+        eff_intent = intent or (prev_ctx.last_intent if prev_ctx else None)
+        eff_metric = metric or (prev_ctx.last_metric if prev_ctx else None)
+        eff_period = period or (prev_ctx.last_period if prev_ctx else None)
+        eff_focus = focus or (prev_ctx.last_focus if prev_ctx else None)
+        eff_limit = limit or (prev_ctx.last_limit if prev_ctx else 10)
+        if eff_cid is None and eff_intent is None:
+            return None, None
+        token, exp = sign_conversation_context(
+            secret=self.auth_config.auth_secret,
+            user_id=ctx.user_id,
+            session_id=ctx.session_id,
+            shop_id=ctx.shop_id,
+            shop_context_version=ctx.shop_context_version,
+            customer_id=eff_cid,
+            customer_name=eff_cname,
+            last_intent=eff_intent,
+            last_metric=eff_metric,
+            last_period=eff_period,
+            last_focus=eff_focus,
+            last_limit=eff_limit,
+            language=language,
+        )
+        return token, R3ConversationContextSummary(
+            active_customer_id=eff_cid,
+            active_customer_name=eff_cname,
+            last_intent=eff_intent,
+            last_metric=eff_metric,
+            last_period=eff_period,
+            expires_at=exp,
         )
 
     def parse_voice(self, ctx: ShopContext, payload: R3VoiceParseRequest) -> R3VoiceParseOut:
         assert_shop_permission(ctx, PERM_VOICE_USE)
         summary = self.get_dashboard_summary(ctx)
+
+        verified_ctx: Optional[VerifiedConversationContext] = None
+        context_expired = False
+        context_invalidated = False
+        if payload.context_token and not payload.clear_context:
+            try:
+                verified_ctx = verify_conversation_context(
+                    secret=self.auth_config.auth_secret,
+                    token=payload.context_token,
+                    expected_user_id=ctx.user_id,
+                    expected_session_id=ctx.session_id,
+                    expected_shop_id=ctx.shop_id,
+                    expected_shop_context_version=ctx.shop_context_version,
+                )
+            except ConversationContextError as exc:
+                verified_ctx = None
+                if exc.expired:
+                    context_expired = True
+                else:
+                    context_invalidated = True
+
         session = self.session_factory()
         try:
             if is_explicit_query(payload.transcript):
@@ -2618,6 +2807,41 @@ class R3BusinessService:
                     transcript=payload.transcript,
                     language=payload.language,
                     selected_customer_id=payload.selected_customer_id,
+                    context=verified_ctx,
+                    context_expired=context_expired,
+                )
+                next_cid: Optional[int] = None
+                next_cname: Optional[str] = None
+                preserve_cust = False
+                if q_res.query_intent in ("HIGHEST_DUE", "LOWEST_POSITIVE_DUE") and not q_res.has_tie and q_res.customers:
+                    next_cid = q_res.customers[0].customer_id
+                    next_cname = q_res.customers[0].name
+                elif q_res.query_intent.startswith("CUSTOMER_") and len(q_res.customer_ids) == 1 and q_res.customers:
+                    next_cid = q_res.customer_ids[0]
+                    next_cname = q_res.customers[0].name
+                elif q_res.query_intent in ("DATE_ACTIVITY", "COMPARE_PERIODS", "APP_GUIDANCE"):
+                    preserve_cust = True
+
+                next_intent: Optional[str] = None if q_res.query_intent in ("CLARIFICATION_NEEDED", "UNSUPPORTED_QUERY") else q_res.query_intent
+                next_period = q_res.applied_filters.get("period") if q_res.applied_filters else None
+                next_focus = q_res.applied_filters.get("focus") if q_res.applied_filters else None
+                next_limit = len(q_res.transactions) if q_res.query_intent == "CUSTOMER_HISTORY" and q_res.transactions else None
+
+                next_ctx_tok, next_ctx_sum = self._build_next_context(
+                    ctx=ctx,
+                    prev_ctx=verified_ctx,
+                    clear_context=payload.clear_context or (
+                        q_res.query_intent == "CLARIFICATION_NEEDED"
+                        and q_res.applied_filters.get("reason") == "context_expired"
+                    ),
+                    language=payload.language,
+                    customer_id=next_cid,
+                    customer_name=next_cname,
+                    intent=next_intent,
+                    period=next_period,
+                    focus=next_focus,
+                    limit=next_limit,
+                    preserve_customer=preserve_cust,
                 )
                 return R3VoiceParseOut(
                     shop_id=ctx.shop_id,
@@ -2640,6 +2864,11 @@ class R3BusinessService:
                     projected_balance_paise=None,
                     history_transactions=q_res.transactions,
                     query_result=q_res,
+                    context_token=next_ctx_tok,
+                    conversation_context=next_ctx_sum,
+                    context_expired=context_expired,
+                    context_invalidated=context_invalidated,
+                    used_context=q_res.used_context,
                 )
             customers = session.scalars(
                 select(Customer).where(
@@ -2682,6 +2911,35 @@ class R3BusinessService:
                 top_debtors=[],
             )
 
+            ctx_mut_cust, ctx_mut_err = resolve_contextual_mutation(
+                payload.transcript, rows, verified_ctx
+            )
+            if ctx_mut_err is not None:
+                clar_reason = (
+                    "context_expired"
+                    if context_expired and ctx_mut_err == "missing_customer_context"
+                    else ctx_mut_err
+                )
+                clar_res = build_clarification_result(payload.language, clar_reason)
+                return R3VoiceParseOut(
+                    shop_id=ctx.shop_id,
+                    shop_context_version=ctx.shop_context_version,
+                    intent="CLARIFICATION_NEEDED",
+                    confidence=0.9,
+                    language_detected=payload.language,
+                    transcript=payload.transcript,
+                    parsed={"query_intent": "CLARIFICATION_NEEDED", "matched_customer_id": None},
+                    assistant_reply=clar_res.text_reply,
+                    spoken_reply=clar_res.spoken_reply,
+                    can_commit=False,
+                    confirmation_prompt=None,
+                    confirmation_token=None,
+                    client_tx_id=None,
+                    query_result=clar_res,
+                    context_expired=context_expired,
+                    context_invalidated=context_invalidated,
+                )
+
             resp = parse_voice_transcript(
                 transcript=payload.transcript,
                 language=payload.language,
@@ -2702,6 +2960,20 @@ class R3BusinessService:
             matched_id = resp.parsed.matched_customer_id
             reply_lang = payload.language
             matched_name = resp.parsed.customer_name or "Customer"
+            used_mut_context = False
+
+            if ctx_mut_cust is not None and matched_id is None:
+                matched_id = int(ctx_mut_cust["id"])
+                matched_name = str(ctx_mut_cust["name"])
+                resp.parsed.matched_customer_id = matched_id
+                resp.parsed.customer_name = matched_name
+                used_mut_context = True
+                if (
+                    resp.intent in (VoiceIntent.CREDIT, VoiceIntent.PAYMENT)
+                    and resp.parsed.amount_paise is not None
+                    and resp.parsed.amount_paise > 0
+                ):
+                    can_commit = True
 
             # Optional selected_customer_id context from Customer Profile -> Voice Assistant:
             # Must belong to this active shop and never override an explicitly spoken different customer name.
@@ -2843,6 +3115,15 @@ class R3BusinessService:
                 spoken_reply = build_spoken_response("ambiguous_command", reply_lang)
                 assistant_reply = spoken_reply
 
+            next_ctx_tok, next_ctx_sum = self._build_next_context(
+                ctx=ctx,
+                prev_ctx=verified_ctx,
+                clear_context=payload.clear_context,
+                language=payload.language,
+                customer_id=matched_id,
+                customer_name=matched_name if matched_id is not None else None,
+                preserve_customer=True,
+            )
             return R3VoiceParseOut(
                 shop_id=ctx.shop_id,
                 shop_context_version=ctx.shop_context_version,
@@ -2860,6 +3141,11 @@ class R3BusinessService:
                 current_balance_paise=current_bal,
                 projected_balance_paise=projected_bal,
                 history_transactions=history_txs,
+                context_token=next_ctx_tok,
+                conversation_context=next_ctx_sum,
+                context_expired=context_expired,
+                context_invalidated=context_invalidated,
+                used_context=used_mut_context,
             )
         finally:
             session.close()

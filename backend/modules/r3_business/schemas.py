@@ -246,6 +246,8 @@ class R3VoiceParseRequest(BaseModel):
     transcript: str = Field(..., min_length=1, max_length=500)
     language: str = Field(default="en-IN", max_length=16)
     selected_customer_id: Optional[int] = Field(default=None, ge=1)
+    context_token: Optional[str] = Field(default=None, max_length=4096)
+    clear_context: bool = False
 
 
 class R3QueryCustomerItem(BaseModel):
@@ -276,6 +278,27 @@ class R3QueryDateRangeSummary(BaseModel):
     tx_count: int
 
 
+class R3QueryComparisonSummary(BaseModel):
+    metric_key: str
+    metric_label: str
+    first_period_label: str
+    first_start_date: str
+    first_end_date: str
+    first_amount_paise: int
+    first_amount_display: str
+    second_period_label: str
+    second_start_date: str
+    second_end_date: str
+    second_amount_paise: int
+    second_amount_display: str
+    difference_paise: int
+    difference_display: str
+    direction: Literal["higher", "lower", "equal"]
+    percentage_change_display: Optional[str] = None
+    unequal_lengths: bool = False
+    comparison_note: Optional[str] = None
+
+
 class R3StructuredQueryResult(BaseModel):
     query_intent: str
     result_kind: Literal[
@@ -285,6 +308,7 @@ class R3StructuredQueryResult(BaseModel):
         "customers",
         "transactions",
         "date_summary",
+        "comparison",
         "customer_detail",
         "guidance",
         "clarification",
@@ -305,7 +329,20 @@ class R3StructuredQueryResult(BaseModel):
     customers: list[R3QueryCustomerItem] = Field(default_factory=list)
     transactions: list[R3TransactionOut] = Field(default_factory=list)
     date_summary: Optional[R3QueryDateRangeSummary] = None
+    comparison: Optional[R3QueryComparisonSummary] = None
     guidance_steps: list[str] = Field(default_factory=list)
+    used_context: bool = False
+    has_tie: bool = False
+    suggested_followups: list[str] = Field(default_factory=list)
+
+
+class R3ConversationContextSummary(BaseModel):
+    active_customer_id: Optional[int] = None
+    active_customer_name: Optional[str] = None
+    last_intent: Optional[str] = None
+    last_metric: Optional[str] = None
+    last_period: Optional[str] = None
+    expires_at: Optional[int] = None
 
 
 class R3VoiceParseOut(BaseModel):
@@ -326,6 +363,11 @@ class R3VoiceParseOut(BaseModel):
     projected_balance_paise: Optional[int] = None
     history_transactions: list[R3TransactionOut] = Field(default_factory=list)
     query_result: Optional[R3StructuredQueryResult] = None
+    context_token: Optional[str] = None
+    conversation_context: Optional[R3ConversationContextSummary] = None
+    context_expired: bool = False
+    context_invalidated: bool = False
+    used_context: bool = False
 
 
 class R3ReminderDispatchRequest(BaseModel):

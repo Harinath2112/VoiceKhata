@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 from collections import defaultdict, deque
@@ -80,6 +81,8 @@ class AuthService:
         self._now = now_fn
         self._ip_requests: dict[str, deque[float]] = defaultdict(deque)
         self._phone_requests: dict[str, deque[float]] = defaultdict(deque)
+        self._refresh_lock = threading.Lock()
+        self._inflight_refreshes: set[str] = set()
 
     def _check_and_record_rate_limit(self, *, phone: str, client_ip: str) -> None:
         now = time.monotonic()
@@ -708,6 +711,14 @@ class AuthService:
             raise AuthServiceError("Missing refresh session.", status_code=401)
 
         digest = compute_token_digest(secret=self.config.refresh_secret, token=raw_refresh_token)
+        with self._refresh_lock:
+            if digest in self._inflight_refreshes:
+                raise AuthServiceError(
+                    "Concurrent session refresh rejected.",
+                    status_code=409,
+                    clear_cookie=False,
+                )
+            self._inflight_refreshes.add(digest)
         now = self._now()
         session = self.session_factory()
         try:
@@ -793,6 +804,8 @@ class AuthService:
             raise
         finally:
             session.close()
+            with self._refresh_lock:
+                self._inflight_refreshes.discard(digest)
 
     def logout(self, raw_refresh_token: Optional[str]) -> None:
         if not raw_refresh_token:

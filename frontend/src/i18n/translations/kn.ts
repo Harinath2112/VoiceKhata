@@ -292,6 +292,12 @@ export const kn: TranslationDictionary = {
     netCredit: 'ನಿವ್ವಳ ಸಾಲ',
     netRepaid: 'ನಿವ್ವಳ ವಸೂಲಿ',
     totalMatchesLabel: '{total} ರಲ್ಲಿ {shown} ತೋರಿಸಲಾಗುತ್ತಿದೆ',
+    contextCustomerLabel: 'ಪ್ರಸ್ತುತ ಸಂದರ್ಭ: {name}',
+    clearConversation: 'ಸಂಭಾಷಣೆ ತೆರವುಗೊಳಿಸಿ',
+    contextExpiredNotice: 'ಹಿಂದಿನ ಸಂದರ್ಭ ಅವಧಿ ಮುಗಿದಿದೆ. ದಯವಿಟ್ಟು ಗ್ರಾಹಕರ ಹೆಸರನ್ನು ಮತ್ತೆ ಹೇಳಿ.',
+    usedContextBadge: 'ಹಿಂದಿನ ಸಂದರ್ಭ ಬಳಸಲಾಗಿದೆ',
+    comparisonDifference: 'ವ್ಯತ್ಯಾಸ',
+    followUpSectionTitle: 'ಮುಂದಿನ ಪ್ರಶ್ನೆ ಸಲಹೆಗಳು',
   },
   reminders: {
     title: 'ಪಾವತಿ ಜ್ಞಾಪನೆಗಳು',

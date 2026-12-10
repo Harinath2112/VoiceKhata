@@ -185,16 +185,21 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
     shop_id = winner.json()["active_shop_id"]
 
     # Concurrent refresh on PostgreSQL
-    def _refresh():
-        with TestClient(app) as c:
-            c.cookies.set(auth_cfg.refresh_cookie_name, old_refresh)
-            return c.post(
-                "/api/auth/refresh",
-                headers={"Origin": "http://127.0.0.1:3000"},
-            )
+    import threading
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        ref_resps = list(pool.map(lambda _: _refresh(), range(2)))
+    ref_barrier = threading.Barrier(2)
+
+    def _refresh(c_inst: TestClient):
+        c_inst.cookies.set(auth_cfg.refresh_cookie_name, old_refresh)
+        ref_barrier.wait(timeout=5)
+        return c_inst.post(
+            "/api/auth/refresh",
+            headers={"Origin": "http://127.0.0.1:3000"},
+        )
+
+    with TestClient(app) as rc1, TestClient(app) as rc2:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ref_resps = list(pool.map(_refresh, [rc1, rc2]))
 
     assert sorted(r.status_code for r in ref_resps) in ([200, 401], [200, 409])
     winner_ref = next(r for r in ref_resps if r.status_code == 200)
@@ -692,6 +697,63 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert pg_q_b.status_code == 200
         assert pg_q_b.json()["query_result"]["customer_ids"] == []
         assert pg_q_b.json()["can_commit"] is False
+
+        # Phase 13 PostgreSQL checks: conversational context, cross-shop context rejection,
+        # contextual mutation preview (no write before confirm), and reversal-aware comparison
+        pg_ctx_q1 = client_a.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Who owes me the most money?", "language": "en-IN"},
+        )
+        assert pg_ctx_q1.status_code == 200
+        pg_ctx_b1 = pg_ctx_q1.json()
+        pg_ctx_tok = pg_ctx_b1["context_token"]
+        assert pg_ctx_tok
+        top_cid = pg_ctx_b1["conversation_context"]["active_customer_id"]
+        assert top_cid is not None
+
+        pg_ctx_q2 = client_a.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "When did he last pay?", "language": "en-IN", "context_token": pg_ctx_tok},
+        )
+        assert pg_ctx_q2.status_code == 200
+        assert pg_ctx_q2.json()["used_context"] is True
+        assert pg_ctx_q2.json()["query_result"]["customer_ids"] == [top_cid]
+
+        # Cross-shop context token MUST be invalidated on Shop B
+        pg_ctx_cross = client_b.post(
+            "/api/r3/voice/parse",
+            headers=headers_b,
+            json={"transcript": "When did he last pay?", "language": "en-IN", "context_token": pg_ctx_tok},
+        )
+        assert pg_ctx_cross.status_code == 200
+        assert pg_ctx_cross.json()["context_invalidated"] is True
+        assert pg_ctx_cross.json()["can_commit"] is False
+
+        # Contextual mutation preview ("Add 50 rupees credit to him") creates preview without writing
+        pg_bal_before = client_a.get(f"/api/r3/customers/{top_cid}", headers=headers_a).json()["financial_summary"]["current_balance_paise"]
+        pg_ctx_mut = client_a.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Add 50 rupees credit to him", "language": "en-IN", "context_token": pg_ctx_tok},
+        )
+        assert pg_ctx_mut.status_code == 200
+        assert pg_ctx_mut.json()["can_commit"] is True
+        assert pg_ctx_mut.json()["confirmation_token"]
+        assert pg_ctx_mut.json()["parsed"]["matched_customer_id"] == top_cid
+        pg_bal_after = client_a.get(f"/api/r3/customers/{top_cid}", headers=headers_a).json()["financial_summary"]["current_balance_paise"]
+        assert pg_bal_after == pg_bal_before
+
+        # Reversal-aware period comparison
+        pg_cmp = client_a.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Compare today and yesterday collections", "language": "en-IN"},
+        )
+        assert pg_cmp.status_code == 200
+        assert pg_cmp.json()["can_commit"] is False
+        assert pg_cmp.json()["query_result"]["result_kind"] == "comparison"
 
 
 @pytest.mark.postgres

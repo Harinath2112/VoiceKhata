@@ -384,7 +384,13 @@ export const r3Api = {
 
   parseVoice(
     accessToken: string,
-    body: { transcript: string; language: string; selected_customer_id?: number },
+    body: {
+      transcript: string;
+      language: string;
+      selected_customer_id?: number;
+      context_token?: string | null;
+      clear_context?: boolean;
+    },
     signal?: AbortSignal,
     shopContext?: R3ShopContextHeader,
   ): Promise<R3VoiceParseResult> {

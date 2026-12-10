@@ -292,6 +292,12 @@ export const ta: TranslationDictionary = {
     netCredit: 'நிகர கடன்',
     netRepaid: 'நிகர வசூல்',
     totalMatchesLabel: '{total} இல் {shown} காட்டப்படுகிறது',
+    contextCustomerLabel: 'தற்போதைய சூழல்: {name}',
+    clearConversation: 'உரையாடலை அழி',
+    contextExpiredNotice: 'முந்தைய சூழல் காலாவதியானது. வாடிக்கையாளர் பெயரை மீண்டும் கூறவும்.',
+    usedContextBadge: 'முந்தைய சூழல் பயன்படுத்தப்பட்டது',
+    comparisonDifference: 'வேறுபாடு',
+    followUpSectionTitle: 'தொடர் கேள்வி பரிந்துரைகள்',
   },
   reminders: {
     title: 'கட்டண நினைவூட்டல்கள்',

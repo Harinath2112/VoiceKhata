@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from backend.models import format_inr, normalize_name, rupees_to_paise
 
+from .conversation_context import VerifiedConversationContext
 from .schemas import (
     R3QueryCustomerItem,
     R3QueryDateRangeSummary,
@@ -36,6 +37,7 @@ QueryIntentType = Literal[
     "CUSTOMERS_BETWEEN_AMOUNTS",
     "SETTLED_CUSTOMERS",
     "DATE_ACTIVITY",
+    "COMPARE_PERIODS",
     "CUSTOMER_BALANCE",
     "CUSTOMER_TOTAL_CREDIT",
     "CUSTOMER_TOTAL_REPAID",
@@ -72,6 +74,10 @@ class ParsedFinancialQuery:
     focus: Literal["ALL", "CREDIT", "PAYMENT"] = "ALL"
     guidance_topic: Optional[str] = None
     clarification_reason: Optional[str] = None
+    compare_period_1: Optional[str] = None
+    compare_period_2: Optional[str] = None
+    used_context: bool = False
+    resolved_customer_id: Optional[int] = None
 
 
 _QUERY_STARTERS = (
@@ -81,7 +87,11 @@ _QUERY_STARTERS = (
     "how many",
     "how to ",
     "how do i ",
+    "what about ",
+    "how about ",
     "what happens ",
+    "compare ",
+    "when ",
     "which ",
     "what ",
     "show ",
@@ -215,6 +225,81 @@ _QUESTION_ENDINGS = (
 )
 
 
+_PRONOUN_REF_PATTERNS = (
+    re.compile(
+        r"\b(he|him|his|she|her|hers|they|them|their|this customer|that customer|"
+        r"the same customer|same customer|previous customer|selected customer|current customer)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(usne|uska|uski|uske|unhone|unka|unki|unke|unhe|use|wo|woh|vah|is grahak|us grahak|yeh grahak|"
+        r"athanu|atanu|aayana|aame|tanu|vaaru|ee customer|aa customer|ade customer|"
+        r"avar|avan|aval|avanga|intha customer|antha customer|athe customer|"
+        r"avaru|avanu|avalu|ee grahaka|aa grahaka|ade grahaka)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:उसने|उसका|उसकी|उसके|उन्होंने|उनका|उनकी|उन्हें|उसे|वह|इस ग्राहक|उस ग्राहक|"
+        r"అతను|అతని|ఆమె|ఆయన|వారు|ఈ కస్టమర్|ఆ కస్టమర్|"
+        r"அவர்|அவன்|அவள்|அவர்கள்|இந்த வாடிக்கையாளர்|அந்த வாடிக்கையாளர்|"
+        r"ಅವರು|ಅವನು|ಅವಳು|ಈ ಗ್ರಾಹಕ|ಆ ಗ್ರಾಹಕ)"
+    ),
+)
+
+_COMPARE_TRIGGERS = (
+    "compare",
+    "comparison",
+    "versus",
+    " vs ",
+    "which period",
+    "how much more",
+    "percentage difference",
+    "percent difference",
+    "तुलना",
+    "పోలిక",
+    "ஒப்பீடு",
+    "ಹೋಲಿಕೆ",
+)
+
+_AMBIGUOUS_REPEAT_PATTERNS = re.compile(
+    r"^(?:do it again|same amount|add another one|another one|repeat that|repeat|same again|"
+    r"pay him|pay her|credit him|credit her|add credit to him|add credit to her|"
+    r"yes|yeah|yep|okay|ok|sure|confirm|haan|ha|avunu|aama|haudu|no|nahi|vaddu|vendaam|beda|"
+    r"reverse (?:his|her|their|this|that) (?:last )?(?:tx|transaction|entry|credit|payment)|"
+    r"undo (?:his|her|their|this|that) (?:last )?(?:tx|transaction|entry)|"
+    r"phir se karo|dobara karo|same|malli cheyyi|meendum seyyi|matte maadu)[?.!\s]*$",
+    re.IGNORECASE,
+)
+
+_HYPOTHETICAL_OR_QUOTED_RE = re.compile(
+    r"(?:\b(?:what if|suppose|assuming|imagine|if he|if she|if they|if i|agar|okavela|oruvelai|ondavela)\b"
+    r"|अगर|ఒకవేళ|ஒருவேளை|ಒಂದುವೇಳೆ|[\"“”].+[\"“”])",
+    re.IGNORECASE,
+)
+
+
+def has_pronoun_reference(transcript: str) -> bool:
+    """Return True when transcript contains an explicit pronoun or contextual customer reference."""
+    raw = (transcript or "").strip()
+    if not raw:
+        return False
+    return any(p.search(raw) for p in _PRONOUN_REF_PATTERNS)
+
+
+def _looks_like_explicit_mutation_with_date(low: str) -> bool:
+    """Guard explicit commands like 'Record 500 rupees payment from Ramesh today' from date-query hijacking."""
+    if "?" in low or any(low.startswith(p.strip()) for p in _QUERY_STARTERS if p != "?"):
+        return False
+    has_action = bool(
+        re.search(
+            r"\b(add|record|credit|udhaar|udhar|baaki|payment|repayment|paid|gave|give|received|jodo|likho|kattindi|kottaru)\b",
+            low,
+        )
+    )
+    has_amount = bool(re.search(r"\d+", low))
+    return has_action and has_amount
+
+
 def is_explicit_query(transcript: str) -> bool:
     """Return True when the utterance is clearly an enquiry or app-guidance question."""
     raw = (transcript or "").strip()
@@ -225,6 +310,10 @@ def is_explicit_query(transcript: str) -> bool:
         return True
     if any(low.startswith(p.strip()) or f" {p.strip()}" in low for p in _QUERY_STARTERS if p != "?"):
         return True
+    if low.startswith(("and ", "now show ", "also ", "only ", "include settled", "top ")):
+        return True
+    if any(w in low for w in _COMPARE_TRIGGERS):
+        return True
     if any(w in low for w in _COLLECTION_QUERY_WORDS):
         return True
     if any(w in low for w in _HIGHEST_WORDS + _LOWEST_WORDS):
@@ -232,12 +321,21 @@ def is_explicit_query(transcript: str) -> bool:
     stripped_no_q = low.rstrip("?.! ").strip()
     if any(stripped_no_q.endswith(end) for end in _QUESTION_ENDINGS):
         return True
+    if _AMBIGUOUS_REPEAT_PATTERNS.match(raw) or _HYPOTHETICAL_OR_QUOTED_RE.search(raw):
+        return True
+    if has_pronoun_reference(raw) and not re.search(r"\d+", low):
+        return True
     if re.search(
         r"\b(today|yesterday|this week|last week|this month|last month|last \d+ days|"
         r"settled|zero balance|no balance|never paid|no repayment|inactive|archived|"
-        r"total outstanding|total customers|how to)\b",
+        r"total outstanding|total customers|how to|last payment|last credit|last transaction|passbook|history)\b",
         low,
     ):
+        if _looks_like_explicit_mutation_with_date(low) and not re.search(
+            r"\b(settled|zero balance|no balance|never paid|no repayment|inactive|archived|total outstanding|total customers|how to|last payment|last credit|last transaction|passbook|history)\b",
+            low,
+        ):
+            return False
         return True
     return False
 
@@ -379,6 +477,7 @@ _GENERIC_CUSTOMER_QUERY_STOPWORDS = frozenset(
         "total",
         "repaid",
         "paid",
+        "pay",
         "so",
         "far",
         "status",
@@ -398,8 +497,42 @@ _GENERIC_CUSTOMER_QUERY_STOPWORDS = frozenset(
 )
 
 
+_NON_NAME_QUERY_TOKENS = _GENERIC_CUSTOMER_QUERY_STOPWORDS | frozenset(
+    {
+        "he", "him", "his", "she", "her", "hers", "they", "them", "their",
+        "this", "that", "same", "previous", "selected", "current", "did", "does", "do",
+        "when", "where", "who", "which", "why", "and", "or", "about", "in", "on", "at", "to", "from",
+        "compare", "comparison", "with", "versus", "vs", "period", "periods", "had", "has", "have",
+        "higher", "lower", "more", "less", "difference", "percent", "percentage", "instead",
+        "rupees", "rupee", "rupaye", "rupayalu", "rubai", "rupayi", "rs", "inr", "paise",
+        "udhaar", "udhar", "baaki", "baakki", "owed", "collect", "collected", "received", "vasool",
+        "kal", "aaj", "ninna", "netru", "ninne", "days", "day", "next", "top", "only",
+        "above", "below", "between", "settled", "include", "now", "also", "then", "yet",
+        "usne", "uska", "uski", "uske", "unhone", "unka", "unki", "unke", "unhe", "use", "wo", "woh", "vah",
+        "is", "grahak", "us", "yeh", "athanu", "atanu", "aayana", "aame", "tanu", "vaaru", "ee", "aa", "ade",
+        "avar", "avan", "aval", "avanga", "intha", "antha", "athe", "avaru", "avanu", "avalu", "grahaka",
+        "ka", "ki", "ke", "ne", "ko", "se", "gurinchi", "pathi", "bagge", "kanna", "ekkuva", "takkuva",
+        "kitna", "kitne", "entha", "evvalavu", "eshtu", "kab", "epudu", "eppo", "yaavaga", "aakhri", "baar",
+        "diye", "diya", "ichada", "koduthaar", "kottaru", "unnadu", "vaithullaar", "ulisikondiddare",
+        "cheppu", "chupinchu", "batao", "dikhao", "torisi", "kaattu", "kya", "hai", "hain", "tha", "the",
+        "aachu", "chesadu", "chesanu", "sangrahiside", "hana", "panam", "kadaisiya", "koneya", "sala",
+        "उसने", "उसका", "उसकी", "उसके", "उन्होंने", "उनका", "उनकी", "उन्हें", "उसे", "वह", "इस", "उस", "ग्राहक",
+        "कितना", "कितने", "कब", "क्या", "है", "बकाया", "रुपये", "दिए", "बताओ", "कल", "आज",
+        "అతను", "అతని", "ఆమె", "ఆయన", "వారు", "ఈ", "ఆ", "కస్టమర్", "ఎంత", "బాకీ", "నిన్న", "ఈరోజు",
+        "அவர்", "அவன்", "அவள்", "அவர்கள்", "இந்த", "அந்த", "வாடிக்கையாளர்", "எவ்வளவு", "பாக்கி", "நேற்று", "இன்று",
+        "ಅವರು", "ಅವನು", "ಅವಳು", "ಈ", "ಆ", "ಗ್ರಾಹಕ", "ಎಷ್ಟು", "ಬಾಕಿ", "ನಿನ್ನೆ", "ಇಂದು",
+    }
+)
+
+
 def _uses_contextual_customer_reference(low: str) -> bool:
-    return any(ref in low for ref in _CONTEXTUAL_CUSTOMER_REFS)
+    return has_pronoun_reference(low)
+
+
+def _has_unmatched_customer_name(raw: str) -> bool:
+    """True if utterance contains a non-stopword token that could be an unknown customer name."""
+    tokens = re.findall(r"[A-Za-z\u0900-\u0d7f]+", raw.casefold())
+    return any(tok not in _NON_NAME_QUERY_TOKENS for tok in tokens)
 
 
 def _is_generic_selected_customer_query(low: str) -> bool:
@@ -411,9 +544,13 @@ def _is_generic_selected_customer_query(low: str) -> bool:
 
 
 def _match_customer_in_text(
-    transcript: str, customer_rows: list[dict], selected_customer_id: Optional[int]
-) -> tuple[Optional[int], Optional[str], list[dict]]:
-    """Match a customer from transcript; only fall back to selected_customer_id when omitted or contextual."""
+    transcript: str,
+    customer_rows: list[dict],
+    selected_customer_id: Optional[int],
+    *,
+    context_customer_id: Optional[int] = None,
+) -> tuple[Optional[int], Optional[str], list[dict], bool]:
+    """Match customer from transcript; return (id, name, matches, used_context)."""
     norm_text = normalize_name(transcript)
     low = transcript.casefold()
     exact_matches: list[dict] = []
@@ -428,17 +565,111 @@ def _match_customer_in_text(
         ):
             exact_matches.append(c)
     if len(exact_matches) == 1:
-        return int(exact_matches[0]["id"]), str(exact_matches[0]["name"]), exact_matches
+        return int(exact_matches[0]["id"]), str(exact_matches[0]["name"]), exact_matches, False
     if len(exact_matches) > 1:
-        return None, None, exact_matches
+        return None, None, exact_matches, False
+
+    # Never fall back to context or selected customer if an explicit unknown name is present
+    if _has_unmatched_customer_name(transcript):
+        return None, None, [], False
+
+    if has_pronoun_reference(transcript) and context_customer_id is not None:
+        ctx_cust = next((c for c in customer_rows if int(c["id"]) == context_customer_id), None)
+        if ctx_cust is not None:
+            return int(ctx_cust["id"]), str(ctx_cust["name"]), [ctx_cust], True
 
     if selected_customer_id is not None and (
         _uses_contextual_customer_reference(low) or _is_generic_selected_customer_query(low)
     ):
         sel = next((c for c in customer_rows if int(c["id"]) == selected_customer_id), None)
         if sel is not None:
-            return int(sel["id"]), str(sel["name"]), [sel]
-    return None, None, []
+            return int(sel["id"]), str(sel["name"]), [sel], False
+    return None, None, [], False
+
+
+def _extract_comparison_periods(low: str, context_period: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """Extract two compatible periods for deterministic financial comparison."""
+    found: list[str] = []
+    checks = (
+        ("TODAY", ("today", "aaj", "आज", "eeroju", "eroju", "ఈరోజు", "indru", "இன்று", "indu", "ಇಂದು")),
+        ("YESTERDAY", ("yesterday", "kal ", "कल", "ninna", "నిన్న", "netru", "நேற்று", "ninne", "ನಿನ್ನೆ")),
+        ("THIS_WEEK", ("this week", "is hafte", "इस हफ्ते", "ee vaaram")),
+        ("LAST_WEEK", ("last week", "pichle hafte", "पिछले हफ्ते", "gatha vaaram")),
+        ("THIS_MONTH", ("this month", "is mahine", "इस महीने", "ee nela")),
+        ("LAST_MONTH", ("last month", "pichle mahine", "पिछले महीने", "gatha nela")),
+    )
+    positions: list[tuple[int, str]] = []
+    for p_code, keys in checks:
+        for k in keys:
+            idx = low.find(k)
+            if idx >= 0:
+                positions.append((idx, p_code))
+                break
+    positions.sort(key=lambda x: x[0])
+    for _, p_code in positions:
+        if p_code not in found:
+            found.append(p_code)
+    if len(found) >= 2:
+        return found[0], found[1]
+    if len(found) == 1 and context_period and context_period != found[0] and context_period in {
+        "TODAY", "YESTERDAY", "THIS_WEEK", "LAST_WEEK", "THIS_MONTH", "LAST_MONTH"
+    }:
+        return context_period, found[0]
+    if any(k in low for k in ("which period", "how much more", "percentage difference", "percent difference")):
+        if context_period == "THIS_WEEK":
+            return "THIS_WEEK", "LAST_WEEK"
+        if context_period == "THIS_MONTH":
+            return "THIS_MONTH", "LAST_MONTH"
+        return "TODAY", "YESTERDAY"
+    return None, None
+
+
+def _is_short_follow_up(low: str) -> bool:
+    return bool(
+        re.match(r"^(?:what about|how about|and|now show|now|what of)\b", low)
+        or re.search(r"\b(?:ka|ki|gurinchi|pathi|bagge)\s*[?.!]*$", low)
+    )
+
+
+def resolve_contextual_mutation(
+    transcript: str,
+    customer_rows: list[dict],
+    context: Optional[VerifiedConversationContext],
+) -> tuple[Optional[dict], Optional[str]]:
+    """If utterance is a pronoun-based credit/payment command, return (resolved_customer_row, error_reason).
+
+    Rejects ambiguous repeats ('Do it again', 'Same amount', 'Pay him') and contextual reversals.
+    """
+    raw = (transcript or "").strip()
+    low = raw.casefold()
+    if _AMBIGUOUS_REPEAT_PATTERNS.match(raw):
+        return None, "ambiguous_mutation"
+    if any(w in low for w in ("reverse", "undo", "cancel last")) and has_pronoun_reference(raw):
+        return None, "contextual_reversal_not_supported"
+    if not has_pronoun_reference(raw):
+        return None, None
+    if _has_unmatched_customer_name(raw):
+        return None, "unknown_customer"
+    if context is None or context.customer_id is None:
+        return None, "missing_customer_context"
+    cust = next((c for c in customer_rows if int(c["id"]) == context.customer_id), None)
+    if cust is None:
+        return None, "missing_customer_context"
+    amounts, has_malformed = _extract_amounts_paise(raw)
+    if has_malformed or not amounts or amounts[0] <= 0:
+        return None, "missing_amount"
+    return cust, None
+
+
+def _replace_word_numbers(low: str) -> str:
+    word_nums = {
+        "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+        "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    }
+    out = low
+    for w, d in word_nums.items():
+        out = re.sub(rf"\b{w}\b", d, out)
+    return out
 
 
 def classify_financial_query(
@@ -446,15 +677,25 @@ def classify_financial_query(
     language: str,
     customer_rows: list[dict],
     selected_customer_id: Optional[int] = None,
+    *,
+    context: Optional[VerifiedConversationContext] = None,
+    context_expired: bool = False,
 ) -> ParsedFinancialQuery:
-    """Deterministically classify a financial enquiry or guidance question."""
+    """Deterministically classify a financial enquiry or guidance question with optional context."""
     lang = normalize_speech_language(language)
     raw = (transcript or "").strip()
-    low = raw.casefold()
+    low = _replace_word_numbers(raw.casefold())
 
     # Reject raw SQL / injection-like input cleanly
     if re.search(r"(;\s*(?:drop|delete|insert|update|select)|--|/\*|\bunion\s+select\b)", low):
         return ParsedFinancialQuery(intent="UNSUPPORTED_QUERY", language=lang)
+
+    if _AMBIGUOUS_REPEAT_PATTERNS.match(raw) or _HYPOTHETICAL_OR_QUOTED_RE.search(raw):
+        return ParsedFinancialQuery(
+            intent="CLARIFICATION_NEEDED",
+            language=lang,
+            clarification_reason="ambiguous_question_or_command",
+        )
 
     # F. Application guidance
     if any(k in low for k in ("how to", "how do i", "what happens", "kaise ", "कैसे", "ela ", "eppadi", "hege")):
@@ -477,13 +718,36 @@ def classify_financial_query(
 
     period, n_days, s_date, e_date = _detect_period(low)
 
+    # Period comparison queries (deterministic backend calculation)
+    if any(k in low for k in _COMPARE_TRIGGERS):
+        p1, p2 = _extract_comparison_periods(low, context.last_period if context else None)
+        if p1 and p2 and p1 != p2:
+            focus: Literal["ALL", "CREDIT", "PAYMENT"] = "PAYMENT"
+            if any(w in low for w in ("credit", "udhaar", "udhar", "baaki", "gave", "lent")):
+                focus = "CREDIT"
+            elif context and context.last_focus in ("PAYMENT", "CREDIT"):
+                focus = context.last_focus  # type: ignore[assignment]
+            return ParsedFinancialQuery(
+                intent="COMPARE_PERIODS",
+                language=lang,
+                compare_period_1=p1,
+                compare_period_2=p2,
+                focus=focus,
+                used_context=bool(context and (p1 == context.last_period or p2 == context.last_period)),
+            )
+        return ParsedFinancialQuery(
+            intent="CLARIFICATION_NEEDED",
+            language=lang,
+            clarification_reason="invalid_comparison_periods",
+        )
+
     # Check explicit "Did Ramesh pay 500?" or 5-language verification questions -> clarification
     stripped_no_q = low.rstrip("?.! ").strip()
     is_yes_no_question = bool(re.match(r"^(?:did|kya|क्या)\b", low)) or any(
         stripped_no_q.endswith(end) for end in _QUESTION_ENDINGS
     )
     if is_yes_no_question and not any(
-        w in low for w in ("how much", "kitna", "entha", "evvalavu", "eshtu")
+        w in low for w in ("how much", "kitna", "entha", "evvalavu", "eshtu", "when", "kab", "epudu", "eppo", "yaavaga")
     ):
         return ParsedFinancialQuery(
             intent="CLARIFICATION_NEEDED",
@@ -491,14 +755,25 @@ def classify_financial_query(
             clarification_reason="ambiguous_question_or_command",
         )
 
-    cust_id, cust_name, cust_matches = _match_customer_in_text(
-        raw, customer_rows, selected_customer_id
+    cust_id, cust_name, cust_matches, used_cust_ctx = _match_customer_in_text(
+        raw,
+        customer_rows,
+        selected_customer_id,
+        context_customer_id=context.customer_id if context else None,
     )
     if len(cust_matches) > 1:
         return ParsedFinancialQuery(
             intent="CLARIFICATION_NEEDED",
             language=lang,
             clarification_reason="ambiguous_customer",
+        )
+
+    # If user used a pronoun/contextual reference and context expired or was missing -> clarify
+    if cust_id is None and has_pronoun_reference(raw) and not _has_unmatched_customer_name(raw):
+        return ParsedFinancialQuery(
+            intent="CLARIFICATION_NEEDED",
+            language=lang,
+            clarification_reason="context_expired" if context_expired else "unknown_customer",
         )
 
     # E. Inactivity / never repaid / recent repayers
@@ -590,6 +865,7 @@ def classify_financial_query(
             intent="TOP_DEBTORS",
             language=lang,
             limit=max(1, min(10, int(m_top.group(1)))),
+            used_context=bool(context and "instead" in low),
         )
     if any(w in low for w in _LOWEST_WORDS):
         return ParsedFinancialQuery(intent="LOWEST_POSITIVE_DUE", language=lang, limit=1)
@@ -598,42 +874,152 @@ def classify_financial_query(
 
     # D. Individual customer enquiries (when customer matched)
     if cust_id is not None:
+        m_hist_lim = re.search(r"\blast\s+(\d{1,2})\s+transactions?\b", low)
+        hist_lim = max(1, min(20, int(m_hist_lim.group(1)))) if m_hist_lim else 10
         if period is not None:
             return ParsedFinancialQuery(
                 intent="CUSTOMER_DATE_RANGE_TX",
                 language=lang,
                 customer_query=cust_name,
+                resolved_customer_id=cust_id,
                 period=period,
                 n_days=n_days,
                 start_date=s_date,
                 end_date=e_date,
-                limit=10,
+                limit=hist_lim,
+                used_context=used_cust_ctx,
             )
         if any(k in low for k in ("last credit", "latest credit", "recent credit")):
-            return ParsedFinancialQuery(intent="CUSTOMER_LAST_CREDIT", language=lang, customer_query=cust_name)
-        if any(k in low for k in ("last payment", "last repayment", "latest payment", "latest repayment")):
-            return ParsedFinancialQuery(intent="CUSTOMER_LAST_PAYMENT", language=lang, customer_query=cust_name)
+            return ParsedFinancialQuery(
+                intent="CUSTOMER_LAST_CREDIT",
+                language=lang,
+                customer_query=cust_name,
+                resolved_customer_id=cust_id,
+                used_context=used_cust_ctx,
+            )
+        if any(
+            k in low
+            for k in (
+                "last payment", "last repayment", "latest payment", "latest repayment",
+                "last pay", "aakhri baar", "eppudu chesadu", "kadaisiya", "koneya sala",
+            )
+        ):
+            return ParsedFinancialQuery(
+                intent="CUSTOMER_LAST_PAYMENT",
+                language=lang,
+                customer_query=cust_name,
+                resolved_customer_id=cust_id,
+                used_context=used_cust_ctx,
+            )
         if any(k in low for k in ("last transaction", "latest transaction")):
-            return ParsedFinancialQuery(intent="CUSTOMER_LAST_TX", language=lang, customer_query=cust_name)
+            return ParsedFinancialQuery(
+                intent="CUSTOMER_LAST_TX",
+                language=lang,
+                customer_query=cust_name,
+                resolved_customer_id=cust_id,
+                used_context=used_cust_ctx,
+            )
         if any(k in low for k in ("how many transactions", "transaction count")):
-            return ParsedFinancialQuery(intent="CUSTOMER_TX_COUNT", language=lang, customer_query=cust_name)
+            return ParsedFinancialQuery(
+                intent="CUSTOMER_TX_COUNT",
+                language=lang,
+                customer_query=cust_name,
+                resolved_customer_id=cust_id,
+                used_context=used_cust_ctx,
+            )
         if any(k in low for k in ("status", "archived", "active")):
-            return ParsedFinancialQuery(intent="CUSTOMER_STATUS", language=lang, customer_query=cust_name)
+            return ParsedFinancialQuery(
+                intent="CUSTOMER_STATUS",
+                language=lang,
+                customer_query=cust_name,
+                resolved_customer_id=cust_id,
+                used_context=used_cust_ctx,
+            )
         if any(k in low for k in ("total credit", "did i give", "credit did i give")):
-            return ParsedFinancialQuery(intent="CUSTOMER_TOTAL_CREDIT", language=lang, customer_query=cust_name)
-        if any(k in low for k in ("total repaid", "total payment", "paid so far", "how much did .* pay")):
-            return ParsedFinancialQuery(intent="CUSTOMER_TOTAL_REPAID", language=lang, customer_query=cust_name)
+            return ParsedFinancialQuery(
+                intent="CUSTOMER_TOTAL_CREDIT",
+                language=lang,
+                customer_query=cust_name,
+                resolved_customer_id=cust_id,
+                used_context=used_cust_ctx,
+            )
+        if any(k in low for k in ("total repaid", "total payment", "paid so far")) or re.search(
+            r"how much did .* pay", low
+        ):
+            return ParsedFinancialQuery(
+                intent="CUSTOMER_TOTAL_REPAID",
+                language=lang,
+                customer_query=cust_name,
+                resolved_customer_id=cust_id,
+                used_context=used_cust_ctx,
+            )
         if any(k in low for k in ("history", "transactions", "passbook", "statement")):
-            return ParsedFinancialQuery(intent="CUSTOMER_HISTORY", language=lang, customer_query=cust_name, limit=10)
-        return ParsedFinancialQuery(intent="CUSTOMER_BALANCE", language=lang, customer_query=cust_name)
+            return ParsedFinancialQuery(
+                intent="CUSTOMER_HISTORY",
+                language=lang,
+                customer_query=cust_name,
+                resolved_customer_id=cust_id,
+                limit=hist_lim,
+                used_context=used_cust_ctx,
+            )
+        # Explicit customer override follow-up ("What about Suresh?", "Now show Lakshmi's") -> reuse metric!
+        if (
+            not used_cust_ctx
+            and context is not None
+            and context.last_intent
+            in {
+                "CUSTOMER_BALANCE",
+                "CUSTOMER_LAST_PAYMENT",
+                "CUSTOMER_LAST_CREDIT",
+                "CUSTOMER_LAST_TX",
+                "CUSTOMER_HISTORY",
+                "CUSTOMER_TX_COUNT",
+                "CUSTOMER_TOTAL_CREDIT",
+                "CUSTOMER_TOTAL_REPAID",
+                "CUSTOMER_STATUS",
+            }
+            and (_is_short_follow_up(low) or len(raw.split()) <= 4)
+        ):
+            return ParsedFinancialQuery(
+                intent=context.last_intent,  # type: ignore[arg-type]
+                language=lang,
+                customer_query=cust_name,
+                resolved_customer_id=cust_id,
+                limit=context.last_limit,
+                used_context=True,
+            )
+        return ParsedFinancialQuery(
+            intent="CUSTOMER_BALANCE",
+            language=lang,
+            customer_query=cust_name,
+            resolved_customer_id=cust_id,
+            used_context=used_cust_ctx,
+        )
 
-    # C. Date-based activity (shop-wide)
+    # C. Date-based activity (shop-wide) + Date continuity from context
     if period is not None:
-        focus: Literal["ALL", "CREDIT", "PAYMENT"] = "ALL"
+        focus_val: Literal["ALL", "CREDIT", "PAYMENT"] = "ALL"
+        used_date_ctx = False
         if any(w in low for w in _COLLECTION_QUERY_WORDS + ("repayment", "payment", "paid")):
-            focus = "PAYMENT"
+            focus_val = "PAYMENT"
         elif any(w in low for w in ("credit", "udhaar", "udhar", "baaki", "gave", "lent")):
-            focus = "CREDIT"
+            focus_val = "CREDIT"
+        elif context is not None and _is_short_follow_up(low):
+            if context.last_intent == "DATE_ACTIVITY" and context.last_focus in ("ALL", "CREDIT", "PAYMENT"):
+                focus_val = context.last_focus  # type: ignore[assignment]
+                used_date_ctx = True
+            elif context.last_intent in ("APP_GUIDANCE", "CUSTOMER_COUNTS", "SETTLED_CUSTOMERS"):
+                return ParsedFinancialQuery(
+                    intent="CLARIFICATION_NEEDED",
+                    language=lang,
+                    clarification_reason="incompatible_followup",
+                )
+        elif context_expired and _is_short_follow_up(low):
+            return ParsedFinancialQuery(
+                intent="CLARIFICATION_NEEDED",
+                language=lang,
+                clarification_reason="context_expired",
+            )
         return ParsedFinancialQuery(
             intent="DATE_ACTIVITY",
             language=lang,
@@ -641,7 +1027,8 @@ def classify_financial_query(
             n_days=n_days,
             start_date=s_date,
             end_date=e_date,
-            focus=focus,
+            focus=focus_val,
+            used_context=used_date_ctx,
         )
 
     # A. Shop overview & counts
@@ -652,7 +1039,7 @@ def classify_financial_query(
     if any(k in low for k in ("total outstanding", "total due", "total pending", "how much is owed", "kitna baaki")):
         return ParsedFinancialQuery(intent="TOTAL_OUTSTANDING", language=lang)
 
-    if any(
+    if _is_short_follow_up(low) or any(
         w in low
         for w in (
             "balance",
@@ -745,6 +1132,121 @@ def _localized_amount_reply(label_map: dict[str, str], lang: str, paise: int) ->
     text = label_map.get(lang, label_map["en-IN"]).format(amount=amt_disp)
     spoken = label_map.get(lang, label_map["en-IN"]).format(amount=amt_spoken).replace("₹", "")
     return text, spoken
+
+
+def localize_period_label(label: str, lang: str) -> str:
+    """Return a localized period label for display and spoken replies."""
+    l = normalize_speech_language(lang)
+    mapping = {
+        "Today": {
+            "en-IN": "Today",
+            "hi-IN": "आज",
+            "te-IN": "ఈరోజు",
+            "ta-IN": "இன்று",
+            "kn-IN": "ಇಂದು",
+        },
+        "Yesterday": {
+            "en-IN": "Yesterday",
+            "hi-IN": "कल",
+            "te-IN": "నిన్న",
+            "ta-IN": "நேற்று",
+            "kn-IN": "ನಿನ್ನೆ",
+        },
+        "This Week": {
+            "en-IN": "This Week",
+            "hi-IN": "इस सप्ताह",
+            "te-IN": "ఈ వారం",
+            "ta-IN": "இந்த வாரம்",
+            "kn-IN": "ಈ ವಾರ",
+        },
+        "Last Week": {
+            "en-IN": "Last Week",
+            "hi-IN": "पिछला सप्ताह",
+            "te-IN": "గత వారం",
+            "ta-IN": "கடந்த வாரம்",
+            "kn-IN": "ಕಳೆದ ವಾರ",
+        },
+        "This Month": {
+            "en-IN": "This Month",
+            "hi-IN": "इस महीने",
+            "te-IN": "ఈ నెల",
+            "ta-IN": "இந்த மாதம்",
+            "kn-IN": "ಈ ತಿಂಗಳು",
+        },
+        "Last Month": {
+            "en-IN": "Last Month",
+            "hi-IN": "पिछला महीना",
+            "te-IN": "గత నెల",
+            "ta-IN": "கடந்த மாதம்",
+            "kn-IN": "ಕಳೆದ ತಿಂಗಳು",
+        },
+    }
+    return mapping.get(label, {}).get(l, label)
+
+
+def build_clarification_result(lang: str, reason: str) -> R3StructuredQueryResult:
+    """Return a localized clarification response without any executable confirmation token."""
+    l = normalize_speech_language(lang)
+    msgs: dict[str, dict[str, str]] = {
+        "context_expired": {
+            "en-IN": "Your previous customer context has expired. Please name the customer again.",
+            "hi-IN": "आपका पिछला ग्राहक संदर्भ समाप्त हो गया है। कृपया ग्राहक का नाम फिर से बताएं।",
+            "te-IN": "మీ మునుపటి కస్టమర్ సందర్భం గడువు ముగిసింది. దయచేసి కస్టమర్ పేరు మళ్ళీ చెప్పండి.",
+            "ta-IN": "முந்தைய வாடிக்கையாளர் சூழல் காலாவதியானது. தயவுசெய்து வாடிக்கையாளர் பெயரை மீண்டும் கூறவும்.",
+            "kn-IN": "ನಿಮ್ಮ ಹಿಂದಿನ ಗ್ರಾಹಕರ ಸಂದರ್ಭ ಅವಧಿ ಮುಗಿದಿದೆ. ದಯವಿಟ್ಟು ಗ್ರಾಹಕರ ಹೆಸರನ್ನು ಮತ್ತೆ ಹೇಳಿ.",
+        },
+        "unknown_customer": {
+            "en-IN": "Please specify which customer you mean.",
+            "hi-IN": "कृपया स्पष्ट करें कि आप किस ग्राहक के बारे में पूछ रहे हैं।",
+            "te-IN": "దయచేసి మీరు ఏ కస్టమర్ గురించి అడుగుతున్నారో చెప్పండి.",
+            "ta-IN": "நீங்கள் எந்த வாடிக்கையாளரைப் பற்றி கேட்கிறீர்கள் என்பதைத் தெரிவிக்கவும்.",
+            "kn-IN": "ನೀವು ಯಾವ ಗ್ರಾಹಕರ ಬಗ್ಗೆ ಕೇಳುತ್ತಿದ್ದೀರಿ ಎಂದು ದಯವಿಟ್ಟು ಸ್ಪಷ್ಟಪಡಿಸಿ.",
+        },
+        "ambiguous_customer": {
+            "en-IN": "Multiple customers match that name. Please specify the full customer name.",
+            "hi-IN": "इस नाम के कई ग्राहक मिले हैं। कृपया पूरा नाम बताएं।",
+            "te-IN": "ఈ పేరుతో ఒకటి కంటే ఎక్కువ మంది కస్టమర్లు ఉన్నారు. దయచేసి పూర్తి పేరు చెప్పండి.",
+            "ta-IN": "இந்த பெயரில் பல வாடிக்கையாளர்கள் உள்ளனர். முழு பெயரைக் கூறவும்.",
+            "kn-IN": "ಈ ಹೆಸರಿನಲ್ಲಿ ಹಲವು ಗ್ರಾಹಕರು ಇದ್ದಾರೆ. ದಯವಿಟ್ಟು ಪೂರ್ಣ ಹೆಸರನ್ನು ಹೇಳಿ.",
+        },
+        "tied_top_customer": {
+            "en-IN": "Multiple customers share the top balance. Please name the customer you want to check.",
+            "hi-IN": "कई ग्राहकों का बकाया बराबर है। कृपया ग्राहक का नाम बताएं।",
+            "te-IN": "అత్యధిక బాకీలో ఒకరి కంటే ఎక్కువ మంది ఉన్నారు. దయచేసి కస్టమర్ పేరు చెప్పండి.",
+            "ta-IN": "அதிக பாக்கியில் பல வாடிக்கையாளர்கள் உள்ளனர். வாடிக்கையாளர் பெயரைக் கூறவும்.",
+            "kn-IN": "ಅತಿ ಹೆಚ್ಚು ಬಾಕಿಯಲ್ಲಿ ಹಲವು ಗ್ರಾಹಕರು ಸಮನಾಗಿದ್ದಾರೆ. ದಯವಿಟ್ಟು ಗ್ರಾಹಕರ ಹೆಸರು ಹೇಳಿ.",
+        },
+        "invalid_amount": {
+            "en-IN": "Please enter or speak a valid positive amount in rupees.",
+            "hi-IN": "कृपया रुपये में एक सही सकारात्मक राशि बताएं।",
+            "te-IN": "దయచేసి రూపాయలలో సరైన మొత్తాన్ని చెప్పండి.",
+            "ta-IN": "தயவுசெய்து ரூபாயில் சரியான தொகையைக் கூறவும்.",
+            "kn-IN": "ದಯವಿಟ್ಟು ರೂಪಾಯಿಗಳಲ್ಲಿ ಸರಿಯಾದ ಮೊತ್ತವನ್ನು ಹೇಳಿ.",
+        },
+        "ambiguous_question_or_command": {
+            "en-IN": "Please confirm whether you want to check a balance or record a specific amount.",
+            "hi-IN": "कृपया स्पष्ट करें कि आप बकाया देखना चाहते हैं या कोई राशि दर्ज करना चाहते हैं।",
+            "te-IN": "మీరు బాకీ చూడాలనుకుంటున్నారా లేదా కొత్త ఎంట్రీ నమోదు చేయాలనుకుంటున్నారా స్పష్టం చేయండి.",
+            "ta-IN": "நீங்கள் பாக்கியை பார்க்க விரும்புகிறீர்களா அல்லது புதிய பதிவை சேர்க்க விரும்புகிறீர்களா என்பதைத் தெரிவிக்கவும்.",
+            "kn-IN": "ನೀವು ಬಾಕಿ ಪರಿಶೀಲಿಸಲು ಬಯಸುತ್ತೀರಾ ಅಥವಾ ಹೊಸ ಮೊತ್ತವನ್ನು ದಾಖಲಿಸಲು ಬಯಸುತ್ತೀರಾ ಎಂದು ಸ್ಪಷ್ಟಪಡಿಸಿ.",
+        },
+    }
+    text = msgs.get(reason, msgs["unknown_customer"]).get(l, msgs["unknown_customer"]["en-IN"])
+    headlines = {
+        "en-IN": "Clarification Needed",
+        "hi-IN": "स्पष्टीकरण आवश्यक",
+        "te-IN": "స్పష్టత అవసరం",
+        "ta-IN": "விளக்கம் தேவை",
+        "kn-IN": "ಸ್ಪಷ್ಟೀಕರಣ ಅಗತ್ಯವಿದೆ",
+    }
+    return R3StructuredQueryResult(
+        query_intent="CLARIFICATION_NEEDED",
+        result_kind="clarification",
+        headline=headlines.get(l, headlines["en-IN"]),
+        text_reply=text,
+        spoken_reply=text,
+        applied_filters={"reason": reason, "language": l},
+    )
 
 
 def build_guidance_result(lang: str, topic: str) -> R3StructuredQueryResult:

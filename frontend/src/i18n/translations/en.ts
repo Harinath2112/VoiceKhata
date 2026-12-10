@@ -292,6 +292,12 @@ export const en: TranslationDictionary = {
     netCredit: 'Net Credit',
     netRepaid: 'Net Collected',
     totalMatchesLabel: 'Showing {shown} of {total}',
+    contextCustomerLabel: 'Current context: {name}',
+    clearConversation: 'Clear Conversation',
+    contextExpiredNotice: 'Previous conversation context expired. Please name the customer again.',
+    usedContextBadge: 'Used previous context',
+    comparisonDifference: 'Difference',
+    followUpSectionTitle: 'Follow-up suggestions',
   },
   reminders: {
     title: 'Payment Reminders',
