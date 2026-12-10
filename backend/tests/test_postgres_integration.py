@@ -757,7 +757,7 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
 
         # Phase 14 PostgreSQL checks: dedicated customer fixture, settings, idempotency,
         # SKIP LOCKED concurrent claiming, stale claim fencing, consent & balance revalidation
-        from datetime import timedelta
+        from datetime import datetime, timedelta, timezone
         from backend.db.models import ReminderDeliveryLog
         from backend.modules.r3_reminders.engine import MonthlyReminderEngine
 
