@@ -884,8 +884,15 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         )
         assert client_a.patch(f"/api/r3/customers/{rem_cid}/consents", headers=headers_a, json={"whatsapp_opted_in": False}).status_code == 200
         oct_claims = e_oct.claim_due_logs(limit=10, shop_id=shop_a)
-        assert len(oct_claims) == 1
-        assert e_oct.process_claimed_log(log_id=oct_claims[0][0], claim_token=oct_claims[0][1]) == "CANCELLED"
+        assert len(oct_claims) == 0
+        with factory() as s:
+            oct_log = s.scalar(
+                select(ReminderDeliveryLog).where(
+                    ReminderDeliveryLog.shop_id == shop_a,
+                    ReminderDeliveryLog.billing_period == "2026-10",
+                )
+            )
+            assert oct_log is not None and oct_log.status == "CANCELLED"
 
         assert (
             client_a.patch(

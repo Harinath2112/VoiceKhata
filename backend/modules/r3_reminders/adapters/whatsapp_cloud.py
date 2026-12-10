@@ -58,11 +58,11 @@ class MetaWhatsAppCloudAdapter:
         }
 
     def send(self, req: ProviderSendRequest) -> ProviderSendResult:
+        mode = (req.execution_mode or "").strip().upper()
         gate = check_adapter_safety_gate(
             provider_name=self.provider_name,
-            execution_mode=req.execution_mode,
+            execution_mode=mode,
             live_enabled=req.live_enabled,
-            has_mock_transport=isinstance(self._transport, httpx.MockTransport),
             transport=self._transport,
         )
         if gate is not None:
@@ -126,7 +126,7 @@ class MetaWhatsAppCloudAdapter:
                     ambiguous_timeout=True,
                 )
             return ProviderSendResult(
-                outcome="TEST_COMPLETED" if req.execution_mode == "TEST" else "ACCEPTED",
+                outcome="TEST_COMPLETED" if mode == "TEST" else "ACCEPTED",
                 provider_name=self.provider_name,
                 provider_message_id=msg_id,
                 http_status=resp.status_code,

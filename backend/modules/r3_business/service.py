@@ -1025,9 +1025,20 @@ class R3BusinessService:
                             c_row.consent_recipient_phone = ""
                             c_row.actor_user_id = ctx.user_id
                             c_row.updated_at = now
-                        pending_logs = []
-                        for pl in pending_logs:
+                        pl_stmt = select(ReminderDeliveryLog).where(
+                            ReminderDeliveryLog.shop_id == ctx.shop_id,
+                            ReminderDeliveryLog.customer_id == customer.id,
+                            ReminderDeliveryLog.status.in_(("PENDING", "RETRY_PENDING")),
+                        )
+                        if dialect_name == "postgresql":
+                            pl_stmt = pl_stmt.with_for_update()
+                        for pl in session.scalars(pl_stmt).all():
                             pl.status = "CANCELLED"
+                            pl.eligibility_reason = "PHONE_CHANGED_AFTER_CONSENT"
+                            pl.claim_token = None
+                            pl.lease_expires_at = None
+                            pl.completed_at = now
+                            pl.updated_at = now
                             pl.eligibility_reason = "PHONE_CHANGED_AFTER_CONSENT"
                             pl.claim_token = None
                             pl.lease_expires_at = None
@@ -1265,7 +1276,21 @@ class R3BusinessService:
                         row.revoked_at = now
                     row.updated_at = now
                 if not opted:
-                    pass
+                    pl_stmt = select(ReminderDeliveryLog).where(
+                        ReminderDeliveryLog.shop_id == ctx.shop_id,
+                        ReminderDeliveryLog.customer_id == customer.id,
+                        ReminderDeliveryLog.channel == channel,
+                        ReminderDeliveryLog.status.in_(("PENDING", "RETRY_PENDING")),
+                    )
+                    if dialect_name == "postgresql":
+                        pl_stmt = pl_stmt.with_for_update()
+                    for pl in session.scalars(pl_stmt).all():
+                        pl.status = "CANCELLED"
+                        pl.eligibility_reason = "CONSENT_WITHDRAWN"
+                        pl.claim_token = None
+                        pl.lease_expires_at = None
+                        pl.completed_at = now
+                        pl.updated_at = now
 
             if updates:
                 self._log_audit(
@@ -3549,6 +3574,11 @@ class R3BusinessService:
             )
             if log_row is None:
                 raise R3BusinessError("Reminder log not found in this shop.", status_code=404)
+            if log_row.delivery_namespace != SIMULATION_NAMESPACE:
+                raise R3BusinessError(
+                    "Simulation retry endpoint cannot process TEST or LIVE records.",
+                    status_code=400,
+                )
             if log_row.status in ("SIMULATED", "TEST_COMPLETED", "PROVIDER_ACCEPTED", "SENT", "DELIVERED", "READ"):
                 raise R3BusinessError("Completed reminders cannot be retried.", status_code=400)
             if log_row.status == "DELIVERY_UNKNOWN":

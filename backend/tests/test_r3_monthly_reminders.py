@@ -294,9 +294,18 @@ def test_p14_eligibility_consent_revalidation_retries_leases_and_rbac(tmp_path: 
         later = sched_now + timedelta(minutes=2)
         rem_engine_2 = MonthlyReminderEngine(sf, now_fn=lambda: later)
         tick2 = rem_engine_2.run_scheduler_tick(batch_limit=20)
-        # Suresh SMS -> SKIPPED (settled); Ramesh SMS -> CANCELLED (consent revoked/changed)
+        # Suresh SMS -> SKIPPED (settled); Ramesh SMS -> already CANCELLED on phone change
         assert tick2.logs_skipped == 1
-        assert tick2.logs_cancelled == 1
+        with sf() as s:
+            ramesh_sms = (
+                s.query(ReminderDeliveryLog)
+                .filter(
+                    ReminderDeliveryLog.customer_id == c_both["id"],
+                    ReminderDeliveryLog.channel == "SMS",
+                )
+                .one()
+            )
+            assert ramesh_sms.status == "CANCELLED"
 
         # Verify CLI entry point runs cleanly on an isolated DB
         cli_db = tmp_path / "cli_p14.db"
@@ -458,13 +467,13 @@ def test_p14_preflight_fencing_regrant_balance_revalidation_and_migration(tmp_pa
         client.patch(f"/api/r3/customers/{c2['id']}/consents", headers=headers_a, json={"sms_opted_in": False})
         client.patch(f"/api/r3/customers/{c2['id']}/consents", headers=headers_a, json={"sms_opted_in": True, "expected_phone": "9876503002"})
 
-        # Worker 1 claims both, then stalls past lease
+        # Worker 1 claims remaining eligible log (c2 was already CANCELLED on withdrawal), then stalls past lease
         claims1 = e1.claim_due_logs(limit=10, shop_id=shop_a, lease_seconds=30)
-        assert len(claims1) == 2
+        assert len(claims1) == 1
         t1 = t0 + timedelta(seconds=60)
         e2 = MonthlyReminderEngine(sf, now_fn=lambda: t1)
         claims2 = e2.claim_due_logs(limit=10, shop_id=shop_a, lease_seconds=30)
-        assert len(claims2) == 2
+        assert len(claims2) == 1
 
         for lid, tok2 in claims2:
             e2.process_claimed_log(log_id=lid, claim_token=tok2)
@@ -478,7 +487,7 @@ def test_p14_preflight_fencing_regrant_balance_revalidation_and_migration(tmp_pa
             assert l1.status == "SIMULATED"
             assert l1.processed_amount_paise == 30000
             assert l2.status == "CANCELLED"
-            assert l2.eligibility_reason == "RECIPIENT_CHANGED"
+            assert l2.eligibility_reason == "CONSENT_WITHDRAWN"
 
         # Permanent failure cannot be retried via API
         c3 = client.post("/api/r3/customers", headers=headers_a, json={"name": "PermFail", "phone": "9876503003"}).json()

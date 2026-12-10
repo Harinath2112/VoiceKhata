@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.db.models import ReminderDeliveryLog, WebhookEventRecord, utc_now
 
-from .config import redact_secret
+from .sender_registry import sender_fingerprint
 
 # Explicit permitted state transitions for webhook reconciliation.
 # Simulation/mock-TEST/terminal states can never be transitioned by public webhooks.
@@ -108,16 +108,26 @@ class WebhookService:
         allow_test_namespace: bool = False,
     ) -> None:
         self.session_factory = session_factory
-        # Public webhook routes use allow_test_namespace=False so offline TEST records
-        # can never be mutated via public endpoints.
-        self._allowed_namespaces = ("LIVE", "TEST") if allow_test_namespace else ("LIVE",)
+        # Public webhook routes use allow_test_namespace=False (LIVE only, disabled in Phase 15).
+        # Internal synthetic test fixtures use allow_test_namespace=True (TEST only).
+        self._allowed_namespaces = ("TEST",) if allow_test_namespace else ("LIVE",)
 
-    def _sender_matches(self, stored_sender_ref: Optional[str], callback_sender: str) -> bool:
+    def _sender_matches(
+        self,
+        stored_sender_ref: Optional[str],
+        *,
+        provider_name: str,
+        provider_account_ref: str,
+        callback_sender: str,
+    ) -> bool:
         stored = (stored_sender_ref or "").strip()
         cb = (callback_sender or "").strip()
         if not stored or not cb:
             return False
-        return stored == cb or stored == redact_secret(cb)
+        expected_fp = sender_fingerprint(provider_name, provider_account_ref, cb)
+        if hmac.compare_digest(stored, expected_fp):
+            return True
+        return hmac.compare_digest(stored, cb)
 
     def _record_and_reconcile(
         self,
@@ -148,7 +158,12 @@ class WebhookService:
         matches = [
             row
             for row in session.scalars(stmt).all()
-            if self._sender_matches(row.provider_sender_ref, provider_sender_ref)
+            if self._sender_matches(
+                row.provider_sender_ref,
+                provider_name=provider_name,
+                provider_account_ref=provider_account_ref,
+                callback_sender=provider_sender_ref,
+            )
         ]
         # Fail closed on missing or ambiguous (multi-row) matches
         if len(matches) != 1:

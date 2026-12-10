@@ -147,11 +147,9 @@ class ProviderDeliveryService:
         actor_user_id: Optional[int] = None,
         expected_claim_token: Optional[str] = None,
     ) -> str:
-        mode = (execution_mode or "TEST").upper()
-        if mode == "SIMULATION":
-            return "BLOCKED_USE_SIMULATION_ENGINE"
-        if mode == "LIVE" and not self._config.is_live_allowed:
-            return "BLOCKED_LIVE_DISABLED"
+        mode = (execution_mode or "").strip().upper()
+        if mode != "TEST":
+            return "BLOCKED_EXECUTION_MODE"
 
         now = _utc(self._now())
         attempt_claim_token = uuid.uuid4().hex
@@ -163,10 +161,10 @@ class ProviderDeliveryService:
         rendered_text = ""
         spec_template_name = ""
         sender_account_ref = ""
-        sender_masked_ref = ""
+        sender_fp = ""
         next_attempt = 1
 
-        # --- Transaction 1: Validate, reserve quota, and durably commit STARTED attempt ---
+        # --- Transaction 1: Validate, detect crashed STARTED attempts, reserve quota, and durably commit ---
         session = self.session_factory()
         try:
             dialect = session.get_bind().dialect.name
@@ -179,9 +177,52 @@ class ProviderDeliveryService:
             log_row = session.scalar(log_stmt)
             if log_row is None:
                 return "NOT_FOUND"
+            if log_row.delivery_namespace != mode:
+                return "NAMESPACE_MISMATCH"
             if expected_claim_token is not None and log_row.claim_token != expected_claim_token:
                 return "STALE_CLAIM_TOKEN"
-            if log_row.status in ("DELIVERY_UNKNOWN", "PROVIDER_ACCEPTED", "TEST_COMPLETED", "DELIVERED", "READ"):
+
+            # Detect unresolved STARTED attempts inline under the lock before any new attempt
+            started_att = session.scalar(
+                select(ReminderDeliveryAttempt)
+                .where(
+                    ReminderDeliveryAttempt.log_id == log_row.id,
+                    ReminderDeliveryAttempt.status == "STARTED",
+                )
+                .order_by(ReminderDeliveryAttempt.id.desc())
+            )
+            if started_att is not None:
+                if (
+                    log_row.status == "PROCESSING"
+                    and log_row.lease_expires_at is not None
+                    and _utc(log_row.lease_expires_at) > now
+                    and expected_claim_token is None
+                ):
+                    return "ALREADY_IN_PROGRESS"
+                started_att.status = "DELIVERY_UNKNOWN"
+                started_att.outcome_code = "WORKER_CRASH_UNCERTAIN"
+                started_att.completed_at = now
+                log_row.status = "DELIVERY_UNKNOWN"
+                log_row.outcome_code = "WORKER_CRASH_UNCERTAIN"
+                log_row.error_message = "Worker crashed after durable attempt reservation; delivery state unknown."
+                log_row.claim_token = None
+                log_row.lease_expires_at = None
+                log_row.updated_at = now
+                session.commit()
+                return "DELIVERY_UNKNOWN"
+
+            if log_row.status in (
+                "SIMULATED",
+                "TEST_COMPLETED",
+                "PROVIDER_ACCEPTED",
+                "SENT",
+                "DELIVERED",
+                "READ",
+                "DELIVERY_UNKNOWN",
+                "CANCELLED",
+                "SKIPPED",
+                "FAILED_PERMANENT",
+            ):
                 return "ALREADY_FINAL_OR_UNKNOWN"
             if (
                 log_row.status == "PROCESSING"
@@ -190,6 +231,16 @@ class ProviderDeliveryService:
                 and expected_claim_token is None
             ):
                 return "ALREADY_IN_PROGRESS"
+            if log_row.status not in ("PENDING", "RETRY_PENDING", "PROCESSING"):
+                return "INELIGIBLE_STATUS"
+            if int(log_row.attempt_count) >= MAX_REMINDER_ATTEMPTS:
+                return "ATTEMPTS_EXHAUSTED"
+            if (
+                log_row.status == "RETRY_PENDING"
+                and log_row.next_retry_at is not None
+                and _utc(log_row.next_retry_at) > now
+            ):
+                return "RETRY_NOT_DUE"
 
             shop = session.get(Shop, log_row.shop_id)
             cust = session.get(Customer, log_row.customer_id)
@@ -308,7 +359,7 @@ class ProviderDeliveryService:
             rendered_text = rendered.text
             spec_template_name = spec.provider_template_name
             sender_account_ref = sender.account_ref
-            sender_masked_ref = sender.masked_sender_ref
+            sender_fp = sender.sender_fingerprint
 
             log_row.status = "PROCESSING"
             log_row.claim_token = attempt_claim_token
@@ -322,7 +373,7 @@ class ProviderDeliveryService:
             log_row.is_simulated = False
             log_row.provider_name = adapter.provider_name
             log_row.provider_account_ref = sender_account_ref
-            log_row.provider_sender_ref = sender_masked_ref
+            log_row.provider_sender_ref = sender_fp
             log_row.provider_template_id = spec_template_name
             log_row.updated_at = now
 
@@ -335,7 +386,7 @@ class ProviderDeliveryService:
                 attempt_number=next_attempt,
                 provider_name=adapter.provider_name,
                 provider_account_ref=sender_account_ref,
-                provider_sender_ref=sender_masked_ref,
+                provider_sender_ref=sender_fp,
                 started_at=now,
                 status="STARTED",
                 consent_revision_snapshot=log_row.consent_revision,

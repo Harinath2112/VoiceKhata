@@ -233,10 +233,12 @@ def test_p15_consent_revision_phone_aba_and_scoped_manual_dispatch(tmp_path: Pat
             con = s.scalar(select(CustomerConsent).where(CustomerConsent.customer_id == c1["id"], CustomerConsent.channel == "SMS"))
             assert con is not None and con.is_consented is False and con.consent_revision >= 2
 
-        # Old pending log must be cancelled on processing due to consent revision/withdrawal
+        # Old pending log is immediately CANCELLED on phone change and cannot be claimed or reactivated
         claims = rem.claim_due_logs(limit=10, shop_id=shop_a, billing_period="2026-09", processing_origin="SCHEDULED")
-        assert len(claims) == 1
-        assert rem.process_claimed_log(log_id=claims[0][0], claim_token=claims[0][1]) == "CANCELLED"
+        assert len(claims) == 0
+        with sf() as s:
+            st_log = s.scalar(select(ReminderDeliveryLog).where(ReminderDeliveryLog.customer_id == c1["id"], ReminderDeliveryLog.billing_period == "2026-09"))
+            assert st_log is not None and st_log.status == "CANCELLED" and st_log.eligibility_reason == "PHONE_CHANGED_AFTER_CONSENT"
 
         # Scoped manual dispatch for c2 WHATSAPP must not claim unrelated logs
         disp = client.post(
@@ -389,8 +391,9 @@ def test_p15_adapters_fail_closed_dlt_segments_timeout_unknown_and_budget(tmp_pa
             whatsapp_adapter=MetaWhatsAppCloudAdapter(access_token="wa-test-tok", transport=httpx.MockTransport(timeout_handler)),
         )
         assert svc_timeout.execute_provider_log(timeout_log.id, execution_mode="TEST", actor_user_id=uid_a) == "DELIVERY_UNKNOWN"
+        assert svc_timeout.execute_provider_log(timeout_log.id, execution_mode="TEST", actor_user_id=uid_a) == "ALREADY_FINAL_OR_UNKNOWN"
         retry_resp = client.post(f"/api/r3/reminders/logs/{timeout_log.id}/retry", headers=headers_a)
-        assert retry_resp.status_code == 409
+        assert retry_resp.status_code == 400
 
         # 4th send exceeds monthly_budget_paise=150
         assert svc.execute_provider_log(budget_log.id, execution_mode="TEST", actor_user_id=uid_a) == "MONTHLY_BUDGET_EXCEEDED"
@@ -779,3 +782,141 @@ def test_p15_preflight_security_gates_state_machine_and_clock_guards(
         oversized = b'{"x":"' + (b"a" * 70000) + b'"}'
         over_resp = client.post("/api/r3/webhooks/whatsapp", content=oversized, headers={"Content-Type": "application/json"})
         assert over_resp.status_code == 413
+
+
+def test_p15_corrective_safety_defects_and_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+    from backend.modules.r3_reminders.sender_registry import sender_fingerprint
+    from backend.modules.r3_reminders.webhook_service import WebhookService
+
+    # 1. Unconditional execution mode allowlist on both adapters (network-blocking spy)
+    def _forbid_net(*args, **kwargs):
+        raise AssertionError("Real HTTP transport called!")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _forbid_net)
+    wa = MetaWhatsAppCloudAdapter(access_token="tok", transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"messages": [{"id": "w1"}]})))
+    tw = TwilioSmsAdapter(account_sid="AC1", auth_token="tok", transport=httpx.MockTransport(lambda r: httpx.Response(201, json={"sid": "SM1"})))
+    for bad_mode in ("", "UNKNOWN", "PROD", "SIMULATION", "LIVE", "invalid_mode"):
+        for adapter in (wa, tw):
+            req = ProviderSendRequest(
+                recipient_phone="9876500001",
+                message_text="Hi",
+                idempotency_key="k",
+                template_name="vk",
+                template_language="en-IN",
+                template_variables={"customer_name": "Ramesh", "amount_display": "₹500", "shop_name": "Shop"},
+                sender_ref="9990001234",
+                account_ref="acct1",
+                execution_mode=bad_mode,
+                live_enabled=True,
+            )
+            res = adapter.send(req)
+            assert res.outcome == "BLOCKED"
+
+    # 2. Namespace isolation, retry timing, exhausted attempts, inline crash guard, and exact sender fingerprint
+    app, provider, app_db = _make_app(tmp_path, "p15_corr.db")
+    with TestClient(app) as client:
+        headers_a, shop_a, _ = _register_owner(client, provider, "9876545555", "Corr Shop")
+        c1 = client.post("/api/r3/customers", headers=headers_a, json={"name": "Ramesh", "phone": "9876500055"}).json()
+        _commit_tx(client, headers_a, c1["id"], "CREDIT", "500", "Credit")
+        client.patch(
+            f"/api/r3/customers/{c1['id']}/consents",
+            headers=headers_a,
+            json={"whatsapp_opted_in": True, "sms_opted_in": True, "expected_phone": "9876500055"},
+        )
+        engine = create_db_engine(get_database_config(sqlite_path=str(app_db)))
+        sf = create_session_factory(engine)
+        now = utc_now()
+        rem = MonthlyReminderEngine(sf)
+        rem.enqueue_shop_period(shop_id=shop_a, billing_period="2026-09", scheduled_at_utc=now, channels=("SMS",), delivery_namespace="SIMULATION")
+        rem.enqueue_shop_period(shop_id=shop_a, billing_period="2026-10", scheduled_at_utc=now, channels=("WHATSAPP", "SMS"), delivery_namespace="TEST")
+
+        with sf() as s:
+            sim_log = s.scalar(select(ReminderDeliveryLog).where(ReminderDeliveryLog.delivery_namespace == "SIMULATION"))
+            wa_test = s.scalar(select(ReminderDeliveryLog).where(ReminderDeliveryLog.delivery_namespace == "TEST", ReminderDeliveryLog.channel == "WHATSAPP"))
+            sms_test = s.scalar(select(ReminderDeliveryLog).where(ReminderDeliveryLog.delivery_namespace == "TEST", ReminderDeliveryLog.channel == "SMS"))
+            assert sim_log and wa_test and sms_test
+            sim_id, wa_id, sms_id = sim_log.id, wa_test.id, sms_test.id
+
+        calls: list[str] = []
+        mock_cfg = MessagingProviderConfig(
+            execution_mode="TEST",
+            live_enabled=False,
+            whatsapp_access_token="wa-tok",
+            whatsapp_phone_number_id="9990001234",
+            whatsapp_waba_id="waba_exact",
+            twilio_account_sid="AC_EXACT",
+            twilio_auth_token="tw-tok",
+            twilio_from_number="9990001234",
+        )
+        svc = ProviderDeliveryService(
+            sf,
+            config=mock_cfg,
+            whatsapp_adapter=MetaWhatsAppCloudAdapter(access_token="wa-tok", transport=httpx.MockTransport(lambda r: (calls.append("wa"), httpx.Response(200, json={"messages": [{"id": "wamid.ok"}]}))[1])),
+            sms_adapter=TwilioSmsAdapter(account_sid="AC_EXACT", auth_token="tw-tok", transport=httpx.MockTransport(lambda r: (calls.append("sms"), httpx.Response(201, json={"sid": "SMok"}))[1])),
+            now_fn=lambda: now,
+        )
+
+        # Reject unknown mode and namespace mismatch with zero DB mutations / zero transport calls
+        assert svc.execute_provider_log(wa_id, execution_mode="UNKNOWN") == "BLOCKED_EXECUTION_MODE"
+        assert svc.execute_provider_log(sim_id, execution_mode="TEST") == "NAMESPACE_MISMATCH"
+        assert len(calls) == 0
+
+        # Premature retry and exhausted attempts rejected with zero mutations
+        with sf() as s:
+            r_wa = s.get(ReminderDeliveryLog, wa_id)
+            r_wa.status = "RETRY_PENDING"
+            r_wa.next_retry_at = now + timedelta(minutes=5)
+            r_sms = s.get(ReminderDeliveryLog, sms_id)
+            r_sms.attempt_count = 3
+            s.commit()
+        assert svc.execute_provider_log(wa_id, execution_mode="TEST") == "RETRY_NOT_DUE"
+        assert svc.execute_provider_log(sms_id, execution_mode="TEST") == "ATTEMPTS_EXHAUSTED"
+        assert len(calls) == 0
+
+        # Direct execute_provider_log after expired STARTED attempt (WITHOUT calling reconcile first) -> DELIVERY_UNKNOWN, 0 calls
+        with sf() as s:
+            r_wa = s.get(ReminderDeliveryLog, wa_id)
+            r_wa.status = "PROCESSING"
+            r_wa.claim_token = "old-crash"
+            r_wa.lease_expires_at = now - timedelta(seconds=10)
+            s.add(
+                ReminderDeliveryAttempt(
+                    log_id=wa_id,
+                    shop_id=shop_a,
+                    channel="WHATSAPP",
+                    delivery_namespace="TEST",
+                    attempt_id=f"inline-crash:{wa_id}:1",
+                    attempt_number=1,
+                    provider_name="META_CLOUD_API",
+                    started_at=now - timedelta(seconds=150),
+                    status="STARTED",
+                    created_at=now - timedelta(seconds=150),
+                )
+            )
+            s.commit()
+        assert svc.execute_provider_log(wa_id, execution_mode="TEST") == "DELIVERY_UNKNOWN"
+        assert len(calls) == 0
+
+        # Exact sender identity: distinct sender sharing last 4 digits ('8880001234' vs '9990001234') MUST NOT match
+        with sf() as s:
+            r_wa = s.get(ReminderDeliveryLog, wa_id)
+            r_wa.status = "PROVIDER_ACCEPTED"
+            r_wa.provider_name = "META_CLOUD_API"
+            r_wa.provider_account_ref = "waba_exact"
+            r_wa.provider_sender_ref = sender_fingerprint("META_CLOUD_API", "waba_exact", "9990001234")
+            r_wa.provider_message_id = "wamid.collision.test"
+            s.commit()
+
+        wh_test = WebhookService(sf, allow_test_namespace=True)
+        wrong_sender = wh_test.process_meta_payload(
+            {"entry": [{"id": "waba_exact", "changes": [{"value": {"metadata": {"phone_number_id": "8880001234"}, "statuses": [{"id": "wamid.collision.test", "status": "delivered", "timestamp": "1"}]}}]}]}
+        )
+        assert wrong_sender.unmatched == 1 and wrong_sender.processed == 0
+
+        exact_sender = wh_test.process_meta_payload(
+            {"entry": [{"id": "waba_exact", "changes": [{"value": {"metadata": {"phone_number_id": "9990001234"}, "statuses": [{"id": "wamid.collision.test", "status": "delivered", "timestamp": "1"}]}}]}]}
+        )
+        assert exact_sender.processed == 1

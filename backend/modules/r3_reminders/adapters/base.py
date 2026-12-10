@@ -54,34 +54,28 @@ def check_adapter_safety_gate(
     provider_name: str,
     execution_mode: str,
     live_enabled: bool,
-    has_mock_transport: bool,
     transport: Optional[httpx.BaseTransport] = None,
 ) -> Optional[ProviderSendResult]:
-    """Fail-closed guard preventing accidental real network calls when live mode is disabled."""
-    mode = (execution_mode or "SIMULATION").upper()
-    if mode == "SIMULATION":
+    """Fail-closed unconditional allowlist: only TEST with an explicit httpx.MockTransport is permitted."""
+    mode = (execution_mode or "").strip().upper()
+    if mode != "TEST":
+        if mode == "SIMULATION":
+            code = "SIMULATION_MODE_NO_EXTERNAL_CALL"
+        elif mode == "LIVE":
+            code = "LIVE_MODE_DISABLED"
+        else:
+            code = "EXECUTION_MODE_BLOCKED"
         return ProviderSendResult(
             outcome="BLOCKED",
             provider_name=provider_name,
-            outcome_code="SIMULATION_MODE_NO_EXTERNAL_CALL",
-            error_summary="External provider adapter cannot run in SIMULATION mode.",
+            outcome_code=code,
+            error_summary=f"Execution mode '{mode or 'EMPTY'}' is blocked in Phase 15.",
         )
-    if mode == "LIVE" and (not PHASE_15_LIVE_DELIVERY_ENABLED or not live_enabled):
+    if not isinstance(transport, httpx.MockTransport):
         return ProviderSendResult(
             outcome="BLOCKED",
             provider_name=provider_name,
-            outcome_code="LIVE_MODE_DISABLED",
-            error_summary="Live external messaging is disabled.",
+            outcome_code="TEST_REQUIRES_MOCK_TRANSPORT",
+            error_summary="TEST mode requires an injected offline httpx.MockTransport; real transports are blocked.",
         )
-    if mode == "TEST":
-        is_offline_mock = isinstance(transport, httpx.MockTransport) or (
-            transport is None and has_mock_transport
-        )
-        if not is_offline_mock:
-            return ProviderSendResult(
-                outcome="BLOCKED",
-                provider_name=provider_name,
-                outcome_code="TEST_REQUIRES_MOCK_TRANSPORT",
-                error_summary="TEST mode requires an injected offline httpx.MockTransport; real transports are blocked.",
-            )
     return None
