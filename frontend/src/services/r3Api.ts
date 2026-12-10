@@ -644,6 +644,7 @@ export const r3Api = {
       granularity?: R3ReportGranularity;
     } = {},
     signal?: AbortSignal,
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3ReportsOverview> {
     const qs = new URLSearchParams();
     if (params.preset) qs.set('preset', params.preset);
@@ -655,6 +656,7 @@ export const r3Api = {
       `/api/r3/reports/overview${q ? `?${q}` : ''}`,
       accessToken,
       { signal },
+      shopContext,
     );
   },
 
@@ -667,6 +669,7 @@ export const r3Api = {
       granularity?: R3ReportGranularity;
     } = {},
     signal?: AbortSignal,
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3ReportsTrends> {
     const qs = new URLSearchParams();
     if (params.preset) qs.set('preset', params.preset);
@@ -678,6 +681,7 @@ export const r3Api = {
       `/api/r3/reports/trends${q ? `?${q}` : ''}`,
       accessToken,
       { signal },
+      shopContext,
     );
   },
 
@@ -695,6 +699,7 @@ export const r3Api = {
       offset?: number;
     } = {},
     signal?: AbortSignal,
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3ReportsCustomers> {
     const qs = new URLSearchParams();
     if (params.preset) qs.set('preset', params.preset);
@@ -711,6 +716,7 @@ export const r3Api = {
       `/api/r3/reports/customers${q ? `?${q}` : ''}`,
       accessToken,
       { signal },
+      shopContext,
     );
   },
 
@@ -722,6 +728,7 @@ export const r3Api = {
       end_date?: string;
     } = {},
     signal?: AbortSignal,
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3ReportsBalanceDistribution> {
     const qs = new URLSearchParams();
     if (params.preset) qs.set('preset', params.preset);
@@ -732,6 +739,7 @@ export const r3Api = {
       `/api/r3/reports/balance-distribution${q ? `?${q}` : ''}`,
       accessToken,
       { signal },
+      shopContext,
     );
   },
 
@@ -749,6 +757,7 @@ export const r3Api = {
       offset?: number;
     } = {},
     signal?: AbortSignal,
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3ReportsTransactions> {
     const qs = new URLSearchParams();
     if (params.preset) qs.set('preset', params.preset);
@@ -765,6 +774,7 @@ export const r3Api = {
       `/api/r3/reports/transactions${q ? `?${q}` : ''}`,
       accessToken,
       { signal },
+      shopContext,
     );
   },
 
@@ -778,6 +788,7 @@ export const r3Api = {
       delivery_namespace?: string;
     } = {},
     signal?: AbortSignal,
+    shopContext?: R3ShopContextHeader,
   ): Promise<R3ReportsReminders> {
     const qs = new URLSearchParams();
     if (params.preset) qs.set('preset', params.preset);
@@ -790,6 +801,7 @@ export const r3Api = {
       `/api/r3/reports/reminders${q ? `?${q}` : ''}`,
       accessToken,
       { signal },
+      shopContext,
     );
   },
 

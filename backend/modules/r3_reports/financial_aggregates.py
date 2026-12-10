@@ -8,7 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from backend.db.models import (
@@ -30,14 +30,21 @@ def _utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 
 def begin_consistent_read_snapshot(session: Session) -> None:
-    """Start a consistent read transaction (REPEATABLE READ on PostgreSQL, BEGIN on SQLite)."""
+    """Start a real database read snapshot (REPEATABLE READ on PG, explicit BEGIN + SELECT 1 on SQLite)."""
     dialect = session.get_bind().dialect.name
     conn = session.connection()
     if dialect == "postgresql":
         conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
     elif dialect == "sqlite":
-        if not conn.in_transaction():
+        raw = (
+            getattr(conn.connection, "driver_connection", None)
+            or getattr(conn.connection, "dbapi_connection", None)
+            or conn.connection
+        )
+        if not getattr(raw, "in_transaction", False):
             conn.exec_driver_sql("BEGIN")
+        # Acquire the SQLite read snapshot immediately before any concurrent writer commits
+        conn.exec_driver_sql("SELECT 1")
 
 
 def compute_ratio_pct(numerator: int, denominator: int) -> Optional[str]:
@@ -77,6 +84,7 @@ class CustomerAggregateRow:
     customer_name: str
     phone: str
     is_archived: bool
+    existed_in_period: bool
     opening_balance_paise: int
     gross_credit_paise: int
     gross_repayments_paise: int
@@ -102,8 +110,16 @@ def fetch_customer_aggregates(
     start_utc: datetime,
     effective_end_utc: datetime,
     snapshot_as_of_utc: datetime,
+    search: Optional[str] = None,
+    balance_status: Optional[str] = None,
+    archived_filter: Optional[str] = None,
+    min_balance_paise: Optional[int] = None,
+    max_balance_paise: Optional[int] = None,
+    sort_by: str = "closing_balance",
+    limit: Optional[int] = None,
+    offset: int = 0,
 ) -> list[CustomerAggregateRow]:
-    """Compute per-customer opening, period, reversal-adjusted, and current balances in one SQL query."""
+    """Compute per-customer aggregates in SQL with database-side filtering, sorting, and bounded limits."""
     target_tx = aliased(LedgerTransaction)
 
     signed_expr = case(
@@ -120,11 +136,12 @@ def fetch_customer_aggregates(
         else_=0,
     )
 
+    snap_excl = snapshot_as_of_utc + timedelta(microseconds=1)
     in_period = and_(
         LedgerTransaction.created_at >= start_utc,
         LedgerTransaction.created_at < effective_end_utc,
     )
-    up_to_snap = LedgerTransaction.created_at <= snapshot_as_of_utc
+    up_to_snap = LedgerTransaction.created_at < snap_excl
 
     opening_expr = func.coalesce(
         func.sum(case((LedgerTransaction.created_at < start_utc, signed_expr), else_=0)), 0
@@ -202,18 +219,27 @@ def fetch_customer_aggregates(
         .subquery()
     )
 
+    op_col = func.coalesce(tx_agg.c.opening_bal, 0)
+    cur_col = func.coalesce(tx_agg.c.current_bal, 0)
+    gc_col = func.coalesce(tx_agg.c.gross_credit, 0)
+    gp_col = func.coalesce(tx_agg.c.gross_pay, 0)
+    cr_col = func.coalesce(tx_agg.c.credit_rev, 0)
+    pr_col = func.coalesce(tx_agg.c.pay_rev, 0)
+    closing_col = op_col + (gc_col - cr_col) - (gp_col - pr_col)
+
     stmt = (
         select(
             Customer.id,
             Customer.name,
             Customer.phone,
             Customer.is_archived,
-            func.coalesce(tx_agg.c.opening_bal, 0),
-            func.coalesce(tx_agg.c.current_bal, 0),
-            func.coalesce(tx_agg.c.gross_credit, 0),
-            func.coalesce(tx_agg.c.gross_pay, 0),
-            func.coalesce(tx_agg.c.credit_rev, 0),
-            func.coalesce(tx_agg.c.pay_rev, 0),
+            Customer.created_at,
+            op_col,
+            cur_col,
+            gc_col,
+            gp_col,
+            cr_col,
+            pr_col,
             func.coalesce(tx_agg.c.period_cnt, 0),
             func.coalesce(tx_agg.c.credit_cnt, 0),
             func.coalesce(tx_agg.c.pay_cnt, 0),
@@ -224,17 +250,53 @@ def fetch_customer_aggregates(
         .select_from(Customer)
         .outerjoin(tx_agg, tx_agg.c.cid == Customer.id)
         .where(Customer.shop_id == shop_id)
-        .order_by(Customer.id.asc())
     )
+
+    if search and search.strip():
+        like = f"%{search.strip()}%"
+        stmt = stmt.where(or_(Customer.name.ilike(like), Customer.phone.ilike(like)))
+    if balance_status:
+        bs = balance_status.strip().lower()
+        if bs == "outstanding":
+            stmt = stmt.where(cur_col > 0)
+        elif bs == "settled":
+            stmt = stmt.where(cur_col == 0)
+        elif bs == "negative":
+            stmt = stmt.where(cur_col < 0)
+    if archived_filter:
+        af = archived_filter.strip().lower()
+        if af == "active":
+            stmt = stmt.where(Customer.is_archived.is_(False))
+        elif af == "archived":
+            stmt = stmt.where(Customer.is_archived.is_(True))
+    if min_balance_paise is not None:
+        stmt = stmt.where(cur_col >= min_balance_paise)
+    if max_balance_paise is not None:
+        stmt = stmt.where(cur_col <= max_balance_paise)
+
+    if sort_by == "name":
+        stmt = stmt.order_by(func.lower(Customer.name).asc(), Customer.id.asc())
+    elif sort_by == "gross_credit":
+        stmt = stmt.order_by(gc_col.desc(), func.lower(Customer.name).asc(), Customer.id.asc())
+    elif sort_by == "gross_repayments":
+        stmt = stmt.order_by(gp_col.desc(), func.lower(Customer.name).asc(), Customer.id.asc())
+    elif sort_by == "current_outstanding":
+        stmt = stmt.order_by(cur_col.desc(), func.lower(Customer.name).asc(), Customer.id.asc())
+    else:
+        stmt = stmt.order_by(closing_col.desc(), func.lower(Customer.name).asc(), Customer.id.asc())
+
+    if limit is not None:
+        stmt = stmt.limit(limit).offset(offset)
 
     results: list[CustomerAggregateRow] = []
     for row in session.execute(stmt).all():
-        op_b = int(row[4])
-        cur_b = int(row[5])
-        gc = int(row[6])
-        gp = int(row[7])
-        cr = int(row[8])
-        pr = int(row[9])
+        cust_created = _utc(row[4])
+        op_b = int(row[5])
+        cur_b = int(row[6])
+        gc = int(row[7])
+        gp = int(row[8])
+        cr = int(row[9])
+        pr = int(row[10])
         net_c = gc - cr
         net_p = gp - pr
         net_mov = net_c - net_p
@@ -245,6 +307,7 @@ def fetch_customer_aggregates(
                 customer_name=str(row[1]),
                 phone=str(row[2] or ""),
                 is_archived=bool(row[3]),
+                existed_in_period=(cust_created is None or cust_created < effective_end_utc),
                 opening_balance_paise=op_b,
                 gross_credit_paise=gc,
                 gross_repayments_paise=gp,
@@ -255,12 +318,12 @@ def fetch_customer_aggregates(
                 net_movement_paise=net_mov,
                 closing_balance_paise=closing_b,
                 current_outstanding_paise=cur_b,
-                period_tx_count=int(row[10]),
-                total_credit_count=int(row[11]),
-                total_payment_count=int(row[12]),
-                total_reversal_count=int(row[13]),
-                last_transaction_at=_utc(row[14]),
-                last_repayment_at=_utc(row[15]),
+                period_tx_count=int(row[11]),
+                total_credit_count=int(row[12]),
+                total_payment_count=int(row[13]),
+                total_reversal_count=int(row[14]),
+                last_transaction_at=_utc(row[15]),
+                last_repayment_at=_utc(row[16]),
             )
         )
     return results
@@ -359,10 +422,9 @@ def build_trend_buckets(
     window: ResolvedDateWindow,
     opening_balance_paise: int,
 ) -> list[dict]:
-    """Generate ordered trend buckets with zero-activity fill and carried-forward closing balances."""
+    """Generate ordered trend buckets using streamed cursor iteration (yield_per) with zero-activity fill."""
     tz = ZoneInfo(window.timezone_name)
     buckets = _bucket_bounds_for_window(window)
-    # Map local date -> bucket index
     date_to_idx: dict[date, int] = {}
     for idx, (_, _, b_s, b_e) in enumerate(buckets):
         cur = b_s
@@ -382,7 +444,7 @@ def build_trend_buckets(
     ]
 
     target_tx = aliased(LedgerTransaction)
-    rows = session.execute(
+    stmt = (
         select(
             LedgerTransaction.tx_type,
             LedgerTransaction.amount_paise,
@@ -403,9 +465,10 @@ def build_trend_buckets(
             LedgerTransaction.created_at < window.effective_end_utc,
         )
         .order_by(LedgerTransaction.created_at.asc(), LedgerTransaction.id.asc())
-    ).all()
+        .execution_options(yield_per=1000)
+    )
 
-    for tx_type, amount_paise, created_at, target_type in rows:
+    for tx_type, amount_paise, created_at, target_type in session.execute(stmt):
         dt_utc = _utc(created_at)
         assert dt_utc is not None
         local_d = dt_utc.astimezone(tz).date()

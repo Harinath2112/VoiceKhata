@@ -637,6 +637,7 @@ export interface R3CustomerReportItem {
   days_since_last_transaction: number | null;
   days_since_last_repayment: number | null;
   activity_bucket: string;
+  existed_in_period?: boolean;
 }
 
 export interface R3ReportsCustomers {
@@ -663,6 +664,8 @@ export interface R3CustomerRankingItem {
   customer_name: string;
   is_archived: boolean;
   value_paise: number;
+  metric_value?: number;
+  metric_unit?: string;
   tx_count: number;
   last_transaction_at: string | null;
 }

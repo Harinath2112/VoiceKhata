@@ -86,22 +86,30 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
   const loadSectionData = useCallback(
     async (signal?: AbortSignal) => {
       if (preset === 'custom' && (!appliedCustom.start || !appliedCustom.end)) {
+        setLoading(false);
         return;
       }
       const reqEpoch = ++epochRef.current;
+      const reqShop = shopId;
+      const reqCtxVer = shopContextVersion;
+      const shopCtx = { shopId: reqShop, shopContextVersion: reqCtxVer };
       setLoading(true);
       setError(null);
       try {
         if (section === 'overview') {
           const [ov, tr, bd] = await Promise.all([
-            r3Api.getReportsOverview(accessToken, filterParams, signal),
-            r3Api.getReportsTrends(accessToken, filterParams, signal),
-            r3Api.getReportsBalanceDistribution(accessToken, filterParams, signal),
+            r3Api.getReportsOverview(accessToken, filterParams, signal, shopCtx),
+            r3Api.getReportsTrends(accessToken, filterParams, signal, shopCtx),
+            r3Api.getReportsBalanceDistribution(accessToken, filterParams, signal, shopCtx),
           ]);
           if (
             signal?.aborted ||
             reqEpoch !== epochRef.current ||
-            !isMatchingShopContext(shopId, ov.metadata.shop_id)
+            activeShopRef.current !== reqShop ||
+            activeCtxVerRef.current !== reqCtxVer ||
+            !isMatchingShopContext(reqShop, ov.metadata.shop_id) ||
+            !isMatchingShopContext(reqShop, tr.metadata.shop_id) ||
+            !isMatchingShopContext(reqShop, bd.metadata.shop_id)
           ) {
             return;
           }
@@ -110,13 +118,16 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
           setDist(bd);
         } else if (section === 'collections') {
           const [ov, tr] = await Promise.all([
-            r3Api.getReportsOverview(accessToken, filterParams, signal),
-            r3Api.getReportsTrends(accessToken, filterParams, signal),
+            r3Api.getReportsOverview(accessToken, filterParams, signal, shopCtx),
+            r3Api.getReportsTrends(accessToken, filterParams, signal, shopCtx),
           ]);
           if (
             signal?.aborted ||
             reqEpoch !== epochRef.current ||
-            !isMatchingShopContext(shopId, ov.metadata.shop_id)
+            activeShopRef.current !== reqShop ||
+            activeCtxVerRef.current !== reqCtxVer ||
+            !isMatchingShopContext(reqShop, ov.metadata.shop_id) ||
+            !isMatchingShopContext(reqShop, tr.metadata.shop_id)
           ) {
             return;
           }
@@ -134,13 +145,17 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
                 limit: 50,
               },
               signal,
+              shopCtx,
             ),
-            r3Api.getReportsBalanceDistribution(accessToken, filterParams, signal),
+            r3Api.getReportsBalanceDistribution(accessToken, filterParams, signal, shopCtx),
           ]);
           if (
             signal?.aborted ||
             reqEpoch !== epochRef.current ||
-            !isMatchingShopContext(shopId, custRes.metadata.shop_id)
+            activeShopRef.current !== reqShop ||
+            activeCtxVerRef.current !== reqCtxVer ||
+            !isMatchingShopContext(reqShop, custRes.metadata.shop_id) ||
+            !isMatchingShopContext(reqShop, bd.metadata.shop_id)
           ) {
             return;
           }
@@ -156,11 +171,14 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
               limit: 50,
             },
             signal,
+            shopCtx,
           );
           if (
             signal?.aborted ||
             reqEpoch !== epochRef.current ||
-            !isMatchingShopContext(shopId, txRes.metadata.shop_id)
+            activeShopRef.current !== reqShop ||
+            activeCtxVerRef.current !== reqCtxVer ||
+            !isMatchingShopContext(reqShop, txRes.metadata.shop_id)
           ) {
             return;
           }
@@ -174,11 +192,14 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
               delivery_namespace: remNamespaceFilter || undefined,
             },
             signal,
+            shopCtx,
           );
           if (
             signal?.aborted ||
             reqEpoch !== epochRef.current ||
-            !isMatchingShopContext(shopId, remRes.metadata.shop_id)
+            activeShopRef.current !== reqShop ||
+            activeCtxVerRef.current !== reqCtxVer ||
+            !isMatchingShopContext(reqShop, remRes.metadata.shop_id)
           ) {
             return;
           }
@@ -196,6 +217,7 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
     [
       accessToken,
       shopId,
+      shopContextVersion,
       section,
       preset,
       granularity,
@@ -235,8 +257,15 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
   }, [loadSectionData, shopId, shopContextVersion]);
 
   const handleApplyCustomDates = () => {
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const tz = activeMeta?.timezone || 'Asia/Kolkata';
+    const todayIso = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
     if (!customStart || !customEnd || customStart > customEnd || customEnd > todayIso) {
+      setAppliedCustom({ start: '', end: '' });
       setError(t('reports.invalidDateRange'));
       return;
     }
@@ -311,20 +340,31 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
       if (controller.signal.aborted || activeShopRef.current !== reqShop) return;
       setError(err instanceof R3ApiError ? err.detail || mapError(err.status) : mapError(undefined));
     } finally {
-      if (activeShopRef.current === reqShop && activeCtxVerRef.current === reqCtxVer) {
+      if (
+        exportAbortRef.current === controller &&
+        activeShopRef.current === reqShop &&
+        activeCtxVerRef.current === reqCtxVer
+      ) {
         setExporting(false);
       }
     }
   };
 
   const activeMeta =
-    overview?.metadata ||
-    customers?.metadata ||
-    transactions?.metadata ||
-    reminders?.metadata ||
-    trends?.metadata ||
-    dist?.metadata ||
-    null;
+    section === 'overview' || section === 'collections'
+      ? overview?.metadata || null
+      : section === 'customers'
+        ? customers?.metadata || null
+        : section === 'transactions'
+          ? transactions?.metadata || null
+          : remOrNull(reminders);
+
+  function remOrNull(rem: R3ReportsReminders | null) {
+    return rem?.metadata || null;
+  }
+
+  const customRangePending = preset === 'custom' && (!appliedCustom.start || !appliedCustom.end);
+  const actionsDisabled = exporting || loading || !!error || !activeMeta || customRangePending;
 
   const trendMaxPaise = Math.max(
     1,
@@ -343,7 +383,7 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
               variant="outline"
               size="sm"
               loading={exporting}
-              disabled={exporting || loading}
+              disabled={actionsDisabled}
               onClick={() => void handleExportCsv()}
             >
               <Download className="h-3.5 w-3.5" />
@@ -352,7 +392,7 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
             <Button
               type="button"
               size="sm"
-              disabled={loading || !activeMeta}
+              disabled={actionsDisabled}
               onClick={() => window.print()}
             >
               <Printer className="h-3.5 w-3.5" />
@@ -572,12 +612,17 @@ export function R3ReportsTab({ accessToken, shopId, shopContextVersion }: Props)
                 </Card>
 
                 <Card className="p-4 space-y-2.5">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <h2 className="text-sm font-semibold text-[#0F172A]">{t('reports.comparisonTitle')}</h2>
                     <span className="text-[11px] text-[#64748B]">
                       {overview.comparison.previous_start_date} – {overview.comparison.previous_end_date}
                     </span>
                   </div>
+                  {(overview.comparison.unequal_duration || overview.comparison.comparison_note) && (
+                    <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                      {overview.comparison.comparison_note}
+                    </p>
+                  )}
                   <div className="overflow-x-auto">
                     <table className="w-full text-xs">
                       <thead>

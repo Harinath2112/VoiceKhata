@@ -122,6 +122,7 @@ class CustomerReportItemOut(BaseModel):
     customer_name: str
     masked_phone: str
     is_archived: bool
+    existed_in_period: bool = True
     opening_balance_paise: int
     gross_credit_paise: int
     gross_repayments_paise: int
@@ -156,6 +157,8 @@ class CustomerRankingItemOut(BaseModel):
     customer_name: str
     is_archived: bool
     value_paise: int
+    metric_value: int = 0
+    metric_unit: str = "PAISE"
     tx_count: int
     last_transaction_at: Optional[str] = None
 

@@ -1056,9 +1056,17 @@ test('Phase 16 reports API, CSV export headers without token in URL, and 5-langu
   }) as typeof fetch;
 
   try {
-    const ov = await r3Api.getReportsOverview('sec-tok', { preset: 'this_month' });
+    const ov = await r3Api.getReportsOverview(
+      'sec-tok',
+      { preset: 'this_month' },
+      undefined,
+      { shopId: 5, shopContextVersion: 2 },
+    );
     assert.equal(ov.metrics.closing_balance_paise, 115000);
     assert.equal(ov.metrics.collection_to_credit_ratio_pct, '60.00');
+    const ovHeaders = new Headers(calls[0].headers);
+    assert.equal(ovHeaders.get('X-Shop-Id'), '5');
+    assert.equal(ovHeaders.get('X-Shop-Context-Version'), '2');
 
     const exp = await r3Api.downloadReportCsv(
       'sec-tok',

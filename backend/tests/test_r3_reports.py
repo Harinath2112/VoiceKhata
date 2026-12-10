@@ -421,3 +421,280 @@ def test_p16_preflight_snapshot_concurrency_csv_edges_and_stale_context(tmp_path
         assert sanitize_csv_text("-1+1") == "'-1+1"
         assert sanitize_csv_text("\r=CMD()") == "'\r=CMD()"
         assert sanitize_csv_text("\n+1") == "'\n+1"
+        assert sanitize_csv_text("\uff1d1+1") == "'\uff1d1+1"
+        assert sanitize_csv_text("\uff0bSUM(A1)") == "'\uff0bSUM(A1)"
+        assert sanitize_csv_text("\u00a0=1+1") == "'\u00a0=1+1"
+
+
+def test_p16_sqlite_snapshot_isolation_with_barriers(tmp_path: Path) -> None:
+    import threading
+    from backend.modules.r3_reports.financial_aggregates import (
+        begin_consistent_read_snapshot,
+        fetch_customer_aggregates,
+    )
+
+    db_file = tmp_path / "r3_snap_barriers.db"
+    cfg = get_database_config(sqlite_path=str(db_file))
+    engine = create_db_engine(cfg)
+    from backend.db.models import Base
+    Base.metadata.create_all(engine)
+    sf = create_session_factory(engine)
+
+    with sf() as s:
+        shop = Shop(name="SnapShop", location="Hyd", default_language="en-IN", timezone="Asia/Kolkata", status="ACTIVE")
+        s.add(shop)
+        s.flush()
+        cust = Customer(shop_id=shop.id, name="SnapCust", normalized_name="snapcust", phone="9800011123")
+        s.add(cust)
+        s.flush()
+        t0 = datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+        s.add(
+            LedgerTransaction(
+                shop_id=shop.id,
+                customer_id=cust.id,
+                client_tx_id="snap-init-1",
+                tx_type="CREDIT",
+                amount_paise=50000,
+                source="manual",
+                note="init",
+                created_at=t0,
+            )
+        )
+        s.commit()
+        shop_id, cust_id = shop.id, cust.id
+
+    b_snap_open = threading.Barrier(2, timeout=5)
+    b_writer_committed = threading.Barrier(2, timeout=5)
+    snap_start = datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)
+    snap_end = datetime(2026, 6, 2, 0, 0, tzinfo=timezone.utc)
+    reader_results: list[int] = []
+
+    def _reader() -> None:
+        with sf() as s1:
+            begin_consistent_read_snapshot(s1)
+            rows1 = fetch_customer_aggregates(
+                s1, shop_id=shop_id, start_utc=snap_start, effective_end_utc=snap_end, snapshot_as_of_utc=snap_end
+            )
+            reader_results.append(sum(r.gross_credit_paise for r in rows1))
+            b_snap_open.wait()
+            b_writer_committed.wait()
+            rows2 = fetch_customer_aggregates(
+                s1, shop_id=shop_id, start_utc=snap_start, effective_end_utc=snap_end, snapshot_as_of_utc=snap_end
+            )
+            reader_results.append(sum(r.gross_credit_paise for r in rows2))
+
+    def _writer() -> None:
+        b_snap_open.wait()
+        with sf() as s2:
+            s2.add(
+                LedgerTransaction(
+                    shop_id=shop_id,
+                    customer_id=cust_id,
+                    client_tx_id="snap-concurrent-2",
+                    tx_type="CREDIT",
+                    amount_paise=25000,
+                    source="manual",
+                    note="concurrent",
+                    created_at=datetime(2026, 6, 1, 11, 0, tzinfo=timezone.utc),
+                )
+            )
+            s2.commit()
+        b_writer_committed.wait()
+
+    t_r = threading.Thread(target=_reader)
+    t_w = threading.Thread(target=_writer)
+    t_r.start()
+    t_w.start()
+    t_r.join()
+    t_w.join()
+
+    assert reader_results == [50000, 50000]
+    with sf() as s3:
+        begin_consistent_read_snapshot(s3)
+        rows3 = fetch_customer_aggregates(
+            s3, shop_id=shop_id, start_utc=snap_start, effective_end_utc=snap_end, snapshot_as_of_utc=snap_end
+        )
+        assert sum(r.gross_credit_paise for r in rows3) == 75000
+    engine.dispose()
+
+
+def test_p16_in_tx_auth_revalidation_and_stale_context_rejection(tmp_path: Path) -> None:
+    from backend.db.models import AuthSession
+
+    app, provider, db_file = _make_app(tmp_path, "r3_p16_auth_reval.db")
+    with TestClient(app) as client:
+        headers, shop_id, user_id = _register_owner(client, provider, "9888811111", "Reval Shop")
+        ok = client.get("/api/r3/reports/overview?preset=today", headers=headers)
+        assert ok.status_code == 200
+
+        cfg = get_database_config(sqlite_path=str(db_file))
+        eng = create_db_engine(cfg)
+        sf = create_session_factory(eng)
+        try:
+            # 1. Stale shop_context_version in AuthSession -> 409
+            with sf() as s:
+                sess = s.scalar(select(AuthSession).where(AuthSession.user_id == user_id))
+                assert sess is not None
+                sess.shop_context_version = 99
+                s.commit()
+            r_stale = client.get("/api/r3/reports/overview?preset=today", headers=headers)
+            assert r_stale.status_code == 409
+
+            # Restore version, deactivate membership -> 403
+            with sf() as s:
+                sess = s.scalar(select(AuthSession).where(AuthSession.user_id == user_id))
+                sess.shop_context_version = 1
+                mem = s.scalar(
+                    select(ShopMembership).where(
+                        ShopMembership.shop_id == shop_id, ShopMembership.user_id == user_id
+                    )
+                )
+                assert mem is not None
+                mem.status = "REVOKED"
+                s.commit()
+            r_mem = client.get("/api/r3/reports/overview?preset=today", headers=headers)
+            assert r_mem.status_code == 403
+
+            # Restore membership, revoke session -> 401
+            with sf() as s:
+                mem = s.scalar(
+                    select(ShopMembership).where(
+                        ShopMembership.shop_id == shop_id, ShopMembership.user_id == user_id
+                    )
+                )
+                mem.status = "ACTIVE"
+                sess = s.scalar(select(AuthSession).where(AuthSession.user_id == user_id))
+                sess.revoked_at = utc_now()
+                s.commit()
+            r_rev = client.get("/api/r3/reports/overview?preset=today", headers=headers)
+            assert r_rev.status_code == 401
+        finally:
+            eng.dispose()
+
+
+def test_p16_corrective_date_bounds_ties_bands_export_limits_and_fullwidth_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import backend.modules.r3_reports.service as r3_rep_service
+
+    # 1. Date overflow/underflow guard (0001-01-01 and 1899-12-31 rejected safely)
+    with pytest.raises(ReportDateError):
+        resolve_report_window(
+            preset="custom",
+            timezone_name="Asia/Kolkata",
+            start_date_str="0001-01-01",
+            end_date_str="0001-01-02",
+        )
+    with pytest.raises(ReportDateError):
+        resolve_report_window(
+            preset="custom",
+            timezone_name="Asia/Kolkata",
+            start_date_str="1899-12-31",
+            end_date_str="1900-01-01",
+        )
+
+    # 2. Today elapsed comparison semantics
+    now_ist_14 = datetime(2026, 6, 15, 8, 30, tzinfo=timezone.utc)  # 14:00 IST
+    w_today = resolve_report_window(preset="today", timezone_name="Asia/Kolkata", now_utc=now_ist_14)
+    # Previous window is yesterday 00:00 IST -> yesterday 14:00 IST (14h elapsed)
+    assert w_today.prev_start_utc == datetime(2026, 6, 13, 18, 30, tzinfo=timezone.utc)
+    assert w_today.prev_end_utc_exclusive == datetime(2026, 6, 14, 8, 30, 0, 1, tzinfo=timezone.utc)
+    assert w_today.comparison_unequal_duration is False
+
+    app, provider, db_file = _make_app(tmp_path, "r3_p16_corrective.db")
+    with TestClient(app) as client:
+        headers, shop_id, _ = _register_owner(client, provider, "9877711111", "Corrective Shop")
+
+        # HTTP 400 on 0001-01-01 custom date (never 500)
+        r_bad_dt = client.get(
+            "/api/r3/reports/overview?preset=custom&start_date=0001-01-01&end_date=0001-01-02",
+            headers=headers,
+        )
+        assert r_bad_dt.status_code == 400
+
+        # Create 11 tied customers (Alpha 01..10, Beta 11) + 1 negative-balance legacy customer
+        cust_ids: list[int] = []
+        for idx in range(11):
+            label = f"Alpha {idx:02d}" if idx < 10 else "Beta 10"
+            rc = client.post("/api/r3/customers", headers=headers, json={"name": label})
+            assert rc.status_code == 201
+            cid = rc.json()["id"]
+            cust_ids.append(cid)
+            pv = client.post(
+                "/api/r3/transactions/preview",
+                headers=headers,
+                json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": "200", "note": "＝1+1"},
+            ).json()
+            assert (
+                client.post(
+                    "/api/r3/transactions",
+                    headers=headers,
+                    json={
+                        "customer_id": cid,
+                        "tx_type": "CREDIT",
+                        "amount_paise": pv["amount_paise"],
+                        "note": "＝1+1",
+                        "source": "MANUAL",
+                        "client_tx_id": pv["client_tx_id"],
+                        "confirmation_token": pv["confirmation_token"],
+                    },
+                ).status_code
+                == 201
+            )
+
+        rc_neg = client.post("/api/r3/customers", headers=headers, json={"name": "Legacy Negative"})
+        assert rc_neg.status_code == 201
+        neg_cid = rc_neg.json()["id"]
+        cfg = get_database_config(sqlite_path=str(db_file))
+        eng = create_db_engine(cfg)
+        sf = create_session_factory(eng)
+        try:
+            with sf() as s:
+                s.add(
+                    LedgerTransaction(
+                        shop_id=shop_id,
+                        customer_id=neg_cid,
+                        client_tx_id="neg-legacy-1",
+                        tx_type="PAYMENT",
+                        amount_paise=5000,
+                        source="manual",
+                        note="legacy overpayment",
+                        created_at=utc_now(),
+                    )
+                )
+                s.commit()
+        finally:
+            eng.dispose()
+
+        # Balance distribution: 11 tied top-10 -> all 10 must have is_tied=True; most_active has metric_unit=COUNT; NEGATIVE band present
+        bd = client.get("/api/r3/reports/balance-distribution?preset=today", headers=headers).json()
+        ho = bd["rankings"]["highest_outstanding"]
+        assert len(ho) == 10
+        assert all(item["is_tied"] is True for item in ho)
+        ma = bd["rankings"]["most_active"]
+        assert all(item["metric_unit"] == "COUNT" for item in ma)
+        band_keys = {b["band_key"]: b for b in bd["bands"]}
+        assert "NEGATIVE" in band_keys
+        assert band_keys["NEGATIVE"]["customer_count"] == 1
+        assert band_keys["NEGATIVE"]["total_outstanding_paise"] == -5000
+
+        # Customer created today did not exist in last_year
+        old_custs = client.get("/api/r3/reports/customers?preset=last_year", headers=headers).json()["items"]
+        assert all(c["existed_in_period"] is False for c in old_custs)
+
+        # CSV export includes Period & Report As Of (UTC) and neutralizes fullwidth ＝1+1
+        csv_res = client.get("/api/r3/reports/export?report_type=transactions&preset=today", headers=headers)
+        assert csv_res.status_code == 200
+        rows = list(csv.reader(io.StringIO(csv_res.content.decode("utf-8-sig"))))
+        assert rows[0][-2:] == ["Period", "Report As Of (UTC)"]
+        assert any(row[10] == "'＝1+1" for row in rows[1:])
+
+        # Filtered export limit enforcement (limit=5: unfiltered 12 rows -> 400, filtered search=Beta -> 1 row -> 200)
+        monkeypatch.setattr(r3_rep_service, "MAX_EXPORT_ROWS", 5)
+        r_too_many = client.get("/api/r3/reports/export?report_type=balances&preset=today", headers=headers)
+        assert r_too_many.status_code == 400
+        r_filtered_ok = client.get(
+            "/api/r3/reports/export?report_type=balances&preset=today&search=Beta",
+            headers=headers,
+        )
+        assert r_filtered_ok.status_code == 200

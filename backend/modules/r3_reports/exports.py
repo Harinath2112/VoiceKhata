@@ -1,4 +1,4 @@
-"""Secure CSV report export with UTF-8 BOM and spreadsheet formula-injection neutralization."""
+"""Secure CSV report export with UTF-8 BOM, RFC-4180 dialect, and formula-injection neutralization."""
 
 from __future__ import annotations
 
@@ -8,7 +8,19 @@ import re
 from typing import Iterable, Sequence
 
 MAX_EXPORT_ROWS = 10_000
-_FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r", "\n")
+_FORMULA_TRIGGERS = (
+    "=",
+    "+",
+    "-",
+    "@",
+    "\t",
+    "\r",
+    "\n",
+    "\uff1d",  # full-width '='
+    "\uff0b",  # full-width '+'
+    "\uff0d",  # full-width '-'
+    "\uff20",  # full-width '@'
+)
 
 
 class ReportExportLimitError(ValueError):
@@ -36,7 +48,7 @@ def sanitize_csv_text(value: object) -> str:
     text = "" if value is None else str(value)
     if not text:
         return ""
-    stripped = text.lstrip(" \t\r\n")
+    stripped = text.lstrip()
     if text[0] in _FORMULA_TRIGGERS or (stripped and stripped[0] in _FORMULA_TRIGGERS):
         return "'" + text
     return text
@@ -58,7 +70,7 @@ def build_csv_bytes(
 ) -> bytes:
     """Build UTF-8 BOM CSV bytes, rejecting oversized exports and neutralizing text formulas."""
     buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
+    writer = csv.writer(buf, dialect="excel", lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
     writer.writerow([sanitize_csv_text(h) for h in headers])
     count = 0
     for row in rows:

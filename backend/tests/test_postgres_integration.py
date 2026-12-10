@@ -1059,9 +1059,115 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         ov_m = pg_ov.json()["metrics"]
         assert ov_m["opening_balance_paise"] + ov_m["net_balance_movement_paise"] == ov_m["closing_balance_paise"]
         assert client_b.get(f"/api/r3/reports/customers/{pg_rep_c['id']}?preset=today", headers=headers_b).status_code == 404
+        # Stale shop-context version rejected on reporting endpoint
+        stale_rep_headers = {**headers_a, "X-Shop-Context-Version": "999"}
+        assert client_a.get("/api/r3/reports/overview?preset=today", headers=stale_rep_headers).status_code == 409
+
+        # Cross-period credit reversal & payment reversal + exact opening/closing balance on PostgreSQL
+        pg_hist_c = client_a.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": "PG Hist Cust", "phone": "9876509012"},
+        ).json()
+        hist_cid = pg_hist_c["id"]
+        with factory() as s:
+            jan_cred = LedgerTransaction(
+                shop_id=shop_a,
+                customer_id=hist_cid,
+                client_tx_id="pg-hist-jan-cred",
+                tx_type="CREDIT",
+                amount_paise=50000,
+                source="manual",
+                note="Jan credit",
+                created_at=datetime(2025, 1, 15, 10, 0, tzinfo=timezone.utc),
+            )
+            jan_pay = LedgerTransaction(
+                shop_id=shop_a,
+                customer_id=hist_cid,
+                client_tx_id="pg-hist-jan-pay",
+                tx_type="PAYMENT",
+                amount_paise=20000,
+                source="manual",
+                note="Jan payment",
+                created_at=datetime(2025, 1, 20, 10, 0, tzinfo=timezone.utc),
+            )
+            s.add_all([jan_cred, jan_pay])
+            s.flush()
+            s.add_all([
+                LedgerTransaction(
+                    shop_id=shop_a,
+                    customer_id=hist_cid,
+                    client_tx_id="pg-hist-feb-crev",
+                    tx_type="REVERSAL",
+                    amount_paise=50000,
+                    reverses_tx_id=jan_cred.id,
+                    source="manual",
+                    note="Feb credit rev",
+                    created_at=datetime(2025, 2, 5, 10, 0, tzinfo=timezone.utc),
+                ),
+                LedgerTransaction(
+                    shop_id=shop_a,
+                    customer_id=hist_cid,
+                    client_tx_id="pg-hist-feb-prev",
+                    tx_type="REVERSAL",
+                    amount_paise=20000,
+                    reverses_tx_id=jan_pay.id,
+                    source="manual",
+                    note="Feb payment rev",
+                    created_at=datetime(2025, 2, 6, 10, 0, tzinfo=timezone.utc),
+                ),
+            ])
+            s.commit()
+
+        feb_cust = client_a.get(
+            f"/api/r3/reports/customers/{hist_cid}?preset=custom&start_date=2025-02-01&end_date=2025-02-28",
+            headers=headers_a,
+        )
+        assert feb_cust.status_code == 200
+        feb_item = feb_cust.json()["customer"]
+        assert feb_item["opening_balance_paise"] == 30000
+        assert feb_item["credit_reversals_paise"] == 50000
+        assert feb_item["payment_reversals_paise"] == 20000
+        assert feb_item["closing_balance_paise"] == 0
+
+        # PostgreSQL REPEATABLE READ READ ONLY snapshot isolation
+        from backend.modules.r3_reports.financial_aggregates import (
+            begin_consistent_read_snapshot,
+            fetch_customer_aggregates,
+        )
+        pg_snap_s = datetime(2025, 2, 1, 0, 0, tzinfo=timezone.utc)
+        pg_snap_e = datetime(2025, 3, 1, 0, 0, tzinfo=timezone.utc)
+        with factory() as s_snap:
+            begin_consistent_read_snapshot(s_snap)
+            rows_before = fetch_customer_aggregates(
+                s_snap, shop_id=shop_a, start_utc=pg_snap_s, effective_end_utc=pg_snap_e, snapshot_as_of_utc=pg_snap_e
+            )
+            tot_before = sum(r.gross_credit_paise for r in rows_before)
+            with factory() as s_writer:
+                s_writer.add(
+                    LedgerTransaction(
+                        shop_id=shop_a,
+                        customer_id=hist_cid,
+                        client_tx_id="pg-snap-concurrent-1",
+                        tx_type="CREDIT",
+                        amount_paise=12300,
+                        source="manual",
+                        note="Concurrent",
+                        created_at=datetime(2025, 2, 10, 10, 0, tzinfo=timezone.utc),
+                    )
+                )
+                s_writer.commit()
+            rows_after = fetch_customer_aggregates(
+                s_snap, shop_id=shop_a, start_utc=pg_snap_s, effective_end_utc=pg_snap_e, snapshot_as_of_utc=pg_snap_e
+            )
+            tot_after = sum(r.gross_credit_paise for r in rows_after)
+            assert tot_before == tot_after
+
         pg_csv = client_a.get("/api/r3/reports/export?report_type=balances&preset=today", headers=headers_a)
         assert pg_csv.status_code == 200 and pg_csv.content.startswith(b"\xef\xbb\xbf")
         assert b"'=SUM(1,1)" in pg_csv.content
+        assert b"400.00" in pg_csv.content
+        assert b"Report As Of (UTC)" in pg_csv.content
 
 
 @pytest.mark.postgres

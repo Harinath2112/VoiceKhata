@@ -8,6 +8,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_REPORT_DAYS = 366
+MIN_SUPPORTED_DATE = date(1900, 1, 1)
 
 VALID_PRESETS = frozenset(
     {
@@ -60,13 +61,21 @@ def _parse_iso_date(raw: Optional[str], field_name: str) -> date:
     if not val:
         raise ReportDateError(f"{field_name} is required in YYYY-MM-DD format.")
     try:
-        return date.fromisoformat(val)
+        parsed = date.fromisoformat(val)
     except ValueError as exc:
         raise ReportDateError(f"Invalid {field_name} '{val}': expected valid YYYY-MM-DD calendar date.") from exc
+    if parsed < MIN_SUPPORTED_DATE:
+        raise ReportDateError(
+            f"{field_name} '{val}' is before the minimum supported date {MIN_SUPPORTED_DATE.isoformat()}."
+        )
+    return parsed
 
 
 def _local_day_start_utc(d: date, tz: ZoneInfo) -> datetime:
-    return datetime.combine(d, time.min, tzinfo=tz).astimezone(timezone.utc)
+    try:
+        return datetime.combine(d, time.min, tzinfo=tz).astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ReportDateError("Date boundary is out of supported range.") from exc
 
 
 def _month_end(year: int, month: int) -> date:
@@ -133,6 +142,8 @@ def resolve_report_window(
         s_date = _parse_iso_date(start_date_str, "start_date")
         e_date = _parse_iso_date(end_date_str, "end_date")
 
+    if s_date < MIN_SUPPORTED_DATE or e_date < MIN_SUPPORTED_DATE:
+        raise ReportDateError(f"Dates before {MIN_SUPPORTED_DATE.isoformat()} are not supported.")
     if s_date > e_date:
         raise ReportDateError("start_date cannot be after end_date.")
     if e_date > local_today:
@@ -147,7 +158,9 @@ def resolve_report_window(
     start_utc = _local_day_start_utc(s_date, tz)
     end_utc_excl = _local_day_start_utc(e_date + timedelta(days=1), tz)
     is_partial = e_date == local_today
-    effective_end_utc = min(end_utc_excl, snap_utc) if is_partial else end_utc_excl
+    # Include transactions recorded exactly at snapshot_as_of_utc consistently across period and current totals
+    snap_excl = snap_utc + timedelta(microseconds=1)
+    effective_end_utc = min(end_utc_excl, snap_excl) if is_partial else end_utc_excl
 
     # Choose granularity
     if granularity:
@@ -165,7 +178,16 @@ def resolve_report_window(
     # Compute comparison window
     unequal_dur = False
     comp_note = "Preceding equal-length period"
-    if clean_preset == "this_month":
+    elapsed_since_midnight = snap_excl - _local_day_start_utc(local_today, tz)
+
+    if clean_preset == "today":
+        prev_s = prev_e = local_today - timedelta(days=1)
+        prev_s_utc = _local_day_start_utc(prev_s, tz)
+        prev_full_excl = _local_day_start_utc(prev_e + timedelta(days=1), tz)
+        prev_e_dt = min(prev_full_excl, prev_s_utc + elapsed_since_midnight)
+        unequal_dur = (prev_e_dt - prev_s_utc) != (effective_end_utc - start_utc)
+        comp_note = "Same elapsed portion of yesterday" + (" (DST duration difference)" if unequal_dur else "")
+    elif clean_preset == "this_month":
         prev_mo = 12 if local_today.month == 1 else local_today.month - 1
         prev_yr = local_today.year - 1 if local_today.month == 1 else local_today.year
         prev_s = date(prev_yr, prev_mo, 1)
@@ -173,13 +195,13 @@ def resolve_report_window(
         elapsed_idx = local_today.day
         prev_e = min(date(prev_yr, prev_mo, min(elapsed_idx, prev_max_e.day)), prev_max_e)
         prev_s_utc = _local_day_start_utc(prev_s, tz)
-        # Match elapsed local time on the final day when same day-of-month exists
         if prev_e.day == local_today.day:
-            prev_e_dt = datetime.combine(prev_e, local_now.timetz()).astimezone(timezone.utc)
+            prev_day_start = _local_day_start_utc(prev_e, tz)
+            prev_e_dt = min(_local_day_start_utc(prev_e + timedelta(days=1), tz), prev_day_start + elapsed_since_midnight)
         else:
             prev_e_dt = _local_day_start_utc(prev_e + timedelta(days=1), tz)
             unequal_dur = True
-        comp_note = "Same elapsed portion of previous month"
+        comp_note = "Same elapsed portion of previous month" + (" (shorter prior month)" if unequal_dur else "")
     elif clean_preset == "last_month":
         prev_mo = 12 if s_date.month == 1 else s_date.month - 1
         prev_yr = s_date.year - 1 if s_date.month == 1 else s_date.year
@@ -193,8 +215,10 @@ def resolve_report_window(
         prev_s = s_date - timedelta(days=7)
         prev_e = e_date - timedelta(days=7)
         prev_s_utc = _local_day_start_utc(prev_s, tz)
-        prev_e_dt = datetime.combine(prev_e, local_now.timetz()).astimezone(timezone.utc)
-        comp_note = "Same elapsed portion of previous week"
+        prev_day_start = _local_day_start_utc(prev_e, tz)
+        prev_e_dt = min(_local_day_start_utc(prev_e + timedelta(days=1), tz), prev_day_start + elapsed_since_midnight)
+        unequal_dur = (prev_e_dt - prev_s_utc) != (effective_end_utc - start_utc)
+        comp_note = "Same elapsed portion of previous week" + (" (DST duration difference)" if unequal_dur else "")
     elif clean_preset == "this_year":
         prev_s = date(local_today.year - 1, 1, 1)
         prev_max_e = date(local_today.year - 1, 12, 31)
@@ -205,8 +229,13 @@ def resolve_report_window(
             unequal_dur = True
         prev_e = min(prev_e, prev_max_e)
         prev_s_utc = _local_day_start_utc(prev_s, tz)
-        prev_e_dt = datetime.combine(prev_e, local_now.timetz()).astimezone(timezone.utc)
-        comp_note = "Same elapsed portion of previous year"
+        if prev_e.month == local_today.month and prev_e.day == local_today.day:
+            prev_day_start = _local_day_start_utc(prev_e, tz)
+            prev_e_dt = min(_local_day_start_utc(prev_e + timedelta(days=1), tz), prev_day_start + elapsed_since_midnight)
+        else:
+            prev_e_dt = _local_day_start_utc(prev_e + timedelta(days=1), tz)
+            unequal_dur = True
+        comp_note = "Same elapsed portion of previous year" + (" (leap-year difference)" if unequal_dur else "")
     elif clean_preset == "last_year":
         prev_s = date(s_date.year - 1, 1, 1)
         prev_e = date(s_date.year - 1, 12, 31)
@@ -217,8 +246,18 @@ def resolve_report_window(
     else:
         prev_e = s_date - timedelta(days=1)
         prev_s = prev_e - timedelta(days=span_days - 1)
+        if prev_s < MIN_SUPPORTED_DATE:
+            raise ReportDateError("Comparison window precedes minimum supported date.")
         prev_s_utc = _local_day_start_utc(prev_s, tz)
-        prev_e_dt = _local_day_start_utc(prev_e + timedelta(days=1), tz)
+        if is_partial:
+            prev_day_start = _local_day_start_utc(prev_e, tz)
+            prev_e_dt = min(_local_day_start_utc(prev_e + timedelta(days=1), tz), prev_day_start + elapsed_since_midnight)
+            comp_note = "Preceding custom period (matched elapsed cutoff on final day)"
+        else:
+            prev_e_dt = _local_day_start_utc(prev_e + timedelta(days=1), tz)
+        unequal_dur = (prev_e_dt - prev_s_utc) != (effective_end_utc - start_utc)
+        if unequal_dur:
+            comp_note += " (unequal elapsed duration)"
 
     return ResolvedDateWindow(
         preset=clean_preset,

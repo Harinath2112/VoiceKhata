@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from backend.auth.dependencies import ShopContext
-from backend.auth.permissions import PERM_REPORT_EXPORT, PERM_REPORT_VIEW, assert_shop_permission
-from backend.db.models import Customer, LedgerTransaction, Shop, utc_now
+from backend.auth.permissions import (
+    PERM_REPORT_EXPORT,
+    PERM_REPORT_VIEW,
+    has_shop_permission,
+)
+from backend.db.models import (
+    AuthSession,
+    Customer,
+    LedgerTransaction,
+    Shop,
+    ShopMembership,
+    User,
+    utc_now,
+)
 from backend.modules.r3_reminders.config import get_messaging_provider_config
 from backend.modules.r3_reminders.eligibility import mask_phone_display
 
@@ -67,6 +79,12 @@ def _utc_iso(dt: Optional[datetime]) -> Optional[str]:
     return dt.isoformat()
 
 
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 class R3ReportsService:
     """Authoritative, read-only, shop-scoped financial reporting service."""
 
@@ -84,14 +102,48 @@ class R3ReportsService:
         session: Session,
         ctx: ShopContext,
         *,
+        permission: str = PERM_REPORT_VIEW,
         preset: str = "this_month",
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         granularity: Optional[str] = None,
     ) -> tuple[Shop, ResolvedDateWindow]:
+        """Revalidate user, session, shop context, membership, and live role inside the reporting transaction."""
+        now = _as_utc(self._now())
+        user = session.get(User, ctx.user_id)
+        if user is None or user.status != "ACTIVE":
+            raise R3ReportError("Authenticated user is no longer active.", status_code=401)
+
+        auth_sess = session.get(AuthSession, ctx.session_id)
+        if (
+            auth_sess is None
+            or auth_sess.user_id != ctx.user_id
+            or auth_sess.revoked_at is not None
+            or _as_utc(auth_sess.expires_at) <= now
+        ):
+            raise R3ReportError("Authentication session has expired or been revoked.", status_code=401)
+        if auth_sess.active_shop_id != ctx.shop_id or int(auth_sess.shop_context_version) != int(ctx.shop_context_version):
+            raise R3ReportError("Active shop context changed. Refresh and retry.", status_code=409)
+
+        membership = session.scalar(
+            select(ShopMembership).where(
+                ShopMembership.user_id == ctx.user_id,
+                ShopMembership.shop_id == ctx.shop_id,
+                ShopMembership.status == "ACTIVE",
+            )
+        )
+        if membership is None:
+            raise R3ReportError("Shop membership is no longer active.", status_code=403)
+        if not has_shop_permission(membership.role, permission):
+            raise R3ReportError(
+                f"Role '{membership.role}' is not authorized for '{permission}'.",
+                status_code=403,
+            )
+
         shop = session.get(Shop, ctx.shop_id)
         if shop is None or shop.status != "ACTIVE":
             raise R3ReportError("Active shop not found.", status_code=404)
+
         try:
             win = resolve_report_window(
                 preset=preset,
@@ -99,7 +151,7 @@ class R3ReportsService:
                 end_date_str=end_date,
                 granularity=granularity,
                 timezone_name=shop.timezone or "Asia/Kolkata",
-                now_utc=self._now(),
+                now_utc=now,
             )
         except ReportDateError as exc:
             raise R3ReportError(exc.detail, status_code=exc.status_code) from exc
@@ -143,12 +195,9 @@ class R3ReportsService:
         )
         p_net_c = p_gc - p_cr
         p_net_p = p_gp - p_pr
-        # Previous closing balance immediately before current opening? If prev_end == start_utc it equals cur_opening;
-        # for partial current month/week, compute exact balance at prev_end_utc_exclusive.
         if win.prev_end_utc_exclusive == win.start_utc:
             p_closing = cur_opening
         else:
-            _, _, _, _ = p_gc, p_gp, p_cr, p_pr
             aggs_prev = fetch_customer_aggregates(
                 session,
                 shop_id=shop.id,
@@ -196,12 +245,17 @@ class R3ReportsService:
         end_date: Optional[str] = None,
         granularity: Optional[str] = None,
     ) -> ReportsOverviewOut:
-        assert_shop_permission(ctx, PERM_REPORT_VIEW)
         session = self.session_factory()
         try:
             begin_consistent_read_snapshot(session)
             shop, win = self._load_shop_and_window(
-                session, ctx, preset=preset, start_date=start_date, end_date=end_date, granularity=granularity
+                session,
+                ctx,
+                permission=PERM_REPORT_VIEW,
+                preset=preset,
+                start_date=start_date,
+                end_date=end_date,
+                granularity=granularity,
             )
             aggs = fetch_customer_aggregates(
                 session,
@@ -286,12 +340,17 @@ class R3ReportsService:
         end_date: Optional[str] = None,
         granularity: Optional[str] = None,
     ) -> ReportsTrendsOut:
-        assert_shop_permission(ctx, PERM_REPORT_VIEW)
         session = self.session_factory()
         try:
             begin_consistent_read_snapshot(session)
             shop, win = self._load_shop_and_window(
-                session, ctx, preset=preset, start_date=start_date, end_date=end_date, granularity=granularity
+                session,
+                ctx,
+                permission=PERM_REPORT_VIEW,
+                preset=preset,
+                start_date=start_date,
+                end_date=end_date,
+                granularity=granularity,
             )
             aggs = fetch_customer_aggregates(
                 session,
@@ -328,6 +387,7 @@ class R3ReportsService:
             customer_name=a.customer_name,
             masked_phone=mask_phone_display(a.phone),
             is_archived=a.is_archived,
+            existed_in_period=a.existed_in_period,
             opening_balance_paise=a.opening_balance_paise,
             gross_credit_paise=a.gross_credit_paise,
             gross_repayments_paise=a.gross_repayments_paise,
@@ -347,50 +407,6 @@ class R3ReportsService:
             activity_bucket=bucket,
         )
 
-    def _filter_and_sort_customers(
-        self,
-        aggs: list[CustomerAggregateRow],
-        *,
-        search: Optional[str] = None,
-        balance_status: Optional[str] = None,
-        archived_filter: Optional[str] = None,
-        min_balance_paise: Optional[int] = None,
-        max_balance_paise: Optional[int] = None,
-        sort_by: str = "closing_balance",
-    ) -> list[CustomerAggregateRow]:
-        out = aggs
-        if search and search.strip():
-            q = search.strip().lower()
-            out = [a for a in out if q in a.customer_name.lower() or q in a.phone]
-        if balance_status:
-            bs = balance_status.strip().lower()
-            if bs == "outstanding":
-                out = [a for a in out if a.current_outstanding_paise > 0]
-            elif bs == "settled":
-                out = [a for a in out if a.current_outstanding_paise == 0]
-        if archived_filter:
-            af = archived_filter.strip().lower()
-            if af == "active":
-                out = [a for a in out if not a.is_archived]
-            elif af == "archived":
-                out = [a for a in out if a.is_archived]
-        if min_balance_paise is not None:
-            out = [a for a in out if a.current_outstanding_paise >= min_balance_paise]
-        if max_balance_paise is not None:
-            out = [a for a in out if a.current_outstanding_paise <= max_balance_paise]
-
-        if sort_by == "name":
-            out.sort(key=lambda a: (a.customer_name.lower(), a.customer_id))
-        elif sort_by == "gross_credit":
-            out.sort(key=lambda a: (-a.gross_credit_paise, a.customer_name.lower(), a.customer_id))
-        elif sort_by == "gross_repayments":
-            out.sort(key=lambda a: (-a.gross_repayments_paise, a.customer_name.lower(), a.customer_id))
-        elif sort_by == "current_outstanding":
-            out.sort(key=lambda a: (-a.current_outstanding_paise, a.customer_name.lower(), a.customer_id))
-        else:
-            out.sort(key=lambda a: (-a.closing_balance_paise, a.customer_name.lower(), a.customer_id))
-        return out
-
     def get_customers_report(
         self,
         ctx: ShopContext,
@@ -408,22 +424,24 @@ class R3ReportsService:
         limit: int = 50,
         offset: int = 0,
     ) -> ReportsCustomersOut:
-        assert_shop_permission(ctx, PERM_REPORT_VIEW)
         session = self.session_factory()
         try:
             begin_consistent_read_snapshot(session)
             shop, win = self._load_shop_and_window(
-                session, ctx, preset=preset, start_date=start_date, end_date=end_date, granularity=granularity
+                session,
+                ctx,
+                permission=PERM_REPORT_VIEW,
+                preset=preset,
+                start_date=start_date,
+                end_date=end_date,
+                granularity=granularity,
             )
-            aggs = fetch_customer_aggregates(
+            filtered = fetch_customer_aggregates(
                 session,
                 shop_id=shop.id,
                 start_utc=win.start_utc,
                 effective_end_utc=win.effective_end_utc,
                 snapshot_as_of_utc=win.snapshot_as_of_utc,
-            )
-            filtered = self._filter_and_sort_customers(
-                aggs,
                 search=search,
                 balance_status=balance_status,
                 archived_filter=archived_filter,
@@ -453,12 +471,17 @@ class R3ReportsService:
         end_date: Optional[str] = None,
         granularity: Optional[str] = None,
     ) -> CustomerReportItemOut:
-        assert_shop_permission(ctx, PERM_REPORT_VIEW)
         session = self.session_factory()
         try:
             begin_consistent_read_snapshot(session)
             shop, win = self._load_shop_and_window(
-                session, ctx, preset=preset, start_date=start_date, end_date=end_date, granularity=granularity
+                session,
+                ctx,
+                permission=PERM_REPORT_VIEW,
+                preset=preset,
+                start_date=start_date,
+                end_date=end_date,
+                granularity=granularity,
             )
             cust = session.scalar(
                 select(Customer).where(Customer.id == customer_id, Customer.shop_id == shop.id)
@@ -480,15 +503,21 @@ class R3ReportsService:
             session.close()
 
     def _build_ranking(
-        self, rows: list[CustomerAggregateRow], value_fn: Callable[[CustomerAggregateRow], int], *, top_n: int = 10
+        self,
+        rows: list[CustomerAggregateRow],
+        value_fn: Callable[[CustomerAggregateRow], int],
+        *,
+        metric_unit: str = "PAISE",
+        top_n: int = 10,
     ) -> list[CustomerRankingItemOut]:
         positive = [r for r in rows if value_fn(r) > 0]
         positive.sort(key=lambda r: (-value_fn(r), r.customer_name.lower(), r.customer_id))
-        top = positive[:top_n]
+        # Compute tie counts across ALL eligible positive records BEFORE top_n truncation
         counts: dict[int, int] = {}
-        for r in top:
+        for r in positive:
             v = value_fn(r)
             counts[v] = counts.get(v, 0) + 1
+        top = positive[:top_n]
         out: list[CustomerRankingItemOut] = []
         last_val: Optional[int] = None
         rank = 0
@@ -504,7 +533,9 @@ class R3ReportsService:
                     customer_id=r.customer_id,
                     customer_name=r.customer_name,
                     is_archived=r.is_archived,
-                    value_paise=v,
+                    value_paise=v if metric_unit == "PAISE" else 0,
+                    metric_value=v,
+                    metric_unit=metric_unit,
                     tx_count=r.period_tx_count,
                     last_transaction_at=_utc_iso(r.last_transaction_at),
                 )
@@ -520,12 +551,17 @@ class R3ReportsService:
         end_date: Optional[str] = None,
         granularity: Optional[str] = None,
     ) -> ReportsBalanceDistributionOut:
-        assert_shop_permission(ctx, PERM_REPORT_VIEW)
         session = self.session_factory()
         try:
             begin_consistent_read_snapshot(session)
             shop, win = self._load_shop_and_window(
-                session, ctx, preset=preset, start_date=start_date, end_date=end_date, granularity=granularity
+                session,
+                ctx,
+                permission=PERM_REPORT_VIEW,
+                preset=preset,
+                start_date=start_date,
+                end_date=end_date,
+                granularity=granularity,
             )
             aggs = fetch_customer_aggregates(
                 session,
@@ -535,7 +571,8 @@ class R3ReportsService:
                 snapshot_as_of_utc=win.snapshot_as_of_utc,
             )
             band_defs = [
-                ("ZERO", "₹0 (Settled)", lambda b: b <= 0),
+                ("NEGATIVE", "Negative (Legacy Advance)", lambda b: b < 0),
+                ("ZERO", "₹0 (Settled)", lambda b: b == 0),
                 ("UP_TO_1000", "₹0.01 – ₹1,000", lambda b: 1 <= b <= 100_000),
                 ("1000_TO_5000", "₹1,000.01 – ₹5,000", lambda b: 100_001 <= b <= 500_000),
                 ("5000_TO_10000", "₹5,000.01 – ₹10,000", lambda b: 500_001 <= b <= 1_000_000),
@@ -546,7 +583,9 @@ class R3ReportsService:
             bands: list[BalanceBandOut] = []
             for key, lbl, pred in band_defs:
                 matched = [a for a in aggs if pred(a.current_outstanding_paise)]
-                band_amt = sum(max(0, a.current_outstanding_paise) for a in matched)
+                if key == "NEGATIVE" and not matched:
+                    continue
+                band_amt = sum(a.current_outstanding_paise for a in matched)
                 bands.append(
                     BalanceBandOut(
                         band_key=key,
@@ -554,15 +593,25 @@ class R3ReportsService:
                         customer_count=len(matched),
                         total_outstanding_paise=band_amt,
                         pct_of_customers=compute_ratio_pct(len(matched), total_cust) or "0.00",
-                        pct_of_positive_outstanding=compute_ratio_pct(band_amt, total_pos_out),
+                        pct_of_positive_outstanding=(
+                            compute_ratio_pct(band_amt, total_pos_out) if band_amt >= 0 else None
+                        ),
                     )
                 )
 
             rankings = CustomerRankingsOut(
-                highest_outstanding=self._build_ranking(aggs, lambda a: a.current_outstanding_paise),
-                highest_gross_credit=self._build_ranking(aggs, lambda a: a.gross_credit_paise),
-                highest_gross_repayments=self._build_ranking(aggs, lambda a: a.gross_repayments_paise),
-                most_active=self._build_ranking(aggs, lambda a: a.period_tx_count),
+                highest_outstanding=self._build_ranking(
+                    aggs, lambda a: a.current_outstanding_paise, metric_unit="PAISE"
+                ),
+                highest_gross_credit=self._build_ranking(
+                    aggs, lambda a: a.gross_credit_paise, metric_unit="PAISE"
+                ),
+                highest_gross_repayments=self._build_ranking(
+                    aggs, lambda a: a.gross_repayments_paise, metric_unit="PAISE"
+                ),
+                most_active=self._build_ranking(
+                    aggs, lambda a: a.period_tx_count, metric_unit="COUNT"
+                ),
             )
             return ReportsBalanceDistributionOut(
                 metadata=self._metadata("balance_distribution", shop, win),
@@ -699,12 +748,17 @@ class R3ReportsService:
         limit: int = 50,
         offset: int = 0,
     ) -> ReportsTransactionsOut:
-        assert_shop_permission(ctx, PERM_REPORT_VIEW)
         session = self.session_factory()
         try:
             begin_consistent_read_snapshot(session)
             shop, win = self._load_shop_and_window(
-                session, ctx, preset=preset, start_date=start_date, end_date=end_date, granularity=granularity
+                session,
+                ctx,
+                permission=PERM_REPORT_VIEW,
+                preset=preset,
+                start_date=start_date,
+                end_date=end_date,
+                granularity=granularity,
             )
             total, items = self._query_transactions(
                 session,
@@ -738,12 +792,17 @@ class R3ReportsService:
         channel: Optional[str] = None,
         delivery_namespace: Optional[str] = None,
     ) -> ReportsRemindersOut:
-        assert_shop_permission(ctx, PERM_REPORT_VIEW)
         session = self.session_factory()
         try:
             begin_consistent_read_snapshot(session)
             shop, win = self._load_shop_and_window(
-                session, ctx, preset=preset, start_date=start_date, end_date=end_date, granularity=granularity
+                session,
+                ctx,
+                permission=PERM_REPORT_VIEW,
+                preset=preset,
+                start_date=start_date,
+                end_date=end_date,
+                granularity=granularity,
             )
             breakdowns, total_logical, total_attempts = fetch_reminder_analytics(
                 session,
@@ -782,30 +841,40 @@ class R3ReportsService:
         channel: Optional[str] = None,
         delivery_namespace: Optional[str] = None,
     ) -> tuple[str, bytes]:
-        assert_shop_permission(ctx, PERM_REPORT_EXPORT)
         rt = (report_type or "").strip().lower()
         session = self.session_factory()
         try:
             begin_consistent_read_snapshot(session)
             shop, win = self._load_shop_and_window(
-                session, ctx, preset=preset, start_date=start_date, end_date=end_date, granularity=granularity
+                session,
+                ctx,
+                permission=PERM_REPORT_EXPORT,
+                preset=preset,
+                start_date=start_date,
+                end_date=end_date,
+                granularity=granularity,
             )
             filename = safe_export_filename(rt, shop.id, win.start_date.isoformat(), win.end_date.isoformat())
+            period_label = f"{win.start_date.isoformat()}..{win.end_date.isoformat()}"
+            as_of_iso = win.snapshot_as_of_utc.isoformat()
 
             if rt in ("balances", "customer_activity"):
-                aggs = fetch_customer_aggregates(
+                # Bounded SQL fetch: limit=MAX_EXPORT_ROWS + 1 prevents materializing >10,000 rows
+                filtered = fetch_customer_aggregates(
                     session,
                     shop_id=shop.id,
                     start_utc=win.start_utc,
                     effective_end_utc=win.effective_end_utc,
                     snapshot_as_of_utc=win.snapshot_as_of_utc,
-                )
-                filtered = self._filter_and_sort_customers(
-                    aggs, search=search, balance_status=balance_status, archived_filter=archived_filter
+                    search=search,
+                    balance_status=balance_status,
+                    archived_filter=archived_filter,
+                    limit=MAX_EXPORT_ROWS + 1,
+                    offset=0,
                 )
                 if len(filtered) > MAX_EXPORT_ROWS:
                     raise R3ReportError(
-                        f"Export contains {len(filtered)} rows, exceeding maximum {MAX_EXPORT_ROWS}.",
+                        f"Export exceeds maximum {MAX_EXPORT_ROWS} matching rows. Narrow your filters.",
                         status_code=400,
                     )
                 headers = [
@@ -823,6 +892,8 @@ class R3ReportsService:
                     "Closing Balance (INR)",
                     "Current Outstanding (INR)",
                     "Period Tx Count",
+                    "Period",
+                    "Report As Of (UTC)",
                 ]
                 rows = [
                     [
@@ -840,6 +911,8 @@ class R3ReportsService:
                         paise_to_decimal_str(a.closing_balance_paise),
                         paise_to_decimal_str(a.current_outstanding_paise),
                         a.period_tx_count,
+                        period_label,
+                        as_of_iso,
                     ]
                     for a in filtered
                 ]
@@ -876,6 +949,8 @@ class R3ReportsService:
                     "Source",
                     "Note",
                     "Timestamp (UTC)",
+                    "Period",
+                    "Report As Of (UTC)",
                 ]
                 rows = [
                     [
@@ -891,6 +966,8 @@ class R3ReportsService:
                         t.source,
                         t.note,
                         t.created_at,
+                        period_label,
+                        as_of_iso,
                     ]
                     for t in items
                 ]
@@ -920,6 +997,8 @@ class R3ReportsService:
                     "Net Movement (INR)",
                     "Closing Balance (INR)",
                     "Tx Count",
+                    "Period",
+                    "Report As Of (UTC)",
                 ]
                 rows = [
                     [
@@ -935,6 +1014,8 @@ class R3ReportsService:
                         paise_to_decimal_str(b["net_movement_paise"]),
                         paise_to_decimal_str(b["closing_balance_paise"]),
                         b["transaction_count"],
+                        period_label,
+                        as_of_iso,
                     ]
                     for b in buckets
                 ]
@@ -964,6 +1045,8 @@ class R3ReportsService:
                     "Delivery Unknown",
                     "Provider Accepted",
                     "Delivered",
+                    "Period",
+                    "Report As Of (UTC)",
                 ]
                 rows = [
                     [
@@ -980,6 +1063,8 @@ class R3ReportsService:
                         b["delivery_unknown_count"],
                         b["provider_accepted_count"],
                         b["delivered_count"],
+                        period_label,
+                        as_of_iso,
                     ]
                     for b in breakdowns
                 ]
@@ -1004,18 +1089,18 @@ class R3ReportsService:
                 net_p = gp - pr
                 net_m = net_c - net_p
                 close_b = open_b + net_m
-                headers = ["Metric", "Amount (INR)", "Amount (Paise)"]
+                headers = ["Metric", "Amount (INR)", "Amount (Paise)", "Period", "Report As Of (UTC)"]
                 rows = [
-                    ["Opening Balance", paise_to_decimal_str(open_b), open_b],
-                    ["Gross Credit Issued", paise_to_decimal_str(gc), gc],
-                    ["Gross Repayments Collected", paise_to_decimal_str(gp), gp],
-                    ["Credit Reversals", paise_to_decimal_str(cr), cr],
-                    ["Payment Reversals", paise_to_decimal_str(pr), pr],
-                    ["Net Credit", paise_to_decimal_str(net_c), net_c],
-                    ["Net Repayments", paise_to_decimal_str(net_p), net_p],
-                    ["Net Balance Movement", paise_to_decimal_str(net_m), net_m],
-                    ["Closing Balance", paise_to_decimal_str(close_b), close_b],
-                    ["Current Shop Outstanding", paise_to_decimal_str(cur_out), cur_out],
+                    ["Opening Balance", paise_to_decimal_str(open_b), open_b, period_label, as_of_iso],
+                    ["Gross Credit Issued", paise_to_decimal_str(gc), gc, period_label, as_of_iso],
+                    ["Gross Repayments Collected", paise_to_decimal_str(gp), gp, period_label, as_of_iso],
+                    ["Credit Reversals", paise_to_decimal_str(cr), cr, period_label, as_of_iso],
+                    ["Payment Reversals", paise_to_decimal_str(pr), pr, period_label, as_of_iso],
+                    ["Net Credit", paise_to_decimal_str(net_c), net_c, period_label, as_of_iso],
+                    ["Net Repayments", paise_to_decimal_str(net_p), net_p, period_label, as_of_iso],
+                    ["Net Balance Movement", paise_to_decimal_str(net_m), net_m, period_label, as_of_iso],
+                    ["Closing Balance", paise_to_decimal_str(close_b), close_b, period_label, as_of_iso],
+                    ["Current Shop Outstanding", paise_to_decimal_str(cur_out), cur_out, period_label, as_of_iso],
                 ]
                 return filename, build_csv_bytes(headers, rows, numeric_columns=frozenset({1, 2}))
 
