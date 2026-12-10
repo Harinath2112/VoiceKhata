@@ -919,3 +919,57 @@ test('Phase 14 monthly reminder settings, summary, retry APIs and i18n parity', 
     globalThis.fetch = origFetch;
   }
 });
+
+test('Phase 15 provider readiness API client and 5-language readiness i18n keys', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        execution_mode: 'SIMULATION',
+        live_enabled: false,
+        simulation: { provider: 'SIMULATED_LOCAL', ready: true, mode: 'SIMULATION' },
+        whatsapp: {
+          provider: 'META_CLOUD_API',
+          configured: false,
+          live_ready: false,
+          webhook_secret_configured: false,
+          sender_ref: '',
+          missing_env_vars: ['VOICEKHATA_WA_ACCESS_TOKEN'],
+        },
+        sms: {
+          provider: 'TWILIO_PROGRAMMABLE_SMS',
+          configured: false,
+          live_ready: false,
+          dlt_configured: false,
+          webhook_secret_configured: false,
+          sender_ref: '',
+          missing_env_vars: ['VOICEKHATA_TWILIO_ACCOUNT_SID'],
+        },
+        limits: {
+          daily_shop_cap: 250,
+          monthly_shop_cap: 2000,
+          monthly_budget_paise: 100000,
+          per_minute_rate_limit: 30,
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    )) as typeof fetch;
+
+  try {
+    const rd = await r3Api.getReminderProviderReadiness('tok');
+    assert.equal(rd.live_enabled, false);
+    assert.equal(rd.simulation.ready, true);
+    assert.equal(rd.whatsapp.configured, false);
+
+    for (const locale of SUPPORTED_LOCALES) {
+      assert.ok(translate(locale, 'reminders.providerReadinessTitle').length > 0);
+      assert.ok(translate(locale, 'reminders.liveDisabledBadge').length > 0);
+      assert.ok(translate(locale, 'reminders.providerConfigured').length > 0);
+      assert.ok(translate(locale, 'reminders.providerNotConfigured').length > 0);
+      assert.ok(translate(locale, 'reminders.simulationReadyBadge').length > 0);
+      assert.ok(translate(locale, 'reminders.attemptsLabel').length > 0);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

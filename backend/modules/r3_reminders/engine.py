@@ -17,6 +17,7 @@ from backend.db.models import (
     Customer,
     CustomerConsent,
     LedgerTransaction,
+    ReminderDeliveryAttempt,
     ReminderDeliveryLog,
     ReminderJob,
     Shop,
@@ -116,9 +117,12 @@ class MonthlyReminderEngine:
         customer_ids: Optional[list[int]] = None,
         require_shop_auto_enabled: bool = False,
         actor_user_id: Optional[int] = None,
+        processing_origin: Optional[str] = None,
+        delivery_namespace: str = SIMULATION_NAMESPACE,
     ) -> tuple[Optional[int], int]:
         """Idempotently create a monthly ReminderJob and PENDING ReminderDeliveryLog rows."""
         now = _ensure_utc(self._now())
+        origin = processing_origin or ("SCHEDULED" if require_shop_auto_enabled else "MANUAL")
         session = self.session_factory()
         try:
             dialect = session.get_bind().dialect.name
@@ -134,14 +138,14 @@ class MonthlyReminderEngine:
                 select(ReminderJob).where(
                     ReminderJob.shop_id == shop_id,
                     ReminderJob.billing_period == billing_period,
-                    ReminderJob.delivery_namespace == SIMULATION_NAMESPACE,
+                    ReminderJob.delivery_namespace == delivery_namespace,
                 )
             )
             if job is None:
                 job = ReminderJob(
                     shop_id=shop_id,
                     billing_period=billing_period,
-                    delivery_namespace=SIMULATION_NAMESPACE,
+                    delivery_namespace=delivery_namespace,
                     scheduled_at=_ensure_utc(scheduled_at_utc),
                     status="PENDING",
                     retry_count=0,
@@ -157,7 +161,7 @@ class MonthlyReminderEngine:
                         select(ReminderJob).where(
                             ReminderJob.shop_id == shop_id,
                             ReminderJob.billing_period == billing_period,
-                            ReminderJob.delivery_namespace == SIMULATION_NAMESPACE,
+                            ReminderJob.delivery_namespace == delivery_namespace,
                         )
                     )
                     if job is None:
@@ -184,7 +188,7 @@ class MonthlyReminderEngine:
                     select(ReminderDeliveryLog).where(
                         ReminderDeliveryLog.shop_id == shop_id,
                         ReminderDeliveryLog.billing_period == billing_period,
-                        ReminderDeliveryLog.delivery_namespace == SIMULATION_NAMESPACE,
+                        ReminderDeliveryLog.delivery_namespace == delivery_namespace,
                     )
                 ).all()
             }
@@ -223,16 +227,18 @@ class MonthlyReminderEngine:
                         customer_id=c.id,
                         channel=norm_ch,
                         billing_period=billing_period,
-                        delivery_namespace=SIMULATION_NAMESPACE,
+                        delivery_namespace=delivery_namespace,
                         status="PENDING",
                         attempt_count=0,
                         eligibility_reason=ELIGIBLE,
                         planned_amount_paise=bal,
                         recipient_phone=elig.normalized_phone,
                         consent_granted_at=elig.consent_granted_at,
+                        consent_revision=elig.consent_revision or 1,
+                        processing_origin=origin,
                         message_language=rendered.language,
                         template_version=TEMPLATE_VERSION,
-                        is_simulated=True,
+                        is_simulated=(delivery_namespace == SIMULATION_NAMESPACE),
                         message_text=rendered.text,
                         created_at=now,
                         updated_at=now,
@@ -273,6 +279,11 @@ class MonthlyReminderEngine:
         limit: int = 25,
         shop_id: Optional[int] = None,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
+        billing_period: Optional[str] = None,
+        channel: Optional[str] = None,
+        customer_ids: Optional[list[int]] = None,
+        delivery_namespace: Optional[str] = SIMULATION_NAMESPACE,
+        processing_origin: Optional[str] = None,
     ) -> list[tuple[int, str]]:
         """Atomically claim due PENDING, RETRY_PENDING, or expired-lease PROCESSING logs."""
         now = _ensure_utc(self._now())
@@ -297,12 +308,21 @@ class MonthlyReminderEngine:
                     ReminderDeliveryLog.lease_expires_at <= now,
                 ),
             )
-            stmt = select(ReminderDeliveryLog).where(
-                ReminderDeliveryLog.delivery_namespace == SIMULATION_NAMESPACE,
-                due_cond,
-            )
+            stmt = select(ReminderDeliveryLog).where(due_cond)
+            if delivery_namespace is not None:
+                stmt = stmt.where(ReminderDeliveryLog.delivery_namespace == delivery_namespace)
             if shop_id is not None:
                 stmt = stmt.where(ReminderDeliveryLog.shop_id == shop_id)
+            if billing_period is not None:
+                stmt = stmt.where(ReminderDeliveryLog.billing_period == billing_period)
+            if channel is not None:
+                stmt = stmt.where(ReminderDeliveryLog.channel == channel.upper())
+            if customer_ids is not None:
+                if not customer_ids:
+                    return []
+                stmt = stmt.where(ReminderDeliveryLog.customer_id.in_(customer_ids))
+            if processing_origin is not None:
+                stmt = stmt.where(ReminderDeliveryLog.processing_origin == processing_origin)
             stmt = stmt.order_by(
                 ReminderDeliveryLog.attempt_count.asc(),
                 ReminderDeliveryLog.id.asc(),
@@ -401,6 +421,7 @@ class MonthlyReminderEngine:
                 require_shop_auto_enabled=require_shop_auto_enabled,
                 expected_phone_snapshot=log_row.recipient_phone,
                 expected_consent_at=log_row.consent_granted_at,
+                expected_consent_revision=log_row.consent_revision,
             )
 
             if not elig.eligible:
@@ -443,7 +464,34 @@ class MonthlyReminderEngine:
             log_row.claim_token = None
             log_row.lease_expires_at = None
             log_row.is_simulated = True
+            log_row.provider_name = f"SIMULATED_{log_row.channel}"
+            log_row.provider_template_id = rendered.template_id
+            log_row.outcome_code = outcome.error_code or ("SIMULATED_OK" if outcome.success else "SIMULATED_ERROR")
             log_row.updated_at = now
+
+            session.add(
+                ReminderDeliveryAttempt(
+                    log_id=log_row.id,
+                    shop_id=log_row.shop_id,
+                    channel=log_row.channel,
+                    delivery_namespace=log_row.delivery_namespace,
+                    attempt_id=f"r3:{log_row.id}:{next_attempt}:{uuid.uuid4().hex[:8]}",
+                    attempt_number=next_attempt,
+                    provider_name=f"SIMULATED_{log_row.channel}",
+                    started_at=now,
+                    provider_ack_at=now if outcome.success else None,
+                    completed_at=now,
+                    status="ACCEPTED" if outcome.success else ("RETRYABLE_FAILURE" if outcome.retryable else "PERMANENT_FAILURE"),
+                    outcome_code=log_row.outcome_code,
+                    provider_message_id=outcome.provider_ref,
+                    consent_revision_snapshot=log_row.consent_revision,
+                    amount_snapshot_paise=current_bal,
+                    retryable=bool(outcome.retryable),
+                    estimated_cost_minor_units=0,
+                    cost_currency="INR",
+                    created_at=now,
+                )
+            )
 
             if outcome.success:
                 log_row.status = "SIMULATED"

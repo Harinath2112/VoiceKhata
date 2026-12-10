@@ -336,6 +336,12 @@ export interface TranslationDictionary {
     pendingFailedCard: string;
     retryAction: string;
     filterAllStatuses: string;
+    providerReadinessTitle: string;
+    liveDisabledBadge: string;
+    providerConfigured: string;
+    providerNotConfigured: string;
+    simulationReadyBadge: string;
+    attemptsLabel: string;
   };
   team: {
     title: string;

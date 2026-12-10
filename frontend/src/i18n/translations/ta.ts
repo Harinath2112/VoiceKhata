@@ -334,6 +334,12 @@ export const ta: TranslationDictionary = {
     pendingFailedCard: 'நிலுவை / தோல்வி',
     retryAction: 'மீண்டும் முயற்சி',
     filterAllStatuses: 'அனைத்து நிலைகளும்',
+    providerReadinessTitle: 'செய்தி வழங்குநர் தயார்நிலை',
+    liveDisabledBadge: 'நேரடி அனுப்புதல் முடக்கப்பட்டது (சிமுலேஷன் மட்டும்)',
+    providerConfigured: 'கட்டமைக்கப்பட்டது',
+    providerNotConfigured: 'கட்டமைக்கப்படவில்லை',
+    simulationReadyBadge: 'உள்ளூர் சிமுலேஷன் தயார்',
+    attemptsLabel: 'முயற்சிகள்',
   },
   team: {
     title: 'குழு நிர்வாகம்',

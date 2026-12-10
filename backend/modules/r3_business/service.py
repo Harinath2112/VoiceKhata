@@ -44,6 +44,7 @@ from backend.db.models import (
     Customer,
     CustomerConsent,
     LedgerTransaction,
+    ReminderDeliveryAttempt,
     ReminderDeliveryLog,
     ReminderJob,
     Shop,
@@ -778,6 +779,11 @@ class R3BusinessService:
                         is_consented=wa_consent,
                         consented_at=now if wa_consent else None,
                         consent_source="manual",
+                        consent_revision=1,
+                        consent_purpose="MONTHLY_BALANCE_REMINDER",
+                        consent_recipient_phone=(phone or "") if wa_consent else "",
+                        actor_user_id=ctx.user_id,
+                        notice_version="v1",
                         updated_at=now,
                     ),
                     CustomerConsent(
@@ -787,6 +793,11 @@ class R3BusinessService:
                         is_consented=sms_consent,
                         consented_at=now if sms_consent else None,
                         consent_source="manual",
+                        consent_revision=1,
+                        consent_purpose="MONTHLY_BALANCE_REMINDER",
+                        consent_recipient_phone=(phone or "") if sms_consent else "",
+                        actor_user_id=ctx.user_id,
+                        notice_version="v1",
                         updated_at=now,
                     ),
                 ]
@@ -1010,7 +1021,18 @@ class R3BusinessService:
                         for c_row in active_consents:
                             c_row.is_consented = False
                             c_row.revoked_at = now
+                            c_row.consent_revision = int(c_row.consent_revision or 1) + 1
+                            c_row.consent_recipient_phone = ""
+                            c_row.actor_user_id = ctx.user_id
                             c_row.updated_at = now
+                        pending_logs = []
+                        for pl in pending_logs:
+                            pl.status = "CANCELLED"
+                            pl.eligibility_reason = "PHONE_CHANGED_AFTER_CONSENT"
+                            pl.claim_token = None
+                            pl.lease_expires_at = None
+                            pl.completed_at = now
+                            pl.updated_at = now
                         self._log_audit(
                             session,
                             shop_id=ctx.shop_id,
@@ -1218,12 +1240,32 @@ class R3BusinessService:
                         customer_id=customer.id,
                         channel=channel,
                         is_consented=opted,
+                        consented_at=now if opted else None,
+                        revoked_at=None if opted else now,
+                        consent_source="manual",
+                        consent_revision=1,
+                        consent_purpose="MONTHLY_BALANCE_REMINDER",
+                        consent_recipient_phone=(customer.phone or "") if opted else "",
+                        actor_user_id=ctx.user_id,
+                        notice_version="v1",
                         updated_at=now,
                     )
                     session.add(row)
                 else:
                     row.is_consented = opted
+                    row.consent_revision = int(row.consent_revision or 1) + 1
+                    row.consent_purpose = "MONTHLY_BALANCE_REMINDER"
+                    row.consent_recipient_phone = (customer.phone or "") if opted else ""
+                    row.actor_user_id = ctx.user_id
+                    row.notice_version = "v1"
+                    if opted:
+                        row.consented_at = now
+                        row.revoked_at = None
+                    else:
+                        row.revoked_at = now
                     row.updated_at = now
+                if not opted:
+                    pass
 
             if updates:
                 self._log_audit(
@@ -3415,8 +3457,18 @@ class R3BusinessService:
             customer_ids=payload.customer_ids,
             require_shop_auto_enabled=False,
             actor_user_id=ctx.user_id,
+            processing_origin="MANUAL",
+            delivery_namespace=SIMULATION_NAMESPACE,
         )
-        claimed = rem_engine.claim_due_logs(limit=200, shop_id=ctx.shop_id)
+        claimed = rem_engine.claim_due_logs(
+            limit=200,
+            shop_id=ctx.shop_id,
+            billing_period=billing_period,
+            channel=payload.channel,
+            customer_ids=payload.customer_ids,
+            delivery_namespace=SIMULATION_NAMESPACE,
+            processing_origin="MANUAL",
+        )
         for log_id, tok in claimed:
             rem_engine.process_claimed_log(
                 log_id=log_id,
@@ -3427,14 +3479,15 @@ class R3BusinessService:
 
         session = self.session_factory()
         try:
-            logs = session.scalars(
-                select(ReminderDeliveryLog).where(
-                    ReminderDeliveryLog.shop_id == ctx.shop_id,
-                    ReminderDeliveryLog.billing_period == billing_period,
-                    ReminderDeliveryLog.channel == payload.channel,
-                    ReminderDeliveryLog.delivery_namespace == SIMULATION_NAMESPACE,
-                )
-            ).all()
+            logs_stmt = select(ReminderDeliveryLog).where(
+                ReminderDeliveryLog.shop_id == ctx.shop_id,
+                ReminderDeliveryLog.billing_period == billing_period,
+                ReminderDeliveryLog.channel == payload.channel,
+                ReminderDeliveryLog.delivery_namespace == SIMULATION_NAMESPACE,
+            )
+            if payload.customer_ids is not None:
+                logs_stmt = logs_stmt.where(ReminderDeliveryLog.customer_id.in_(payload.customer_ids))
+            logs = session.scalars(logs_stmt).all()
             names = {
                 c.id: c.name
                 for c in session.scalars(select(Customer).where(Customer.shop_id == ctx.shop_id)).all()
@@ -3496,8 +3549,13 @@ class R3BusinessService:
             )
             if log_row is None:
                 raise R3BusinessError("Reminder log not found in this shop.", status_code=404)
-            if log_row.status in ("SIMULATED", "SENT", "DELIVERED"):
+            if log_row.status in ("SIMULATED", "TEST_COMPLETED", "PROVIDER_ACCEPTED", "SENT", "DELIVERED", "READ"):
                 raise R3BusinessError("Completed reminders cannot be retried.", status_code=400)
+            if log_row.status == "DELIVERY_UNKNOWN":
+                raise R3BusinessError(
+                    "Ambiguous provider delivery cannot be blindly retried; wait for webhook reconciliation.",
+                    status_code=409,
+                )
             if log_row.status == "FAILED_PERMANENT" or log_row.attempt_count >= MAX_REMINDER_ATTEMPTS:
                 raise R3BusinessError("Permanent failure cannot be retried.", status_code=400)
             if log_row.status not in ("RETRY_PENDING", "FAILED", "PENDING"):
@@ -3571,6 +3629,8 @@ class R3BusinessService:
                     billing_period=row.billing_period,
                     channel=row.channel,
                     delivery_namespace=row.delivery_namespace,
+                    processing_origin=getattr(row, "processing_origin", "MANUAL") or "MANUAL",
+                    consent_revision=int(getattr(row, "consent_revision", 1) or 1),
                     status=row.status,
                     attempt_count=int(row.attempt_count),
                     next_retry_at=_ensure_utc(row.next_retry_at).isoformat() if row.next_retry_at else None,
@@ -3582,12 +3642,60 @@ class R3BusinessService:
                     processed_amount_paise=row.processed_amount_paise,
                     message_language=row.message_language,
                     template_version=row.template_version,
+                    provider_name=getattr(row, "provider_name", None),
                     provider_message_id=row.provider_message_id,
+                    outcome_code=getattr(row, "outcome_code", None),
                     is_simulated=bool(row.is_simulated),
                     message_text=row.message_text,
                     created_at=_ensure_utc(row.created_at).isoformat(),
                 )
                 for row in logs
+            ]
+        finally:
+            session.close()
+
+    def get_reminder_provider_readiness(self, ctx: ShopContext) -> dict[str, Any]:
+        assert_shop_permission(ctx, PERM_REMINDER_VIEW)
+        from backend.modules.r3_reminders.config import validate_provider_readiness
+
+        return validate_provider_readiness()
+
+    def list_reminder_attempts(
+        self,
+        ctx: ShopContext,
+        *,
+        delivery_log_id: Optional[int] = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        assert_shop_permission(ctx, PERM_REMINDER_VIEW)
+        session = self.session_factory()
+        try:
+            stmt = select(ReminderDeliveryAttempt).where(
+                ReminderDeliveryAttempt.shop_id == ctx.shop_id
+            )
+            if delivery_log_id is not None:
+                stmt = stmt.where(ReminderDeliveryAttempt.log_id == delivery_log_id)
+            rows = session.scalars(
+                stmt.order_by(desc(ReminderDeliveryAttempt.id)).limit(limit)
+            ).all()
+            return [
+                {
+                    "id": r.id,
+                    "log_id": r.log_id,
+                    "shop_id": r.shop_id,
+                    "channel": r.channel,
+                    "delivery_namespace": r.delivery_namespace,
+                    "attempt_id": r.attempt_id,
+                    "attempt_number": int(r.attempt_number),
+                    "provider_name": r.provider_name,
+                    "status": r.status,
+                    "provider_message_id": r.provider_message_id,
+                    "outcome_code": r.outcome_code,
+                    "retryable": bool(r.retryable),
+                    "started_at": _ensure_utc(r.started_at).isoformat(),
+                    "completed_at": _ensure_utc(r.completed_at).isoformat() if r.completed_at else None,
+                }
+                for r in rows
             ]
         finally:
             session.close()

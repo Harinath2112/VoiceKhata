@@ -334,6 +334,12 @@ export const kn: TranslationDictionary = {
     pendingFailedCard: 'ಬಾಕಿ / ವಿಫಲ',
     retryAction: 'ಮರುಪ್ರಯತ್ನಿಸಿ',
     filterAllStatuses: 'ಎಲ್ಲಾ ಸ್ಥಿತಿಗಳು',
+    providerReadinessTitle: 'ಮೆಸೇಜಿಂಗ್ ಪೂರೈಕೆದಾರರ ಸಿದ್ಧತೆ',
+    liveDisabledBadge: 'ಲೈವ್ ಕಳುಹಿಸುವಿಕೆ ನಿಷ್ಕ್ರಿಯ (ಸಿಮ್ಯುಲೇಶನ್ ಮಾತ್ರ)',
+    providerConfigured: 'ಕಾನ್ಫಿಗರ್ ಮಾಡಲಾಗಿದೆ',
+    providerNotConfigured: 'ಕಾನ್ಫಿಗರ್ ಮಾಡಲಾಗಿಲ್ಲ',
+    simulationReadyBadge: 'ಸ್ಥಳೀಯ ಸಿಮ್ಯುಲೇಶನ್ ಸಿದ್ಧ',
+    attemptsLabel: 'ಪ್ರಯತ್ನಗಳು',
   },
   team: {
     title: 'ತಂಡದ ನಿರ್ವಹಣೆ',

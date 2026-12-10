@@ -385,6 +385,8 @@ export interface R3ReminderLog {
   billing_period: string;
   channel: string;
   delivery_namespace?: string;
+  processing_origin?: string;
+  consent_revision?: number;
   status: string;
   attempt_count?: number;
   next_retry_at?: string | null;
@@ -396,10 +398,45 @@ export interface R3ReminderLog {
   processed_amount_paise?: number | null;
   message_language?: string;
   template_version?: string;
+  provider_name?: string | null;
   provider_message_id?: string | null;
+  outcome_code?: string | null;
   is_simulated: boolean;
   message_text: string;
   created_at: string;
+}
+
+export interface R3ProviderReadiness {
+  execution_mode: string;
+  live_enabled: boolean;
+  simulation: {
+    provider: string;
+    ready: boolean;
+    mode: string;
+  };
+  whatsapp: {
+    provider: string;
+    configured: boolean;
+    live_ready: boolean;
+    webhook_secret_configured: boolean;
+    sender_ref: string;
+    missing_env_vars: string[];
+  };
+  sms: {
+    provider: string;
+    configured: boolean;
+    live_ready: boolean;
+    dlt_configured: boolean;
+    webhook_secret_configured: boolean;
+    sender_ref: string;
+    missing_env_vars: string[];
+  };
+  limits: {
+    daily_shop_cap: number;
+    monthly_shop_cap: number;
+    monthly_budget_paise: number;
+    per_minute_rate_limit: number;
+  };
 }
 
 export interface R3ShopSettings {

@@ -334,6 +334,12 @@ export const en: TranslationDictionary = {
     pendingFailedCard: 'Pending / Failed',
     retryAction: 'Retry',
     filterAllStatuses: 'All statuses',
+    providerReadinessTitle: 'Messaging Provider Readiness',
+    liveDisabledBadge: 'Live Sending Disabled (Simulation Only)',
+    providerConfigured: 'Configured',
+    providerNotConfigured: 'Not configured',
+    simulationReadyBadge: 'Local Simulation Ready',
+    attemptsLabel: 'Attempts',
   },
   team: {
     title: 'Team Management',

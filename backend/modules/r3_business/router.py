@@ -26,6 +26,7 @@ from .schemas import (
     R3CustomerUpdate,
     R3DashboardSummaryOut,
     R3DuplicateWarningOut,
+    R3ReminderAttemptOut,
     R3ReminderDispatchOut,
     R3ReminderDispatchRequest,
     R3ReminderLogOut,
@@ -384,6 +385,26 @@ def create_r3_business_router(
     ) -> R3ReminderLogOut:
         try:
             return service.retry_reminder_log(ctx, log_id)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.get("/reminders/provider-readiness")
+    def get_reminder_provider_readiness(
+        ctx: ShopContext = Depends(get_current_shop),
+    ) -> dict:
+        try:
+            return service.get_reminder_provider_readiness(ctx)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.get("/reminders/attempts", response_model=list[R3ReminderAttemptOut])
+    def list_reminder_attempts(
+        delivery_log_id: Optional[int] = Query(default=None, ge=1),
+        limit: int = Query(default=50, ge=1, le=200),
+        ctx: ShopContext = Depends(get_current_shop),
+    ) -> list[R3ReminderAttemptOut]:
+        try:
+            return service.list_reminder_attempts(ctx, delivery_log_id=delivery_log_id, limit=limit)
         except R3BusinessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 

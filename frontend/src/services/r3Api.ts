@@ -7,6 +7,7 @@ import type {
   R3DashboardSummary,
   R3DuplicateWarning,
   R3Invitation,
+  R3ProviderReadiness,
   R3ReminderDispatchResult,
   R3ReminderLog,
   R3ReminderMonthlySummary,
@@ -511,6 +512,15 @@ export const r3Api = {
       { method: 'POST' },
       shopContext,
     );
+  },
+
+  getReminderProviderReadiness(
+    accessToken: string,
+    signal?: AbortSignal,
+  ): Promise<R3ProviderReadiness> {
+    return r3Request<R3ProviderReadiness>('/api/r3/reminders/provider-readiness', accessToken, {
+      signal,
+    });
   },
 
   getSettings(accessToken: string, signal?: AbortSignal): Promise<R3ShopSettings> {

@@ -334,6 +334,12 @@ export const hi: TranslationDictionary = {
     pendingFailedCard: 'लंबित / विफल',
     retryAction: 'पुनः प्रयास',
     filterAllStatuses: 'सभी स्थितियाँ',
+    providerReadinessTitle: 'मैसेजिंग प्रदाता तैयारी',
+    liveDisabledBadge: 'लाइव भेजना बंद है (केवल सिमुलेशन)',
+    providerConfigured: 'कॉन्फ़िगर किया गया',
+    providerNotConfigured: 'कॉन्फ़िगर नहीं',
+    simulationReadyBadge: 'लोकल सिमुलेशन तैयार',
+    attemptsLabel: 'प्रयास',
   },
   team: {
     title: 'टीम प्रबंधन',

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BellRing, CalendarClock, RefreshCw, Save, Send } from 'lucide-react';
+import { BellRing, CalendarClock, RefreshCw, Save, Send, ShieldCheck } from 'lucide-react';
 import { useTranslation } from '../../hooks/useTranslation';
 import { R3ApiError, r3Api } from '../../services/r3Api';
 import type {
   R3ChannelKind,
+  R3ProviderReadiness,
   R3ReminderDispatchResult,
   R3ReminderLog,
   R3ReminderMonthlySummary,
@@ -38,6 +39,7 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
   const [summary, setSummary] = useState<R3ReminderMonthlySummary | null>(null);
   const [previews, setPreviews] = useState<R3ReminderPreviewItem[]>([]);
   const [logs, setLogs] = useState<R3ReminderLog[]>([]);
+  const [readiness, setReadiness] = useState<R3ProviderReadiness | null>(null);
   const [dispatchResult, setDispatchResult] = useState<R3ReminderDispatchResult | null>(null);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -51,7 +53,7 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
       setLoading(true);
       setError(null);
       try {
-        const [s, sum, p, l] = await Promise.all([
+        const [s, sum, p, l, rd] = await Promise.all([
           r3Api.getReminderSettings(accessToken, signal),
           r3Api.getReminderMonthlySummary(accessToken, undefined, signal),
           r3Api.getReminderPreviews(accessToken, signal),
@@ -60,6 +62,7 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
             status: statusFilter || undefined,
             limit: 50,
           }),
+          r3Api.getReminderProviderReadiness(accessToken, signal),
         ]);
         if (signal?.aborted || s.shop_id !== shopId) return;
         setSettings(s);
@@ -70,6 +73,7 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
         setSummary(sum);
         setPreviews(p);
         setLogs(l);
+        setReadiness(rd);
       } catch (err) {
         if (signal?.aborted) return;
         setError(err instanceof R3ApiError ? mapError(err.status, err.detail) : mapError(undefined));
@@ -297,6 +301,48 @@ export function R3RemindersTab({ accessToken, shopId, shopContextVersion }: Prop
                 <Save className="h-3.5 w-3.5" />
                 {t('reminders.saveSettings')}
               </Button>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {readiness && (
+        <Card className="p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#0F172A]">
+              <ShieldCheck className="h-4 w-4 text-[#059669]" />
+              <span>{t('reminders.providerReadinessTitle')}</span>
+            </div>
+            <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 border border-amber-200">
+              {readiness.live_enabled ? readiness.execution_mode : t('reminders.liveDisabledBadge')}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 text-xs">
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-2.5">
+              <div className="font-semibold text-[#064E3B]">{t('reminders.simulationReadyBadge')}</div>
+              <div className="mt-0.5 text-[11px] text-[#475569]">{readiness.simulation.provider}</div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5">
+              <div className="flex items-center justify-between font-semibold text-[#0F172A]">
+                <span>WhatsApp (Meta Cloud)</span>
+                <span className={readiness.whatsapp.configured ? 'text-emerald-700' : 'text-slate-500'}>
+                  {readiness.whatsapp.configured ? t('reminders.providerConfigured') : t('reminders.providerNotConfigured')}
+                </span>
+              </div>
+              <div className="mt-0.5 text-[11px] text-[#475569]">
+                {readiness.whatsapp.sender_ref || '—'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5">
+              <div className="flex items-center justify-between font-semibold text-[#0F172A]">
+                <span>SMS (Twilio DLT)</span>
+                <span className={readiness.sms.configured ? 'text-emerald-700' : 'text-slate-500'}>
+                  {readiness.sms.configured ? t('reminders.providerConfigured') : t('reminders.providerNotConfigured')}
+                </span>
+              </div>
+              <div className="mt-0.5 text-[11px] text-[#475569]">
+                {readiness.sms.sender_ref || '—'}
+              </div>
             </div>
           </div>
         </Card>

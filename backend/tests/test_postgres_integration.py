@@ -926,6 +926,100 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
             nov_log = s.get(ReminderDeliveryLog, nov_claims[0][0])
             assert nov_log is not None and nov_log.processed_amount_paise == 30000
 
+        # Phase 15: provider readiness, consent_revision, delivery attempts, webhook dedup, and quota on PostgreSQL
+        from backend.db.models import CustomerConsent, ReminderDeliveryAttempt, ShopMessagingQuota, WebhookEventRecord
+        from backend.modules.r3_reminders.config import MessagingProviderConfig
+        from backend.modules.r3_reminders.delivery_limits import check_and_reserve_quota
+        from backend.modules.r3_reminders.webhook_service import WebhookService
+
+        rd_resp = client_a.get("/api/r3/reminders/provider-readiness", headers=headers_a)
+        assert rd_resp.status_code == 200 and rd_resp.json()["live_enabled"] is False
+        with factory() as s:
+            pg_con = s.scalar(
+                select(CustomerConsent).where(
+                    CustomerConsent.shop_id == shop_a,
+                    CustomerConsent.customer_id == rem_cid,
+                    CustomerConsent.channel == "WHATSAPP",
+                )
+            )
+            assert pg_con is not None and pg_con.consent_revision >= 2
+            pg_att = s.scalars(select(ReminderDeliveryAttempt).where(ReminderDeliveryAttempt.shop_id == shop_a)).all()
+            assert len(pg_att) >= 1
+            q1 = check_and_reserve_quota(
+                s,
+                shop_id=shop_a,
+                channel="WHATSAPP",
+                billing_period="2026-11",
+                now_utc=pg_sched_now,
+                estimated_cost_paise=50,
+                daily_cap=5,
+                monthly_cap=10,
+                monthly_budget_paise=100,
+            )
+            assert q1.allowed is True
+            s.commit()
+
+        wh_svc = WebhookService(factory, allow_test_namespace=True)
+        with factory() as s:
+            from backend.db.models import ReminderJob
+            test_job = ReminderJob(
+                shop_id=shop_a,
+                billing_period="2026-12",
+                delivery_namespace="TEST",
+                scheduled_at=pg_sched_now,
+                status="RUNNING",
+                retry_count=0,
+                created_at=pg_sched_now,
+                updated_at=pg_sched_now,
+            )
+            s.add(test_job)
+            s.flush()
+            test_log = ReminderDeliveryLog(
+                job_id=test_job.id,
+                shop_id=shop_a,
+                customer_id=rem_cid,
+                channel="WHATSAPP",
+                billing_period="2026-12",
+                delivery_namespace="TEST",
+                status="PROVIDER_ACCEPTED",
+                attempt_count=1,
+                provider_name="META_CLOUD_API",
+                provider_account_ref="waba_pg_1",
+                provider_sender_ref="100200",
+                provider_message_id="wamid.pg.1",
+                message_language="en-IN",
+                template_version="v1",
+                is_simulated=False,
+                message_text="PG Test",
+                created_at=pg_sched_now,
+                updated_at=pg_sched_now,
+            )
+            s.add(test_log)
+            s.commit()
+            test_log_id = test_log.id
+        meta_pg_payload = {
+            "entry": [
+                {
+                    "id": "waba_pg_1",
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "100200"},
+                                "statuses": [{"id": "wamid.pg.1", "status": "delivered", "timestamp": "1700000100"}],
+                            }
+                        }
+                    ],
+                }
+            ]
+        }
+        wh_res1 = wh_svc.process_meta_payload(meta_pg_payload)
+        wh_res2 = wh_svc.process_meta_payload(meta_pg_payload)
+        assert wh_res1.processed == 1 and wh_res2.duplicates == 1
+        with factory() as s:
+            assert s.get(ReminderDeliveryLog, test_log_id).status == "DELIVERED"
+            assert s.scalar(select(ShopMessagingQuota).where(ShopMessagingQuota.shop_id == shop_a)) is not None
+            assert s.scalar(select(WebhookEventRecord).where(WebhookEventRecord.provider_message_id == "wamid.pg.1")) is not None
+
 
 @pytest.mark.postgres
 def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> None:

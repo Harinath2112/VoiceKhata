@@ -28,6 +28,7 @@ from .auth import (
 )
 from .auth.dependencies import make_current_auth_dependency, make_current_shop_dependency
 from .modules.r3_business import R3BusinessService, create_r3_business_router
+from .modules.r3_reminders.webhook_router import create_r3_webhooks_router
 from .modules.r3_team import R3TeamService, create_r3_team_router
 from .database import Database
 from .db.config import DatabaseConfig, get_database_config
@@ -205,6 +206,7 @@ def create_app(
             get_current_shop_mutation=get_current_shop_mutation,
         )
     )
+    app.include_router(create_r3_webhooks_router(session_factory=r3_session_factory))
 
     @app.get("/api/health", response_model=HealthOut)
     def health() -> HealthOut:

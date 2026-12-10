@@ -334,6 +334,12 @@ export const te: TranslationDictionary = {
     pendingFailedCard: 'పెండింగ్ / విఫలం',
     retryAction: 'మళ్ళీ ప్రయత్నించు',
     filterAllStatuses: 'అన్ని స్థితులు',
+    providerReadinessTitle: 'మెసేజింగ్ ప్రొవైడర్ సిద్ధత',
+    liveDisabledBadge: 'లైవ్ పంపడం నిలిపివేయబడింది (సిమ్యులేషన్ మాత్రమే)',
+    providerConfigured: 'కాన్ఫిగర్ చేయబడింది',
+    providerNotConfigured: 'కాన్ఫిగర్ చేయబడలేదు',
+    simulationReadyBadge: 'లోకల్ సిమ్యులేషన్ సిద్ధంగా ఉంది',
+    attemptsLabel: 'ప్రయత్నాలు',
   },
   team: {
     title: 'బృంద నిర్వహణ',

@@ -199,6 +199,13 @@ class CustomerConsent(Base):
     consented_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     consent_source: Mapped[str] = mapped_column(String(32), nullable=False, default="manual")
+    consent_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    consent_purpose: Mapped[str] = mapped_column(String(48), nullable=False, default="MONTHLY_BALANCE_REMINDER")
+    consent_recipient_phone: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    actor_user_id: Mapped[Optional[int]] = mapped_column(
+        PKBigInt, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    notice_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
     metadata_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
@@ -306,7 +313,7 @@ class ReminderJob(Base):
         UniqueConstraint("id", "shop_id", name="uq_reminder_jobs_id_shop"),
         UniqueConstraint("id", "shop_id", "billing_period", name="uq_reminder_jobs_id_shop_period"),
         CheckConstraint(
-            "delivery_namespace IN ('SIMULATION', 'LIVE')",
+            "delivery_namespace IN ('SIMULATION', 'TEST', 'LIVE')",
             name="ck_reminder_jobs_namespace",
         ),
         CheckConstraint(
@@ -342,6 +349,15 @@ class ReminderDeliveryLog(Base):
     processed_amount_paise: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     recipient_phone: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
     consent_granted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    consent_revision: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    processing_origin: Mapped[str] = mapped_column(String(16), nullable=False, default="MANUAL")
+    provider_name: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    provider_account_ref: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    provider_sender_ref: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    provider_template_id: Mapped[Optional[str]] = mapped_column(String(96), nullable=True)
+    provider_ack_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    outcome_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     message_language: Mapped[str] = mapped_column(String(16), nullable=False, default="en-IN")
     template_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
     claim_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
@@ -376,11 +392,11 @@ class ReminderDeliveryLog(Base):
         ),
         CheckConstraint("channel IN ('WHATSAPP', 'SMS')", name="ck_reminder_logs_channel"),
         CheckConstraint(
-            "delivery_namespace IN ('SIMULATION', 'LIVE')",
+            "delivery_namespace IN ('SIMULATION', 'TEST', 'LIVE')",
             name="ck_reminder_logs_namespace",
         ),
         CheckConstraint(
-            "status IN ('PENDING', 'PROCESSING', 'QUEUED', 'SIMULATED', 'RETRY_PENDING', 'SENT', 'DELIVERED', 'FAILED', 'FAILED_PERMANENT', 'SKIPPED', 'CANCELLED')",
+            "status IN ('PENDING', 'PROCESSING', 'QUEUED', 'SIMULATED', 'TEST_COMPLETED', 'PROVIDER_ACCEPTED', 'SENT', 'DELIVERED', 'READ', 'RETRY_PENDING', 'DELIVERY_UNKNOWN', 'FAILED', 'FAILED_PERMANENT', 'SKIPPED', 'CANCELLED')",
             name="ck_reminder_logs_status",
         ),
         CheckConstraint("attempt_count >= 0", name="ck_reminder_logs_attempt_count"),
@@ -450,4 +466,76 @@ class EmployeeInvitation(Base):
             postgresql_where=text("status = 'PENDING'"),
         ),
         Index("ix_emp_invitations_phone_status", "invited_phone", "status"),
+    )
+
+
+class ReminderDeliveryAttempt(Base):
+    __tablename__ = "reminder_delivery_attempts"
+
+    id: Mapped[int] = mapped_column(PKBigInt, primary_key=True, autoincrement=True)
+    log_id: Mapped[int] = mapped_column(
+        PKBigInt, ForeignKey("reminder_delivery_logs.id", ondelete="RESTRICT"), nullable=False
+    )
+    shop_id: Mapped[int] = mapped_column(
+        PKBigInt, ForeignKey("shops.id", ondelete="RESTRICT"), nullable=False
+    )
+    channel: Mapped[str] = mapped_column(String(16), nullable=False)
+    delivery_namespace: Mapped[str] = mapped_column(String(16), nullable=False, default="SIMULATION")
+    attempt_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    provider_name: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_account_ref: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    provider_sender_ref: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    provider_ack_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="STARTED")
+    outcome_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    provider_message_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    consent_revision_snapshot: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    amount_snapshot_paise: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    retryable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    estimated_cost_minor_units: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    cost_currency: Mapped[str] = mapped_column(String(8), nullable=False, default="INR")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    __table_args__ = (
+        Index("ix_rem_attempts_log_num", "log_id", "attempt_number"),
+        Index("ix_rem_attempts_provider_msg", "provider_name", "provider_message_id"),
+    )
+
+
+class WebhookEventRecord(Base):
+    __tablename__ = "webhook_event_records"
+
+    id: Mapped[int] = mapped_column(PKBigInt, primary_key=True, autoincrement=True)
+    provider_name: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_fingerprint: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    provider_account_ref: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    provider_message_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    shop_id: Mapped[Optional[int]] = mapped_column(PKBigInt, nullable=True)
+    log_id: Mapped[Optional[int]] = mapped_column(PKBigInt, nullable=True)
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    processed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ShopMessagingQuota(Base):
+    __tablename__ = "shop_messaging_quotas"
+
+    id: Mapped[int] = mapped_column(PKBigInt, primary_key=True, autoincrement=True)
+    shop_id: Mapped[int] = mapped_column(
+        PKBigInt, ForeignKey("shops.id", ondelete="RESTRICT"), nullable=False, unique=True
+    )
+    daily_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    monthly_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=1000)
+    daily_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    monthly_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    usage_date: Mapped[str] = mapped_column(String(10), nullable=False, default="")
+    usage_month: Mapped[str] = mapped_column(String(7), nullable=False, default="")
+    max_monthly_budget_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    spent_monthly_paise: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
     )

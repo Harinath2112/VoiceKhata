@@ -24,7 +24,9 @@ RECIPIENT_CHANGED = "RECIPIENT_CHANGED"
 ALREADY_PROCESSED = "ALREADY_PROCESSED"
 OUTSIDE_SCHEDULE_WINDOW = "OUTSIDE_SCHEDULE_WINDOW"
 
-COMPLETED_STATUSES = frozenset({"SIMULATED", "SENT", "DELIVERED"})
+COMPLETED_STATUSES = frozenset(
+    {"SIMULATED", "TEST_COMPLETED", "PROVIDER_ACCEPTED", "SENT", "DELIVERED", "READ", "DELIVERY_UNKNOWN"}
+)
 
 
 def normalize_mobile_10(phone: Optional[str]) -> str:
@@ -51,6 +53,7 @@ class ChannelEligibilityResult:
     reason: str
     normalized_phone: str
     consent_granted_at: Optional[datetime]
+    consent_revision: Optional[int] = None
 
 
 def evaluate_customer_channel_eligibility(
@@ -64,6 +67,7 @@ def evaluate_customer_channel_eligibility(
     require_shop_auto_enabled: bool = False,
     expected_phone_snapshot: Optional[str] = None,
     expected_consent_at: Optional[datetime] = None,
+    expected_consent_revision: Optional[int] = None,
 ) -> ChannelEligibilityResult:
     """Evaluate all eligibility rules for a single (customer, channel) pair."""
     ch = channel.upper()
@@ -96,6 +100,12 @@ def evaluate_customer_channel_eligibility(
         return ChannelEligibilityResult(ch, False, CONSENT_WITHDRAWN, norm_phone, None)
 
     consent_ts = getattr(consent, "consented_at", None) or consent.updated_at
+    consent_rev = int(getattr(consent, "consent_revision", 1) or 1)
+    consent_phone_bound = (getattr(consent, "consent_recipient_phone", "") or "").strip()
+    if consent_phone_bound and normalize_mobile_10(consent_phone_bound) != norm_phone:
+        return ChannelEligibilityResult(ch, False, RECIPIENT_CHANGED, norm_phone, consent_ts, consent_rev)
+    if expected_consent_revision is not None and consent_rev != int(expected_consent_revision):
+        return ChannelEligibilityResult(ch, False, RECIPIENT_CHANGED, norm_phone, consent_ts, consent_rev)
     if expected_consent_at is not None and consent_ts is not None:
         # Compare UTC timestamps at microsecond precision so same-second regrants are detected
         c_utc = (
@@ -109,9 +119,9 @@ def evaluate_customer_channel_eligibility(
             else expected_consent_at.astimezone(timezone.utc)
         )
         if c_utc != e_utc:
-            return ChannelEligibilityResult(ch, False, RECIPIENT_CHANGED, norm_phone, consent_ts)
+            return ChannelEligibilityResult(ch, False, RECIPIENT_CHANGED, norm_phone, consent_ts, consent_rev)
 
     if existing_status in COMPLETED_STATUSES:
-        return ChannelEligibilityResult(ch, False, ALREADY_PROCESSED, norm_phone, consent_ts)
+        return ChannelEligibilityResult(ch, False, ALREADY_PROCESSED, norm_phone, consent_ts, consent_rev)
 
-    return ChannelEligibilityResult(ch, True, ELIGIBLE, norm_phone, consent_ts)
+    return ChannelEligibilityResult(ch, True, ELIGIBLE, norm_phone, consent_ts, consent_rev)

@@ -453,6 +453,8 @@ class R3ReminderLogOut(BaseModel):
     billing_period: str
     channel: str
     delivery_namespace: str = "SIMULATION"
+    processing_origin: str = "MANUAL"
+    consent_revision: int = 1
     status: str
     attempt_count: int = 1
     next_retry_at: Optional[str] = None
@@ -464,10 +466,29 @@ class R3ReminderLogOut(BaseModel):
     processed_amount_paise: Optional[int] = None
     message_language: str = "en-IN"
     template_version: str = "v1"
+    provider_name: Optional[str] = None
     provider_message_id: Optional[str] = None
+    outcome_code: Optional[str] = None
     is_simulated: bool
     message_text: str
     created_at: str
+
+
+class R3ReminderAttemptOut(BaseModel):
+    id: int
+    log_id: int
+    shop_id: int
+    channel: str
+    delivery_namespace: str
+    attempt_id: str
+    attempt_number: int
+    provider_name: str
+    status: str
+    provider_message_id: Optional[str] = None
+    outcome_code: Optional[str] = None
+    retryable: bool = False
+    started_at: str
+    completed_at: Optional[str] = None
 
 
 class R3ShopSettingsUpdate(BaseModel):
