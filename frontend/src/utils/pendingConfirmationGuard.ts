@@ -1,5 +1,6 @@
 import { R3ApiError } from '../services/r3Api';
 import type { R3VoiceParseResult } from '../types/r3';
+import { classifyConfirmationSpeech } from './confirmationClassifier';
 
 export interface CancelResult {
   cancelled: boolean;
@@ -13,12 +14,41 @@ export interface InvalidationOutcome {
 }
 
 export function hasExecutablePending(pending: R3VoiceParseResult | null): boolean {
-  return Boolean(
-    pending &&
-      pending.can_commit &&
-      pending.confirmation_token &&
-      pending.client_tx_id,
-  );
+  if (!pending || !pending.can_commit || !pending.confirmation_token || !pending.client_tx_id) {
+    return false;
+  }
+  if (pending.intent === 'CREATE_CUSTOMER') {
+    const custName = pending.parsed.customer_name ?? pending.parsed.new_customer_name ?? '';
+    return custName.trim().length > 0;
+  }
+  return Boolean(pending.parsed.matched_customer_id && pending.parsed.amount_paise);
+}
+
+export type TypedSubmissionRoute =
+  | { action: 'PARSE_COMMAND' }
+  | { action: 'CONFIRM' }
+  | { action: 'CANCEL' }
+  | { action: 'UNCLEAR' };
+
+export function routeTypedConfirmationInput(
+  rawInput: string,
+  pending: R3VoiceParseResult | null,
+): TypedSubmissionRoute {
+  if (!hasExecutablePending(pending)) {
+    return { action: 'PARSE_COMMAND' };
+  }
+  const clean = rawInput.trim();
+  if (!clean) {
+    return { action: 'UNCLEAR' };
+  }
+  const decision = classifyConfirmationSpeech(clean);
+  if (decision === 'confirm') {
+    return { action: 'CONFIRM' };
+  }
+  if (decision === 'cancel') {
+    return { action: 'CANCEL' };
+  }
+  return { action: 'UNCLEAR' };
 }
 
 /**

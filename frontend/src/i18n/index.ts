@@ -78,9 +78,32 @@ export function mapBackendErrorToMessage(
 ): string {
   const detail = (rawDetail ?? '').toLowerCase();
 
-  if (status === 401) return translate(locale, 'errors.unauthorized');
-  if (status === 403) return translate(locale, 'errors.forbidden');
+  if (status === 401) {
+    if (detail.includes('recovery code')) {
+      return translate(locale, 'errors.invalidRecoveryCode');
+    }
+    if (detail.includes('invalid mobile number or password') || detail.includes('current password is incorrect')) {
+      return translate(locale, 'errors.invalidCredentials');
+    }
+    if (detail.includes('expired') || detail.includes('revoked') || detail.includes('invalidated')) {
+      return translate(locale, 'errors.sessionExpired');
+    }
+    return translate(locale, 'errors.unauthorized');
+  }
+  if (status === 403) {
+    if (detail.includes('registration code')) {
+      return translate(locale, 'errors.invalidRegistrationCode');
+    }
+    if (detail.includes('invitation secret')) {
+      return translate(locale, 'errors.invalidInvitationSecret');
+    }
+    if (detail.includes('invitation') && (detail.includes('expired') || detail.includes('revoked'))) {
+      return translate(locale, 'errors.invitationExpired');
+    }
+    return translate(locale, 'errors.forbidden');
+  }
   if (status === 404) return translate(locale, 'errors.notFound');
+  if (status === 503) return translate(locale, 'errors.serviceBusy');
   if (status === 429) {
     const waitMatch = detail.match(/wait\s+(\d+)\s+seconds?/i);
     if (waitMatch) {
@@ -107,6 +130,11 @@ export function mapBackendErrorToMessage(
   }
 
   if (status === 400) {
+    if (detail.includes('password_too_short')) return translate(locale, 'errors.passwordTooShort');
+    if (detail.includes('password_too_long')) return translate(locale, 'errors.passwordTooLong');
+    if (detail.includes('password_confirmation_mismatch')) return translate(locale, 'errors.passwordMismatch');
+    if (detail.includes('password_too_common')) return translate(locale, 'errors.passwordTooCommon');
+    if (detail.includes('password_invalid_chars')) return translate(locale, 'errors.passwordInvalidChars');
     if (detail.includes('exceed') || detail.includes('outstanding') || detail.includes('overpayment')) {
       return translate(locale, 'errors.overpayment');
     }

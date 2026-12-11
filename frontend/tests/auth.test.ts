@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { authApi, AuthApiError, validateIndianMobileInput } from '../src/services/authApi';
+import {
+  authApi,
+  AuthApiError,
+  getUnicodeCodePointLength,
+  normalizePasswordInput,
+  validateIndianMobileInput,
+  validatePasswordInput,
+} from '../src/services/authApi';
 import { isMatchingShopContext, r3Api } from '../src/services/r3Api';
 import { getVisibleR3Tabs } from '../src/types/r3';
 import {
@@ -22,7 +29,12 @@ import {
   writePersistedLocale,
 } from '../src/contexts/LanguageContext';
 import { R3ApiError } from '../src/services/r3Api';
-import { PendingInvalidationController } from '../src/utils/pendingConfirmationGuard';
+import {
+  PendingInvalidationController,
+  hasExecutablePending,
+  routeTypedConfirmationInput,
+} from '../src/utils/pendingConfirmationGuard';
+import { copyTextToClipboard } from '../src/utils/clipboard';
 import {
   canRoleAccessTab,
   createLazyTabLoader,
@@ -1215,4 +1227,526 @@ test('Phase 18.4.1 AMT-23 exact monetary boundary formatting', () => {
   assert.equal(formatCurrencyPaise(10.5, 'en-IN'), '—');
   assert.equal(formatCurrencyPaise(Number.NaN, 'en-IN'), '—');
   assert.equal(formatCurrencyPaise(Number.POSITIVE_INFINITY, 'en-IN'), '—');
+});
+
+test('Phase 19.2 password validation, Unicode code-point counting, and NFKC normalization', () => {
+  // 14 ASCII chars -> too short
+  const tooShort = validatePasswordInput('Abcdef12345678');
+  assert.equal(tooShort.valid, false);
+  assert.equal(tooShort.code, 'PASSWORD_TOO_SHORT');
+
+  // 15 ASCII chars -> valid
+  const minValid = validatePasswordInput('Abcdef123456789');
+  assert.equal(minValid.valid, true);
+  assert.equal(getUnicodeCodePointLength('Abcdef123456789'), 15);
+  assert.equal(minValid.code, null);
+
+  // Surrogate pairs: 14 ASCII + 1 emoji = 16 UTF-16 code units, but only 15 Unicode code points
+  const emoji15 = 'Abcdef12345678\u{1F512}';
+  assert.equal(emoji15.length, 16);
+  assert.equal(getUnicodeCodePointLength(emoji15), 15);
+  assert.equal(validatePasswordInput(emoji15).valid, true);
+
+  // 13 ASCII + 1 emoji = 15 UTF-16 code units, but only 14 Unicode code points -> MUST reject
+  const emoji14 = 'Abcdef1234567\u{1F512}';
+  assert.equal(emoji14.length, 15);
+  assert.equal(getUnicodeCodePointLength(emoji14), 14);
+  const emoji14Res = validatePasswordInput(emoji14);
+  assert.equal(emoji14Res.valid, false);
+  assert.equal(emoji14Res.code, 'PASSWORD_TOO_SHORT');
+
+  // 128 code points valid, 129 rejected
+  assert.equal(validatePasswordInput('a'.repeat(128)).valid, true);
+  const tooLong = validatePasswordInput('a'.repeat(129));
+  assert.equal(tooLong.valid, false);
+  assert.equal(tooLong.code, 'PASSWORD_TOO_LONG');
+
+  // NFKC normalization (full-width ASCII -> ASCII)
+  assert.equal(normalizePasswordInput('\uFF21\uFF22\uFF23123456789012'), 'ABC123456789012');
+
+  // Confirmation mismatch
+  const mismatch = validatePasswordInput('StrongPassphrase!19', 'DifferentPassphrase!19');
+  assert.equal(mismatch.valid, false);
+  assert.equal(mismatch.code, 'PASSWORD_CONFIRMATION_MISMATCH');
+});
+
+test('Phase 19.2 password auth API contracts, invitation_secret handling, and zero storage leakage', async () => {
+  const calls: Array<{ url: string; method: string; body?: Record<string, unknown>; headers: Headers; credentials?: RequestCredentials }> = [];
+  const storageWrites: string[] = [];
+  const origFetch = globalThis.fetch;
+  const origLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const origSessionStorage = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+
+  const mockStorage: Storage = {
+    get length() { return 0; },
+    clear() {},
+    getItem() { return null; },
+    key() { return null; },
+    removeItem() {},
+    setItem(k: string, v: string) {
+      storageWrites.push(`${k}=${v}`);
+    },
+  };
+  (globalThis as { localStorage?: Storage }).localStorage = mockStorage;
+  (globalThis as { sessionStorage?: Storage }).sessionStorage = mockStorage;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const parsedBody = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+    calls.push({
+      url,
+      method: init?.method ?? 'GET',
+      body: parsedBody,
+      headers: new Headers(init?.headers),
+      credentials: init?.credentials,
+    });
+
+    if (url.endsWith('/api/auth/capabilities')) {
+      return new Response(
+        JSON.stringify({
+          password_auth_enabled: true,
+          otp_enabled: false,
+          registration_mode: 'restricted',
+          recovery_mode: 'recovery_codes',
+          password_min_length: 15,
+          password_max_length: 128,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.endsWith('/api/auth/recovery-codes/regenerate')) {
+      return new Response(
+        JSON.stringify({ recovery_codes: ['ABCD-EFGH-1234', 'WXYZ-9876-5432'], message: 'Generated' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.endsWith('/api/auth/password/change') || url.endsWith('/api/auth/password/recover')) {
+      return new Response(JSON.stringify({ message: 'OK' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/api/r3/team')) {
+      return new Response(
+        JSON.stringify({
+          shop_id: 1,
+          shop_name: 'Sri Lakshmi Kirana',
+          members: [],
+          invitations: [
+            {
+              id: 7,
+              invited_phone: '+919876500002',
+              invited_name: 'Ravi',
+              role: 'EMPLOYEE',
+              status: 'PENDING',
+              expires_at: '2026-12-18T00:00:00Z',
+              created_at: '2026-12-11T00:00:00Z',
+              accepted_at: null,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('/api/r3/invitations/7/accept')) {
+      return new Response(
+        JSON.stringify({
+          invitation: {
+            id: 7,
+            invited_phone: '+919876500002',
+            invited_name: 'Ravi',
+            role: 'EMPLOYEE',
+            status: 'ACCEPTED',
+            expires_at: '2026-12-18T00:00:00Z',
+            created_at: '2026-12-11T00:00:00Z',
+            accepted_at: '2026-12-11T01:00:00Z',
+          },
+          membership: { shop_id: 1, shop_name: 'Sri Lakshmi Kirana', role: 'EMPLOYEE', is_owner: false },
+          message: 'Accepted',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        access_token: 'jwt-access-19-2',
+        token_type: 'bearer',
+        expires_in: 900,
+        user: {
+          id: 1,
+          phone: '+919876543210',
+          full_name: 'Owner',
+          preferred_language: 'en-IN',
+          phone_verified: false,
+          has_password: true,
+        },
+        shops: [],
+        active_shop: null,
+        recovery_codes: ['CODE-1111-AAAA'],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const caps = await authApi.getCapabilities();
+    assert.equal(caps.password_auth_enabled, true);
+    assert.equal(caps.otp_enabled, false);
+    assert.equal(caps.registration_mode, 'restricted');
+    assert.equal(calls[0].url, '/api/auth/capabilities');
+    assert.equal(calls[0].credentials, 'include');
+
+    await authApi.registerWithPassword({
+      shop_name: 'Sri Lakshmi Kirana',
+      location: 'Hyderabad',
+      phone: '9876543210',
+      password: 'StrongPassphrase!19',
+      confirm_password: 'StrongPassphrase!19',
+      preferred_language: 'te-IN',
+      registration_code: 'REG-SECRET-2026',
+      terms_accepted: true,
+    });
+    assert.equal(calls[1].url, '/api/auth/register/password');
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(calls[1].body?.registration_code, 'REG-SECRET-2026');
+    assert.equal(calls[1].body?.phone, '9876543210');
+
+    await authApi.joinWithPassword({
+      phone: '9876500002',
+      password: 'EmployeePassphrase!19',
+      confirm_password: 'EmployeePassphrase!19',
+      preferred_language: 'hi-IN',
+      invitation_id: 7,
+      invitation_secret: 'inv-secret-xyz',
+      terms_accepted: true,
+    });
+    assert.equal(calls[2].url, '/api/auth/join/password');
+    assert.equal(calls[2].body?.invitation_id, 7);
+    assert.equal(calls[2].body?.invitation_secret, 'inv-secret-xyz');
+
+    await authApi.loginWithPassword({ phone: '9876543210', password: 'StrongPassphrase!19' });
+    assert.equal(calls[3].url, '/api/auth/login/password');
+    assert.equal(calls[3].body?.phone, '9876543210');
+
+    await authApi.changePassword('tok', {
+      current_password: 'StrongPassphrase!19',
+      new_password: 'NewerStrongPass!19',
+      confirm_password: 'NewerStrongPass!19',
+    });
+    assert.equal(calls[4].url, '/api/auth/password/change');
+    assert.equal(calls[4].headers.get('Authorization'), 'Bearer tok');
+
+    const regen = await authApi.regenerateRecoveryCodes('tok', 'NewerStrongPass!19');
+    assert.equal(calls[5].url, '/api/auth/recovery-codes/regenerate');
+    assert.deepEqual(regen.recovery_codes, ['ABCD-EFGH-1234', 'WXYZ-9876-5432']);
+
+    await authApi.recoverPassword({
+      phone: '9876543210',
+      recovery_code: 'ABCD-EFGH-1234',
+      new_password: 'RecoveredPass!19',
+      confirm_password: 'RecoveredPass!19',
+    });
+    assert.equal(calls[6].url, '/api/auth/password/recover');
+    assert.equal(calls[6].body?.recovery_code, 'ABCD-EFGH-1234');
+
+    const overview = await r3Api.getTeamOverview('tok');
+    assert.equal(overview.invitations[0].invitation_secret, undefined);
+
+    await r3Api.acceptInvitation('tok', 7, 'inv-secret-xyz');
+    assert.equal(calls[8].url, '/api/r3/invitations/7/accept');
+    assert.equal(calls[8].body?.invitation_secret, 'inv-secret-xyz');
+
+    // No secrets, passwords, or recovery codes ever persisted to browser storage
+    assert.equal(storageWrites.length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    (globalThis as { localStorage?: Storage }).localStorage = origLocalStorage;
+    (globalThis as { sessionStorage?: Storage }).sessionStorage = origSessionStorage;
+  }
+});
+
+test('Phase 19.2 5-language auth error mapping covers password, invite, recovery, and 503 states', () => {
+  const sampleMessages = [
+    'Invalid mobile number or password.',
+    'Invalid registration code.',
+    'Password must be at least 15 characters long.',
+    'Invalid or expired invitation.',
+    'Recovery code already used or invalid.',
+    'Registration is temporarily unavailable.',
+    'OTP login is disabled.',
+  ];
+  for (const locale of SUPPORTED_LOCALES) {
+    assert.ok(translate(locale, 'auth.loginPasswordTitle').length > 0);
+    assert.ok(translate(locale, 'auth.recoveryCodesTitle').length > 0);
+    assert.ok(translate(locale, 'auth.joinShopTitle').length > 0);
+    for (const raw of sampleMessages) {
+      const mapped = mapBackendErrorToMessage(locale, raw.includes('unavailable') ? 503 : 400, raw);
+      assert.ok(mapped.length > 0);
+      if (locale !== 'en-IN') {
+        assert.notEqual(mapped, raw);
+      }
+    }
+  }
+});
+
+test('Phase 19.2.1 DEF-P19-009 and DEF-P19-010 five-language password registration button labels and OTP preservation', () => {
+  const expectedRegister: Record<string, string> = {
+    'en-IN': 'Create account',
+    'hi-IN': 'खाता बनाएँ',
+    'te-IN': 'ఖాతాను సృష్టించండి',
+    'ta-IN': 'கணக்கை உருவாக்கவும்',
+    'kn-IN': 'ಖಾತೆ ರಚಿಸಿ',
+  };
+  const expectedJoin: Record<string, string> = {
+    'en-IN': 'Join shop',
+    'hi-IN': 'दुकान से जुड़ें',
+    'te-IN': 'దుకాణంలో చేరండి',
+    'ta-IN': 'கடையில் சேரவும்',
+    'kn-IN': 'ಅಂಗಡಿಗೆ ಸೇರಿ',
+  };
+
+  for (const locale of SUPPORTED_LOCALES) {
+    const regLabel = translate(locale, 'auth.registerPasswordSubmit');
+    const joinLabel = translate(locale, 'auth.joinPasswordSubmit');
+    const creatingLabel = translate(locale, 'auth.creatingAccount');
+    const joiningLabel = translate(locale, 'auth.joiningShop');
+
+    assert.equal(regLabel, expectedRegister[locale]);
+    assert.equal(joinLabel, expectedJoin[locale]);
+    assert.ok(!regLabel.toUpperCase().includes('OTP'));
+    assert.ok(!joinLabel.toUpperCase().includes('OTP'));
+    assert.ok(!creatingLabel.toUpperCase().includes('OTP'));
+    assert.ok(!joiningLabel.toUpperCase().includes('OTP'));
+
+    // Preserve genuine OTP labels for future activation
+    assert.ok(translate(locale, 'auth.registerSubmit').length > 0);
+    assert.ok(translate(locale, 'auth.joinSubmit').length > 0);
+
+    // Phase 19.2.1 customer-creation voice confirmation keys
+    assert.ok(translate(locale, 'voice.confirmCreateCustomerTitle', { name: 'Suresh Test' }).includes('Suresh Test'));
+    assert.ok(translate(locale, 'voice.newCustomerLabel').length > 0);
+    assert.ok(translate(locale, 'voice.customerCreated', { name: 'Suresh Test' }).includes('Suresh Test'));
+  }
+});
+
+test('Phase 19.2.1 DEF-P19-011 customer-creation pending detection, typed confirmation routing, and API contract', async () => {
+  const pendingCreate: R3VoiceParseResult = {
+    shop_id: 1,
+    shop_context_version: 1,
+    intent: 'CREATE_CUSTOMER',
+    confidence: 0.88,
+    language_detected: 'en-IN',
+    transcript: 'Add a new customer named Suresh Test.',
+    parsed: {
+      customer_name: 'Suresh Test',
+      matched_customer_id: null,
+      amount_paise: null,
+    },
+    assistant_reply: 'Shall I create a new customer named Suresh Test?',
+    spoken_reply: 'Shall I create a new customer named Suresh Test?',
+    can_commit: true,
+    confirmation_prompt: 'Shall I create a new customer named Suresh Test?',
+    confirmation_token: 'tok-create-cust',
+    client_tx_id: 'cust-1234',
+    history_transactions: [],
+  };
+
+  assert.equal(hasExecutablePending(pendingCreate), true);
+  assert.equal(
+    hasExecutablePending({ ...pendingCreate, confirmation_token: null }),
+    false,
+  );
+  assert.equal(
+    hasExecutablePending({ ...pendingCreate, parsed: { customer_name: '' } }),
+    false,
+  );
+
+  // Typed confirmation words across supported languages
+  for (const confirmPhrase of ['Yes', 'Okay', 'Avunu', 'Haan', 'Aama', 'Haudu']) {
+    assert.deepEqual(routeTypedConfirmationInput(confirmPhrase, pendingCreate), { action: 'CONFIRM' });
+  }
+  for (const cancelPhrase of ['No', 'Vaddu', 'Nahi', 'Yes, cancel it', 'Vendaam', 'Beda']) {
+    assert.deepEqual(routeTypedConfirmationInput(cancelPhrase, pendingCreate), { action: 'CANCEL' });
+  }
+  // Unrelated input or blank never confirms
+  assert.deepEqual(routeTypedConfirmationInput('random chatter', pendingCreate), { action: 'UNCLEAR' });
+  assert.deepEqual(routeTypedConfirmationInput('   ', pendingCreate), { action: 'UNCLEAR' });
+  // When no pending confirmation exists, typed input parses as a normal command
+  assert.deepEqual(routeTypedConfirmationInput('Add a new customer named Suresh Test.', null), {
+    action: 'PARSE_COMMAND',
+  });
+
+  // Verify r3Api.commitVoiceCustomer request shape & headers
+  const calls: Array<{ url: string; method: string; body?: string; headers: Headers }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      headers: new Headers(init?.headers),
+    });
+    return new Response(
+      JSON.stringify({
+        customer: {
+          id: 42,
+          shop_id: 1,
+          name: 'Suresh Test',
+          normalized_name: 'suresh test',
+          phone: '',
+          address: '',
+          preferred_language: 'en-IN',
+          balance_paise: 0,
+          balance_display: '₹0',
+          whatsapp_opted_in: false,
+          sms_opted_in: false,
+          is_archived: false,
+          created_at: '2026-12-11T16:00:00Z',
+          updated_at: '2026-12-11T16:00:00Z',
+        },
+        duplicate_prevented: false,
+      }),
+      { status: 201, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const out = await r3Api.commitVoiceCustomer(
+      'tok',
+      {
+        name: 'Suresh Test',
+        preferred_language: 'en-IN',
+        client_tx_id: 'cust-1234',
+        confirmation_token: 'tok-create-cust',
+        raw_transcript: 'Add a new customer named Suresh Test.',
+      },
+      { shopId: 1, shopContextVersion: 3 },
+    );
+    assert.equal(out.customer.name, 'Suresh Test');
+    assert.equal(out.duplicate_prevented, false);
+    assert.equal(calls[0].url, '/api/r3/voice/create-customer');
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[0].headers.get('Authorization'), 'Bearer tok');
+    assert.equal(calls[0].headers.get('X-Shop-Id'), '1');
+    assert.equal(calls[0].headers.get('X-Shop-Context-Version'), '3');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Phase 19.2.2 DEF-P19-016 clipboard failure feedback and 5-language copyFailed key', async () => {
+  const origNav = globalThis.navigator;
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async () => undefined,
+        },
+      },
+    });
+    assert.equal(await copyTextToClipboard('CODE-1234'), true);
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async () => {
+            throw new Error('Clipboard permission denied');
+          },
+        },
+      },
+    });
+    assert.equal(await copyTextToClipboard('CODE-1234'), false);
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {},
+    });
+    assert.equal(await copyTextToClipboard('CODE-1234'), false);
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: origNav,
+    });
+  }
+
+  for (const locale of SUPPORTED_LOCALES) {
+    assert.ok(translate(locale, 'auth.copyFailed').length > 0);
+    assert.notEqual(translate(locale, 'auth.copyFailed'), translate(locale, 'auth.codesCopied'));
+  }
+});
+
+test('Phase 19.3/19.8 Batch 1 manual SMS reminder API contracts and 5-language i18n keys', async () => {
+  for (const locale of SUPPORTED_LOCALES) {
+    assert.ok(translate(locale, 'reminders.manualSmsTitle').length > 0);
+    assert.ok(translate(locale, 'reminders.manualSmsExplain').length > 0);
+    assert.ok(translate(locale, 'reminders.carrierChargesNote').length > 0);
+    assert.ok(translate(locale, 'reminders.openSmsApp').length > 0);
+    assert.ok(translate(locale, 'reminders.copyMessage').length > 0);
+    assert.ok(translate(locale, 'reminders.markAsSent').length > 0);
+    assert.ok(translate(locale, 'reminders.userReportedSentBadge').length > 0);
+    assert.ok(!translate(locale, 'reminders.userReportedSentBadge').toLowerCase().includes('delivered'));
+
+    // DEF-B1-UI-001: dueAmount interpolation resolves {amount} exactly once across all 5 languages
+    const renderedDue = translate(locale, 'reminders.dueAmount', { amount: '₹300' });
+    assert.ok(!renderedDue.includes('{amount}'), `${locale} dueAmount left unresolved placeholder`);
+    assert.equal(renderedDue.split('₹300').length - 1, 1, `${locale} dueAmount must show amount once`);
+
+    // DEF-B1-UI-002: autoEnabledLabel must not say Simulation Mode / सिमुलेशन / సిమ్యులేషన్ / சிமுலேஷன் / ಸಿಮ್ಯುಲೇಶನ್
+    const autoLabel = translate(locale, 'reminders.autoEnabledLabel');
+    assert.ok(!/simulation|सिमुलेशन|సిమ్యులేషన్|சிமுலேஷன்|ಸಿಮ್ಯುಲೇಶನ್/i.test(autoLabel), `${locale} autoEnabledLabel still mentions simulation`);
+  }
+
+  const calls: Array<{ url: string; method: string; body?: string; headers: Headers }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      headers: new Headers(init?.headers),
+    });
+    return new Response(JSON.stringify({ items: [], billing_period: '2026-12', log_id: 9 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await r3Api.listManualReminders('tok', { billing_period: '2026-12', status: 'DUE', q: 'Suresh' });
+    assert.ok(calls[0].url.includes('/api/r3/reminders/manual?'));
+    assert.ok(calls[0].url.includes('billing_period=2026-12'));
+    assert.ok(calls[0].url.includes('status=DUE'));
+    assert.ok(calls[0].url.includes('q=Suresh'));
+
+    await r3Api.catchupManualReminders('tok', { billing_period: '2026-12' }, { shopId: 1, shopContextVersion: 2 });
+    assert.equal(calls[1].url, '/api/r3/reminders/manual/catchup');
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(calls[1].headers.get('X-Shop-Id'), '1');
+
+    await r3Api.prepareManualReminder('tok', 12, { billing_period: '2026-12' }, { shopId: 1, shopContextVersion: 2 });
+    assert.equal(calls[2].url, '/api/r3/reminders/manual/customers/12/prepare');
+
+    await r3Api.authorizeManualCopy(
+      'tok',
+      9,
+      { expected_balance_paise: 30000, expected_message_text: 'Reminder text' },
+      { shopId: 1, shopContextVersion: 2 },
+    );
+    assert.equal(calls[3].url, '/api/r3/reminders/manual/9/copy');
+    assert.equal(calls[3].method, 'POST');
+    assert.ok(calls[3].body?.includes('expected_message_text'));
+
+    await r3Api.requestManualHandoff('tok', 9, { expected_balance_paise: 30000, expected_message_text: 'Reminder text' }, { shopId: 1, shopContextVersion: 2 });
+    assert.equal(calls[4].url, '/api/r3/reminders/manual/9/handoff');
+
+    await r3Api.markManualSent('tok', 9, { shopId: 1, shopContextVersion: 2 });
+    assert.equal(calls[5].url, '/api/r3/reminders/manual/9/mark-sent');
+
+    await r3Api.skipOrCancelManualReminder('tok', 9, { action: 'SKIP', reason: 'Paid cash' }, { shopId: 1, shopContextVersion: 2 });
+    assert.equal(calls[6].url, '/api/r3/reminders/manual/9/skip-cancel');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

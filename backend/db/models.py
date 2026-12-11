@@ -50,6 +50,11 @@ class User(Base):
     display_name: Mapped[str] = mapped_column(String(120), nullable=False, default="")
     preferred_language: Mapped[str] = mapped_column(String(16), nullable=False, default="en-IN")
     is_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    phone_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    password_hash: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    password_algo: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    password_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    credential_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="ACTIVE")
     terms_accepted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
@@ -101,6 +106,7 @@ class AuthSession(Base):
         PKBigInt, ForeignKey("shops.id", ondelete="RESTRICT"), nullable=True
     )
     shop_context_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    credential_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
@@ -118,13 +124,13 @@ class AuthRateLimitEvent(Base):
     id: Mapped[int] = mapped_column(PKBigInt, primary_key=True, autoincrement=True)
     scope_type: Mapped[str] = mapped_column(String(16), nullable=False)
     scope_key: Mapped[str] = mapped_column(String(64), nullable=False)
-    event_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_kind: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
     __table_args__ = (
         CheckConstraint("scope_type IN ('PHONE', 'IP')", name="ck_auth_rl_scope_type"),
         CheckConstraint(
-            "event_kind IN ('OTP_ISSUED', 'OTP_COOLDOWN_REJECTED')",
+            "event_kind IN ('OTP_ISSUED', 'OTP_COOLDOWN_REJECTED', 'PASSWORD_LOGIN_ATTEMPT', 'PASSWORD_RECOVERY_ATTEMPT', 'PASSWORD_CHANGE_ATTEMPT', 'PASSWORD_REGISTER_ATTEMPT', 'RECOVERY_CODES_REGENERATE_ATTEMPT', 'PASSWORD_ENROLL_ATTEMPT')",
             name="ck_auth_rl_event_kind",
         ),
         Index(
@@ -145,6 +151,44 @@ class AuthRefreshInflight(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class AuthRecoveryCode(Base):
+    __tablename__ = "auth_recovery_codes"
+
+    id: Mapped[int] = mapped_column(PKBigInt, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        PKBigInt, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    batch_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    code_digest: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("ix_auth_recovery_codes_user_active", "user_id", "used_at", "revoked_at"),
+    )
+
+
+class AuthRegistrationGrant(Base):
+    __tablename__ = "auth_registration_grants"
+
+    id: Mapped[int] = mapped_column(PKBigInt, primary_key=True, autoincrement=True)
+    bound_phone: Mapped[str] = mapped_column(String(20), nullable=False)
+    grant_digest: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    issued_by: Mapped[str] = mapped_column(String(120), nullable=False, default="operator-cli")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    consumed_by_user_id: Mapped[Optional[int]] = mapped_column(
+        PKBigInt, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    __table_args__ = (
+        Index("ix_auth_reg_grants_phone_active", "bound_phone", "consumed_at", "revoked_at"),
+    )
+
+
 class Shop(Base):
     __tablename__ = "shops"
 
@@ -158,6 +202,7 @@ class Shop(Base):
     reminder_time_local: Mapped[str] = mapped_column(String(5), nullable=False, default="09:00")
     reminder_sms_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     reminder_whatsapp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    reminder_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="MANUAL_SMS")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
@@ -165,6 +210,7 @@ class Shop(Base):
 
     __table_args__ = (
         CheckConstraint("status IN ('ACTIVE', 'ARCHIVED', 'SUSPENDED')", name="ck_shops_status"),
+        CheckConstraint("reminder_mode IN ('MANUAL_SMS', 'SIMULATION')", name="ck_shops_reminder_mode"),
     )
 
 
@@ -346,7 +392,7 @@ class ReminderJob(Base):
         UniqueConstraint("id", "shop_id", name="uq_reminder_jobs_id_shop"),
         UniqueConstraint("id", "shop_id", "billing_period", name="uq_reminder_jobs_id_shop_period"),
         CheckConstraint(
-            "delivery_namespace IN ('SIMULATION', 'TEST', 'LIVE')",
+            "delivery_namespace IN ('MANUAL_SMS', 'SIMULATION', 'TEST', 'LIVE')",
             name="ck_reminder_jobs_namespace",
         ),
         CheckConstraint(
@@ -397,6 +443,19 @@ class ReminderDeliveryLog(Base):
     lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     is_simulated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     message_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    prepared_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    handoff_requested_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    user_reported_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    prepared_by_user_id: Mapped[Optional[int]] = mapped_column(
+        PKBigInt, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    handoff_by_user_id: Mapped[Optional[int]] = mapped_column(
+        PKBigInt, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    reported_sent_by_user_id: Mapped[Optional[int]] = mapped_column(
+        PKBigInt, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    status_reason: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
@@ -425,11 +484,11 @@ class ReminderDeliveryLog(Base):
         ),
         CheckConstraint("channel IN ('WHATSAPP', 'SMS')", name="ck_reminder_logs_channel"),
         CheckConstraint(
-            "delivery_namespace IN ('SIMULATION', 'TEST', 'LIVE')",
+            "delivery_namespace IN ('MANUAL_SMS', 'SIMULATION', 'TEST', 'LIVE')",
             name="ck_reminder_logs_namespace",
         ),
         CheckConstraint(
-            "status IN ('PENDING', 'PROCESSING', 'QUEUED', 'SIMULATED', 'TEST_COMPLETED', 'PROVIDER_ACCEPTED', 'SENT', 'DELIVERED', 'READ', 'RETRY_PENDING', 'DELIVERY_UNKNOWN', 'FAILED', 'FAILED_PERMANENT', 'SKIPPED', 'CANCELLED')",
+            "status IN ('PENDING', 'PROCESSING', 'QUEUED', 'SIMULATED', 'TEST_COMPLETED', 'PROVIDER_ACCEPTED', 'SENT', 'DELIVERED', 'READ', 'RETRY_PENDING', 'DELIVERY_UNKNOWN', 'FAILED', 'FAILED_PERMANENT', 'SKIPPED', 'CANCELLED', 'DUE', 'PREPARED', 'HANDOFF_REQUESTED', 'USER_REPORTED_SENT', 'INELIGIBLE', 'EXPIRED')",
             name="ck_reminder_logs_status",
         ),
         CheckConstraint("attempt_count >= 0", name="ck_reminder_logs_attempt_count"),
@@ -472,6 +531,7 @@ class EmployeeInvitation(Base):
     invited_by_user_id: Mapped[int] = mapped_column(
         PKBigInt, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
+    invite_secret_digest: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     accepted_by_user_id: Mapped[Optional[int]] = mapped_column(
         PKBigInt, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
     )

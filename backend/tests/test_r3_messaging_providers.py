@@ -133,19 +133,31 @@ def test_p15_migration_0006_to_0007_preserves_data_and_refuses_unsafe_downgrade(
     sf = create_session_factory(engine)
     now = utc_now()
     with sf() as s:
-        shop = Shop(name="Mig Shop", default_language="en-IN", timezone="Asia/Kolkata", status="ACTIVE", created_at=now, updated_at=now)
-        s.add(shop)
-        s.flush()
-        cust = Customer(shop_id=shop.id, name="Ramesh", normalized_name="ramesh", phone="9876543210", created_at=now, updated_at=now)
-        s.add(cust)
-        s.flush()
+        shop_id = s.execute(
+            text(
+                "INSERT INTO shops "
+                "(name, location, default_language, timezone, status, auto_reminders_enabled, reminder_time_local, reminder_sms_enabled, reminder_whatsapp_enabled, created_at, updated_at) "
+                "VALUES ('Mig Shop', '', 'en-IN', 'Asia/Kolkata', 'ACTIVE', 0, '09:00', 1, 1, :now, :now) "
+                "RETURNING id"
+            ),
+            {"now": now.isoformat()},
+        ).scalar_one()
+        cust_id = s.execute(
+            text(
+                "INSERT INTO customers "
+                "(shop_id, name, normalized_name, phone, is_archived, created_at, updated_at) "
+                "VALUES (:sid, 'Ramesh', 'ramesh', '9876543210', 0, :now, :now) "
+                "RETURNING id"
+            ),
+            {"sid": shop_id, "now": now.isoformat()},
+        ).scalar_one()
         s.execute(
             text(
                 "INSERT INTO customer_consents "
                 "(shop_id, customer_id, channel, is_consented, consented_at, consent_source, metadata_json, created_at, updated_at) "
                 "VALUES (:sid, :cid, 'WHATSAPP', 1, :now, 'manual', '{}', :now, :now)"
             ),
-            {"sid": shop.id, "cid": cust.id, "now": now.isoformat()},
+            {"sid": shop_id, "cid": cust_id, "now": now.isoformat()},
         )
         s.commit()
 

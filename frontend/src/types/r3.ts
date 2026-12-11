@@ -219,6 +219,7 @@ export interface R3VoiceParseResult {
     amount_paise?: number | null;
     amount_rupees?: string | null;
     note?: string;
+    customer_name?: string | null;
     new_customer_name?: string | null;
     new_customer_phone?: string | null;
     ambiguous_candidates?: Array<{
@@ -317,6 +318,7 @@ export interface R3ReminderSettings {
   timezone: string;
   reminder_sms_enabled: boolean;
   reminder_whatsapp_enabled: boolean;
+  reminder_mode?: 'MANUAL_SMS' | 'SIMULATION';
   next_scheduled_period: string;
   next_scheduled_at_utc: string;
   simulation_mode: boolean;
@@ -336,6 +338,61 @@ export interface R3ReminderMonthlySummary {
   failed_count: number;
   skipped_or_cancelled_count: number;
   is_simulated: boolean;
+}
+
+export interface R3ManualSmsItem {
+  log_id: number | null;
+  customer_id: number;
+  customer_name: string;
+  masked_phone: string;
+  billing_period: string;
+  channel: string;
+  delivery_namespace: string;
+  status: string;
+  eligible: boolean;
+  eligibility_reason: string;
+  current_balance_paise: number;
+  current_balance_display: string;
+  planned_amount_paise: number | null;
+  reported_amount_paise?: number | null;
+  reported_amount_display?: string | null;
+  message_text: string;
+  message_language: string;
+  consent_revision: number | null;
+  prepared_at: string | null;
+  handoff_requested_at: string | null;
+  user_reported_sent_at: string | null;
+  status_reason: string | null;
+  is_stale: boolean;
+  stale_reason: string | null;
+  sms_uri: string | null;
+  updated_at: string;
+}
+
+export interface R3ManualSmsList {
+  shop_id: number;
+  billing_period: string;
+  reminder_mode: string;
+  due_count: number;
+  prepared_count: number;
+  handoff_requested_count: number;
+  user_reported_sent_count: number;
+  skipped_count: number;
+  cancelled_count: number;
+  ineligible_count: number;
+  expired_count: number;
+  eligible_count: number;
+  total_eligible_amount_paise: number;
+  total_eligible_amount_display: string;
+  items: R3ManualSmsItem[];
+}
+
+export interface R3ManualSmsCatchupResult {
+  billing_period: string;
+  created_due_count: number;
+  expired_count: number;
+  marked_ineligible_count: number;
+  auto_reminders_enabled: boolean;
 }
 
 export interface R3ReminderPreviewItem {
@@ -471,6 +528,7 @@ export interface R3Invitation {
   status: string;
   expires_at: string;
   created_at: string;
+  invitation_secret?: string | null;
 }
 
 export interface R3UserInvitation {
@@ -483,6 +541,7 @@ export interface R3UserInvitation {
   status: string;
   expires_at: string;
   created_at: string;
+  invitation_secret?: string | null;
 }
 
 export interface R3TeamActivity {

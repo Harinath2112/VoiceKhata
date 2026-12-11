@@ -86,3 +86,44 @@ def evaluate_due_monthly_period(
     if sched_utc <= ref <= window_end:
         return period, sched_utc
     return None, None
+
+
+def current_shop_period(
+    *,
+    now_utc: Optional[datetime] = None,
+    tz_name: str = "Asia/Kolkata",
+) -> str:
+    """Return the active YYYY-MM calendar period in the shop's local timezone."""
+    ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    local_now = ref.astimezone(resolve_shop_tz(tz_name))
+    return f"{local_now.year:04d}-{local_now.month:02d}"
+
+
+def evaluate_monthly_catchup_period(
+    *,
+    now_utc: Optional[datetime] = None,
+    tz_name: str = "Asia/Kolkata",
+    time_hhmm: str = DEFAULT_REMINDER_TIME_LOCAL,
+    catchup_hours: int = DEFAULT_CATCHUP_HOURS,
+    explicit_merchant_catchup: bool = False,
+) -> tuple[Optional[str], Optional[datetime]]:
+    """Return (billing_period, scheduled_at_utc) for free-hosting-safe catch-up.
+
+    Scheduled catch-up runs within the bounded 48-hour window after the 1st-of-month run.
+    Explicit merchant catch-up (authenticated POST) catches up the current calendar month
+    at any time on or after its 1st-of-month local schedule, never backfilling closed months.
+    """
+    ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    tz = resolve_shop_tz(tz_name)
+    local_now = ref.astimezone(tz)
+    period, sched_utc = compute_month_schedule_utc(
+        local_now.year, local_now.month, tz_name=tz_name, time_hhmm=time_hhmm
+    )
+    if explicit_merchant_catchup:
+        if ref >= sched_utc or local_now.day >= 1:
+            return period, sched_utc
+        return None, None
+    window_end = sched_utc + timedelta(hours=max(1, int(catchup_hours)))
+    if sched_utc <= ref <= window_end:
+        return period, sched_utc
+    return None, None

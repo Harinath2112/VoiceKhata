@@ -1,22 +1,24 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { AuthShell } from './components/auth/AuthShell';
 import { AuthenticatedHomeView } from './components/auth/AuthenticatedHomeView';
 import { JoinShopView } from './components/auth/JoinShopView';
 import { LoginView } from './components/auth/LoginView';
 import { OtpVerifyView } from './components/auth/OtpVerifyView';
+import { RecoverPasswordView } from './components/auth/RecoverPasswordView';
 import { RegisterView } from './components/auth/RegisterView';
 import { ShopSelectView } from './components/auth/ShopSelectView';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { LanguageProvider } from './contexts/LanguageContext';
 import { useTranslation } from './hooks/useTranslation';
 import { authApi } from './services/authApi';
-import type { OtpRequestOut, R3Language } from './types/auth';
+import type { AuthCapabilitiesOut, OtpRequestOut, R3Language } from './types/auth';
 
 type AuthStep =
   | { kind: 'login' }
   | { kind: 'register' }
   | { kind: 'join' }
+  | { kind: 'recover' }
   | {
       kind: 'otp';
       mode: 'login' | 'register' | 'join';
@@ -35,6 +37,26 @@ function AppContent() {
   const { isRestoring, isAuthenticated, activeShopId, applySession } = useAuth();
   const { t } = useTranslation();
   const [step, setStep] = useState<AuthStep>({ kind: 'login' });
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const [capabilities, setCapabilities] = useState<AuthCapabilitiesOut>({
+    auth_mode: 'password',
+    restricted_registration: true,
+    password_enabled: true,
+    otp_enabled: false,
+  });
+
+  useEffect(() => {
+    let active = true;
+    authApi
+      .getCapabilities()
+      .then((caps) => {
+        if (active) setCapabilities(caps);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   if (isRestoring) {
     return (
@@ -50,30 +72,60 @@ function AppContent() {
       <AuthShell>
         {step.kind === 'login' && (
           <LoginView
-            onOtpSent={(phone, challenge) =>
-              setStep({ kind: 'otp', mode: 'login', phone, challenge })
+            otpEnabled={capabilities.otp_enabled}
+            notice={loginNotice}
+            onAuthenticated={(session) => {
+              setLoginNotice(null);
+              applySession(session);
+            }}
+            onOtpSent={
+              capabilities.otp_enabled
+                ? (phone, challenge) => setStep({ kind: 'otp', mode: 'login', phone, challenge })
+                : undefined
             }
-            onSwitchToRegister={() => setStep({ kind: 'register' })}
-            onSwitchToJoin={() => setStep({ kind: 'join' })}
+            onSwitchToRegister={() => {
+              setLoginNotice(null);
+              setStep({ kind: 'register' });
+            }}
+            onSwitchToJoin={() => {
+              setLoginNotice(null);
+              setStep({ kind: 'join' });
+            }}
+            onSwitchToRecover={() => {
+              setLoginNotice(null);
+              setStep({ kind: 'recover' });
+            }}
           />
         )}
         {step.kind === 'join' && (
           <JoinShopView
-            onOtpSent={(phone, challenge) =>
-              setStep({ kind: 'otp', mode: 'join', phone, challenge })
-            }
+            onAuthenticated={(session) => {
+              setLoginNotice(null);
+              applySession(session);
+            }}
             onSwitchToLogin={() => setStep({ kind: 'login' })}
           />
         )}
         {step.kind === 'register' && (
           <RegisterView
-            onOtpSent={(phone, challenge, registerPayload) =>
-              setStep({ kind: 'otp', mode: 'register', phone, challenge, registerPayload })
-            }
+            restrictedRegistration={capabilities.restricted_registration}
+            onAuthenticated={(session) => {
+              setLoginNotice(null);
+              applySession(session);
+            }}
             onSwitchToLogin={() => setStep({ kind: 'login' })}
           />
         )}
-        {step.kind === 'otp' && (
+        {step.kind === 'recover' && (
+          <RecoverPasswordView
+            onRecovered={(msg) => {
+              setLoginNotice(msg);
+              setStep({ kind: 'login' });
+            }}
+            onSwitchToLogin={() => setStep({ kind: 'login' })}
+          />
+        )}
+        {step.kind === 'otp' && capabilities.otp_enabled && (
           <OtpVerifyView
             mode={step.mode}
             phone={step.phone}

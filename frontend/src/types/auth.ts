@@ -19,7 +19,26 @@ export interface UserOut {
   display_name: string;
   preferred_language: string;
   is_verified: boolean;
+  phone_verified?: boolean;
+  has_password?: boolean;
   status: string;
+}
+
+export interface AuthCapabilitiesOut {
+  auth_mode: string;
+  restricted_registration: boolean;
+  password_enabled: boolean;
+  otp_enabled: boolean;
+}
+
+export interface RecoveryCodesOut {
+  codes: string[];
+  message: string;
+}
+
+export interface StatusMessageOut {
+  status: string;
+  message: string;
 }
 
 export interface ShopSummaryOut {

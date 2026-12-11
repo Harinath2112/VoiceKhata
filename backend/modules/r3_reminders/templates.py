@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import quote
 
 from backend.models import format_inr
 
@@ -134,3 +135,14 @@ def render_reminder_message(
             "amount_display": amt,
         },
     )
+
+
+def build_sms_uri(phone_10: str, message_text: str) -> str:
+    """Build a standards-compliant sms: URI with +91 E.164 recipient and percent-encoded body."""
+    digits = "".join(ch for ch in (phone_10 or "") if ch.isdigit())
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    if len(digits) != 10:
+        return ""
+    encoded_body = quote(message_text or "", safe="")
+    return f"sms:+91{digits}?body={encoded_body}"

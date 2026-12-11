@@ -179,6 +179,9 @@ def build_spoken_response(
         "en-IN": {
             "credit_preview": f"Shall I add {amt} credit to {name}'s account?",
             "payment_preview": f"Shall I record a payment of {amt} from {name}?",
+            "customer_create_preview": f"Shall I create a new customer named {name}?",
+            "customer_already_exists": f"Customer {name} already exists in this shop.",
+            "customer_created": f"Customer {name} has been added.",
             "credit_saved": f"Added {amt} credit to {name}'s account. Current balance is {bal}.",
             "payment_saved": f"The payment of {amt} from {name} has been recorded. Current balance is {bal}.",
             "cancelled": "The transaction has been cancelled.",
@@ -203,6 +206,9 @@ def build_spoken_response(
         "hi-IN": {
             "credit_preview": f"क्या मैं {name} के खाते में {amt} उधार जोड़ दूँ?",
             "payment_preview": f"क्या मैं {name} से {amt} का भुगतान दर्ज करूँ?",
+            "customer_create_preview": f"क्या मैं {name} नाम का नया ग्राहक जोड़ दूँ?",
+            "customer_already_exists": f"ग्राहक {name} इस दुकान में पहले से मौजूद है।",
+            "customer_created": f"ग्राहक {name} को जोड़ दिया गया है।",
             "credit_saved": f"{name} के खाते में {amt} उधार जोड़ दिया गया है। अब बाकी {bal} है।",
             "payment_saved": f"{name} का {amt} का भुगतान दर्ज हो गया है। अब बाकी {bal} है।",
             "cancelled": "लेन-देन रद्द कर दिया गया है।",
@@ -227,6 +233,9 @@ def build_spoken_response(
         "te-IN": {
             "credit_preview": f"{name} ఖాతాలో {amt} అప్పుగా నమోదు చేయాలా?",
             "payment_preview": f"{name} చెల్లించిన {amt} నమోదు చేయాలా?",
+            "customer_create_preview": f"{name} అనే కొత్త కస్టమర్‌ను జోడించాలా?",
+            "customer_already_exists": f"కస్టమర్ {name} ఇప్పటికే ఈ దుకాణంలో ఉన్నారు.",
+            "customer_created": f"కస్టమర్ {name} జోడించబడ్డారు.",
             "credit_saved": f"{name} ఖాతాలో {amt} అప్పు నమోదు చేశాను. ప్రస్తుత బాకీ {bal}.",
             "payment_saved": f"{amt} చెల్లింపు నమోదు చేశాను. ప్రస్తుత బాకీ {bal}.",
             "cancelled": "లావాదేవీ రద్దు చేయబడింది.",
@@ -251,6 +260,9 @@ def build_spoken_response(
         "ta-IN": {
             "credit_preview": f"{name} கணக்கில் {amt} கடன் சேர்க்கலாமா?",
             "payment_preview": f"{name} செலுத்திய {amt} பதிவு செய்யலாமா?",
+            "customer_create_preview": f"{name} என்ற புதிய வாடிக்கையாளரைச் சேர்க்கலாமா?",
+            "customer_already_exists": f"வாடிக்கையாளர் {name} ஏற்கனவே இந்தக் கடையில் உள்ளார்.",
+            "customer_created": f"வாடிக்கையாளர் {name} சேர்க்கப்பட்டார்.",
             "credit_saved": f"{name} கணக்கில் {amt} கடன் சேர்க்கப்பட்டது. தற்போதைய பாக்கி {bal}.",
             "payment_saved": f"{amt} செலுத்தியது பதிவு செய்யப்பட்டது. தற்போதைய பாக்கி {bal}.",
             "cancelled": "பரிவர்த்தனை ரத்து செய்யப்பட்டது.",
@@ -275,6 +287,9 @@ def build_spoken_response(
         "kn-IN": {
             "credit_preview": f"{name} ಖಾತೆಗೆ {amt} ಸಾಲ ಸೇರಿಸಬೇಕೇ?",
             "payment_preview": f"{name} ಪಾವತಿಸಿದ {amt} ದಾಖಲಿಸಬೇಕೇ?",
+            "customer_create_preview": f"{name} ಎಂಬ ಹೊಸ ಗ್ರಾಹಕರನ್ನು ಸೇರಿಸಬೇಕೇ?",
+            "customer_already_exists": f"ಗ್ರಾಹಕ {name} ಈಗಾಗಲೇ ಈ ಅಂಗಡಿಯಲ್ಲಿ ಇದ್ದಾರೆ.",
+            "customer_created": f"ಗ್ರಾಹಕ {name} ಅವರನ್ನು ಸೇರಿಸಲಾಗಿದೆ.",
             "credit_saved": f"{name} ಖಾತೆಗೆ {amt} ಸಾಲ ಸೇರಿಸಲಾಗಿದೆ. ಪ್ರಸ್ತುತ ಬಾಕಿ {bal}.",
             "payment_saved": f"{amt} ಪಾವತಿಯನ್ನು ದಾಖಲಿಸಲಾಗಿದೆ. ಪ್ರಸ್ತುತ ಬಾಕಿ {bal}.",
             "cancelled": "ವ್ಯವಹಾರವನ್ನು ರದ್ದುಗೊಳಿಸಲಾಗಿದೆ.",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import threading
 import time
@@ -17,7 +18,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from backend.db.models import (
     AuditEvent,
     AuthRateLimitEvent,
+    AuthRecoveryCode,
     AuthRefreshInflight,
+    AuthRegistrationGrant,
     AuthSession,
     EmployeeInvitation,
     OtpChallenge,
@@ -28,7 +31,20 @@ from backend.db.models import (
 )
 
 from .config import AuthConfig
+from .dependencies import AuthContext, is_user_credential_active
 from .otp_provider import OtpDeliveryProvider
+from .passwords import (
+    PasswordBusyError,
+    PasswordPolicyError,
+    compute_invite_secret_digest,
+    compute_recovery_code_digest,
+    compute_registration_grant_digest,
+    generate_high_entropy_secret,
+    generate_recovery_codes,
+    hash_password,
+    verify_dummy_password,
+    verify_password,
+)
 from .schemas import (
     AuthSessionOut,
     JoinRequestOtpIn,
@@ -36,6 +52,12 @@ from .schemas import (
     LoginRequestOtpIn,
     LoginVerifyOtpIn,
     OtpRequestOut,
+    PasswordChangeIn,
+    PasswordEnrollIn,
+    PasswordJoinIn,
+    PasswordLoginIn,
+    PasswordRecoverIn,
+    PasswordRegisterIn,
     RegisterRequestOtpIn,
     RegisterVerifyOtpIn,
     ShopSummaryOut,
@@ -243,6 +265,8 @@ class AuthService:
             display_name=user.display_name,
             preferred_language=user.preferred_language,
             is_verified=user.is_verified,
+            phone_verified=user.phone_verified,
+            has_password=bool(user.password_hash),
             status=user.status,
         )
 
@@ -290,6 +314,7 @@ class AuthService:
             parent_session_id=parent_session_id,
             active_shop_id=active_shop_id,
             shop_context_version=1,
+            credential_version=user.credential_version,
             expires_at=now + timedelta(seconds=self.config.refresh_token_ttl_seconds),
             created_at=now,
             last_used_at=now,
@@ -511,6 +536,7 @@ class AuthService:
                 display_name=reg_data["shop_name"],
                 preferred_language=reg_data["preferred_language"],
                 is_verified=True,
+                phone_verified=True,
                 status="ACTIVE",
                 terms_accepted_at=now,
             )
@@ -800,6 +826,7 @@ class AuthService:
                     display_name=pending_inv.employee_name,
                     preferred_language="en-IN",
                     is_verified=True,
+                    phone_verified=True,
                     status="ACTIVE",
                     created_at=now,
                     updated_at=now,
@@ -814,8 +841,9 @@ class AuthService:
                         raise
             elif user.status != "ACTIVE":
                 raise AuthServiceError("Account is disabled.", status_code=403)
-            elif not user.is_verified:
+            elif not user.is_verified or not user.phone_verified:
                 user.is_verified = True
+                user.phone_verified = True
                 user.updated_at = now
 
             shops = self._get_user_shops(session, user.id)
@@ -982,8 +1010,10 @@ class AuthService:
                 raise AuthServiceError("Session expired. Please log in again.", status_code=401, clear_cookie=True)
 
             user = session.get(User, auth_sess.user_id)
-            if user is None or user.status != "ACTIVE":
+            if not is_user_credential_active(user):
                 raise AuthServiceError("Account is disabled.", status_code=403, clear_cookie=True)
+            if auth_sess.credential_version != user.credential_version:
+                raise AuthServiceError("Session invalidated by credential change.", status_code=401, clear_cookie=True)
 
             # Atomic compare-and-swap rotation
             res = session.execute(
@@ -1145,6 +1175,1052 @@ class AuthService:
                 active_shop_id=shop_id,
                 shop_context_version=auth_sess.shop_context_version,
             )
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def _check_password_rate_limit(
+        self,
+        session: Session,
+        *,
+        phone: str,
+        client_ip: str,
+        event_kind: str,
+        now: datetime,
+    ) -> None:
+        prune_before = now - timedelta(hours=24)
+        session.execute(
+            delete(AuthRateLimitEvent).where(AuthRateLimitEvent.created_at < prune_before)
+        )
+        cutoff = now - timedelta(seconds=self.config.password_login_rate_limit_window_seconds)
+        ip_cnt = session.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "IP",
+                AuthRateLimitEvent.scope_key == client_ip,
+                AuthRateLimitEvent.event_kind == event_kind,
+                AuthRateLimitEvent.created_at >= cutoff,
+            )
+        ) or 0
+        if ip_cnt >= self.config.password_login_rate_limit_ip_count:
+            raise AuthServiceError(
+                "Too many authentication attempts from this network. Please wait before retrying.",
+                status_code=429,
+            )
+        ph_cnt = session.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "PHONE",
+                AuthRateLimitEvent.scope_key == phone,
+                AuthRateLimitEvent.event_kind == event_kind,
+                AuthRateLimitEvent.created_at >= cutoff,
+            )
+        ) or 0
+        if ph_cnt >= self.config.password_login_rate_limit_account_count:
+            raise AuthServiceError(
+                "Too many authentication attempts for this account. Please wait before retrying.",
+                status_code=429,
+            )
+        self._record_rate_limit_event(
+            session, phone=phone, client_ip=client_ip, event_kind=event_kind, now=now
+        )
+
+    def _run_password_hash(self, password: str) -> str:
+        try:
+            return hash_password(
+                password,
+                n=self.config.password_scrypt_n,
+                r=self.config.password_scrypt_r,
+                p=self.config.password_scrypt_p,
+            )
+        except PasswordBusyError as exc:
+            raise AuthServiceError(str(exc), status_code=503) from exc
+
+    def _run_password_verify(self, password: str, encoded_hash: Optional[str]) -> bool:
+        try:
+            if encoded_hash:
+                return verify_password(
+                    password,
+                    encoded_hash,
+                    min_n=self.config.password_scrypt_n,
+                    min_r=self.config.password_scrypt_r,
+                    min_p=self.config.password_scrypt_p,
+                )
+            verify_dummy_password(
+                password,
+                n=self.config.password_scrypt_n,
+                r=self.config.password_scrypt_r,
+                p=self.config.password_scrypt_p,
+            )
+            return False
+        except PasswordBusyError as exc:
+            raise AuthServiceError(str(exc), status_code=503) from exc
+
+    def issue_registration_grant(
+        self,
+        *,
+        phone: str,
+        ttl_hours: int = 24,
+        issued_by: str = "operator-cli",
+    ) -> tuple[str, datetime]:
+        """Issue a single-use, expiring, phone-bound registration grant (operator-only)."""
+        from .security import normalize_indian_mobile
+
+        norm_phone = normalize_indian_mobile(phone)
+        now = self._now()
+        expires_at = now + timedelta(hours=ttl_hours)
+        raw_code = generate_high_entropy_secret()
+        digest = compute_registration_grant_digest(
+            secret=self.config.auth_secret, phone=norm_phone, grant_code=raw_code
+        )
+        session = self.session_factory()
+        try:
+            self._begin_auth_write_tx(session, (f"phone:{norm_phone}",))
+            session.add(
+                AuthRegistrationGrant(
+                    bound_phone=norm_phone,
+                    grant_digest=digest,
+                    issued_by=issued_by,
+                    expires_at=expires_at,
+                    created_at=now,
+                )
+            )
+            self._log_audit(
+                session,
+                action="REGISTRATION_GRANT_ISSUED",
+                entity_type="auth_registration_grant",
+                entity_id=mask_indian_mobile(norm_phone),
+                metadata={"issued_by": issued_by},
+            )
+            session.commit()
+            return raw_code, expires_at
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def revoke_registration_grants(self, *, phone: str) -> int:
+        from .security import normalize_indian_mobile
+
+        norm_phone = normalize_indian_mobile(phone)
+        now = self._now()
+        session = self.session_factory()
+        try:
+            self._begin_auth_write_tx(session, (f"phone:{norm_phone}",))
+            res = session.execute(
+                update(AuthRegistrationGrant)
+                .where(
+                    AuthRegistrationGrant.bound_phone == norm_phone,
+                    AuthRegistrationGrant.consumed_at.is_(None),
+                    AuthRegistrationGrant.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
+            )
+            session.commit()
+            return int(res.rowcount or 0)
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def register_with_password(
+        self, payload: PasswordRegisterIn, *, client_ip: str = "127.0.0.1"
+    ) -> tuple[AuthSessionOut, str]:
+        if self.config.auth_mode not in {"password", "password_and_otp"}:
+            raise AuthServiceError("Password registration is disabled.", status_code=403)
+        from .passwords import validate_password_policy
+
+        try:
+            norm_pw = validate_password_policy(
+                payload.password,
+                payload.confirm_password,
+                phone=payload.phone,
+                shop_name=payload.shop_name,
+            )
+        except PasswordPolicyError as exc:
+            raise AuthServiceError(f"{exc.code}: {exc.message}", status_code=400) from exc
+
+        now = self._now()
+        # Step 1: Durable rate limit & non-consuming pre-validation BEFORE expensive scrypt hashing
+        pre_sess = self.session_factory()
+        try:
+            self._begin_auth_write_tx(pre_sess, (f"ip:{client_ip}", f"phone:{payload.phone}"))
+            self._check_password_rate_limit(
+                pre_sess,
+                phone=payload.phone,
+                client_ip=client_ip,
+                event_kind="PASSWORD_REGISTER_ATTEMPT",
+                now=now,
+            )
+            pre_sess.commit()
+        except Exception:
+            pre_sess.rollback()
+            raise
+        finally:
+            pre_sess.close()
+
+        ro_sess = self.session_factory()
+        try:
+            existing_ro = ro_sess.scalar(select(User).where(User.phone == payload.phone))
+            if existing_ro is not None:
+                raise AuthServiceError(
+                    "An account with this mobile number already exists. Please log in instead.",
+                    status_code=409,
+                )
+            if self.config.restricted_registration:
+                grant_digest = compute_registration_grant_digest(
+                    secret=self.config.auth_secret,
+                    phone=payload.phone,
+                    grant_code=payload.registration_code,
+                )
+                grant_ro = ro_sess.scalar(
+                    select(AuthRegistrationGrant).where(
+                        AuthRegistrationGrant.grant_digest == grant_digest,
+                        AuthRegistrationGrant.bound_phone == payload.phone,
+                    )
+                )
+                if (
+                    grant_ro is None
+                    or grant_ro.revoked_at is not None
+                    or grant_ro.consumed_at is not None
+                    or _ensure_utc(grant_ro.expires_at) <= now
+                ):
+                    raise AuthServiceError(
+                        "Invalid, expired, or already-used registration code.",
+                        status_code=403,
+                    )
+        finally:
+            ro_sess.close()
+
+        # Step 2: Bounded scrypt hashing outside database write locks
+        pw_hash = self._run_password_hash(norm_pw)
+
+        # Step 3: Reacquire lock & revalidate all state with a fresh timestamp before atomic commit
+        session = self.session_factory()
+        try:
+            self._begin_auth_write_tx(session, (f"phone:{payload.phone}",))
+            now_commit = self._now()
+            existing = session.scalar(select(User).where(User.phone == payload.phone))
+            if existing is not None:
+                session.rollback()
+                raise AuthServiceError(
+                    "An account with this mobile number already exists. Please log in instead.",
+                    status_code=409,
+                )
+
+            if self.config.restricted_registration:
+                grant_digest = compute_registration_grant_digest(
+                    secret=self.config.auth_secret,
+                    phone=payload.phone,
+                    grant_code=payload.registration_code,
+                )
+                grant_stmt = select(AuthRegistrationGrant).where(
+                    AuthRegistrationGrant.grant_digest == grant_digest,
+                    AuthRegistrationGrant.bound_phone == payload.phone,
+                )
+                if session.get_bind().dialect.name == "postgresql":
+                    grant_stmt = grant_stmt.with_for_update()
+                grant = session.scalar(grant_stmt)
+                if (
+                    grant is None
+                    or grant.revoked_at is not None
+                    or grant.consumed_at is not None
+                    or _ensure_utc(grant.expires_at) <= now_commit
+                ):
+                    session.rollback()
+                    raise AuthServiceError(
+                        "Invalid, expired, or already-used registration code.",
+                        status_code=403,
+                    )
+            else:
+                grant = None
+
+            owner_display_name = (
+                f"{payload.shop_name} Owner"
+                if len(payload.shop_name) + 6 <= 120
+                else payload.shop_name[:120]
+            )
+            user = User(
+                phone=payload.phone,
+                display_name=owner_display_name,
+                preferred_language=payload.preferred_language,
+                is_verified=False,
+                phone_verified=False,
+                password_hash=pw_hash,
+                password_algo="vk-scrypt-v1",
+                password_updated_at=now_commit,
+                credential_version=1,
+                status="ACTIVE",
+                terms_accepted_at=now_commit,
+                created_at=now_commit,
+                updated_at=now_commit,
+            )
+            session.add(user)
+            session.flush()
+
+            if grant is not None:
+                grant.consumed_at = now_commit
+                grant.consumed_by_user_id = user.id
+
+            shop = Shop(
+                name=payload.shop_name,
+                location=payload.location,
+                default_language=payload.preferred_language,
+                timezone="Asia/Kolkata",
+                status="ACTIVE",
+                auto_reminders_enabled=False,
+                reminder_time_local="09:00",
+                reminder_sms_enabled=True,
+                reminder_whatsapp_enabled=False,
+                created_at=now_commit,
+                updated_at=now_commit,
+            )
+            session.add(shop)
+            session.flush()
+
+            session.add(
+                ShopMembership(
+                    shop_id=shop.id,
+                    user_id=user.id,
+                    role="OWNER",
+                    status="ACTIVE",
+                    created_at=now_commit,
+                    updated_at=now_commit,
+                )
+            )
+            out, refresh_token = self._issue_session(session, user=user, active_shop_id=shop.id)
+            self._log_audit(
+                session,
+                action="REGISTER_PASSWORD",
+                entity_type="user",
+                entity_id=str(user.id),
+                shop_id=shop.id,
+                actor_user_id=user.id,
+            )
+            session.commit()
+            return out, refresh_token
+        except IntegrityError as exc:
+            session.rollback()
+            raise AuthServiceError("Registration could not be completed. Please try again.", status_code=409) from exc
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def login_with_password(
+        self, payload: PasswordLoginIn, *, client_ip: str = "127.0.0.1"
+    ) -> tuple[AuthSessionOut, str]:
+        if self.config.auth_mode not in {"password", "password_and_otp"}:
+            raise AuthServiceError("Password login is disabled.", status_code=403)
+        now = self._now()
+        session = self.session_factory()
+        try:
+            self._begin_auth_write_tx(session, (f"ip:{client_ip}", f"phone:{payload.phone}"))
+            self._check_password_rate_limit(
+                session,
+                phone=payload.phone,
+                client_ip=client_ip,
+                event_kind="PASSWORD_LOGIN_ATTEMPT",
+                now=now,
+            )
+            user_ro = session.scalar(select(User).where(User.phone == payload.phone))
+            snapshot_hash = user_ro.password_hash if user_ro is not None else None
+            snapshot_ver = user_ro.credential_version if user_ro is not None else None
+            snapshot_active = user_ro is not None and user_ro.status == "ACTIVE"
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+        pw_ok = self._run_password_verify(payload.password, snapshot_hash)
+        if not pw_ok or not snapshot_active or snapshot_hash is None:
+            raise AuthServiceError("Invalid mobile number or password.", status_code=401)
+
+        tx_sess = self.session_factory()
+        try:
+            self._begin_auth_write_tx(tx_sess, (f"phone:{payload.phone}",))
+            user_stmt = select(User).where(User.phone == payload.phone)
+            if tx_sess.get_bind().dialect.name == "postgresql":
+                user_stmt = user_stmt.with_for_update()
+            user = tx_sess.scalar(user_stmt)
+            if (
+                user is None
+                or user.status != "ACTIVE"
+                or user.password_hash != snapshot_hash
+                or user.credential_version != snapshot_ver
+            ):
+                tx_sess.rollback()
+                raise AuthServiceError("Invalid mobile number or password.", status_code=401)
+
+            shops = self._get_user_shops(tx_sess, user.id)
+            active_shop_id = shops[0].id if len(shops) == 1 else None
+            out, refresh_token = self._issue_session(
+                tx_sess, user=user, active_shop_id=active_shop_id
+            )
+            self._log_audit(
+                tx_sess,
+                action="LOGIN_PASSWORD",
+                entity_type="user",
+                entity_id=str(user.id),
+                shop_id=active_shop_id,
+                actor_user_id=user.id,
+            )
+            tx_sess.commit()
+            return out, refresh_token
+        except Exception:
+            tx_sess.rollback()
+            raise
+        finally:
+            tx_sess.close()
+
+    def change_password(
+        self,
+        *,
+        auth_ctx: AuthContext,
+        payload: PasswordChangeIn,
+        client_ip: str = "127.0.0.1",
+    ) -> None:
+        from .passwords import validate_password_policy
+
+        now = self._now()
+        ro_sess = self.session_factory()
+        try:
+            user_ro = ro_sess.get(User, auth_ctx.user_id)
+            sess_ro = ro_sess.get(AuthSession, auth_ctx.session_id)
+            if user_ro is None or user_ro.status != "ACTIVE" or not user_ro.password_hash:
+                raise AuthServiceError("Password change is not available for this account.", status_code=403)
+            if (
+                sess_ro is None
+                or sess_ro.user_id != auth_ctx.user_id
+                or sess_ro.revoked_at is not None
+                or _ensure_utc(sess_ro.expires_at) <= now
+                or sess_ro.credential_version != user_ro.credential_version
+            ):
+                raise AuthServiceError("Session is invalid or expired.", status_code=401)
+            old_hash = user_ro.password_hash
+            old_ver = user_ro.credential_version
+            user_phone = user_ro.phone
+            self._begin_auth_write_tx(ro_sess, (f"ip:{client_ip}", f"phone:{user_phone}"))
+            self._check_password_rate_limit(
+                ro_sess,
+                phone=user_phone,
+                client_ip=client_ip,
+                event_kind="PASSWORD_CHANGE_ATTEMPT",
+                now=now,
+            )
+            ro_sess.commit()
+        except Exception:
+            ro_sess.rollback()
+            raise
+        finally:
+            ro_sess.close()
+
+        if not self._run_password_verify(payload.current_password, old_hash):
+            raise AuthServiceError("Current password is incorrect.", status_code=401)
+
+        try:
+            norm_new = validate_password_policy(
+                payload.new_password, payload.confirm_password, phone=user_phone
+            )
+        except PasswordPolicyError as exc:
+            raise AuthServiceError(f"{exc.code}: {exc.message}", status_code=400) from exc
+
+        new_hash = self._run_password_hash(norm_new)
+
+        tx_sess = self.session_factory()
+        try:
+            self._begin_auth_write_tx(tx_sess, (f"phone:{user_phone}",))
+            u_stmt = select(User).where(User.id == auth_ctx.user_id)
+            s_stmt = select(AuthSession).where(AuthSession.id == auth_ctx.session_id)
+            if tx_sess.get_bind().dialect.name == "postgresql":
+                u_stmt = u_stmt.with_for_update()
+                s_stmt = s_stmt.with_for_update()
+            user = tx_sess.scalar(u_stmt)
+            sess_cur = tx_sess.scalar(s_stmt)
+            now_commit = self._now()
+            if (
+                user is None
+                or user.status != "ACTIVE"
+                or user.password_hash != old_hash
+                or user.credential_version != old_ver
+                or sess_cur is None
+                or sess_cur.user_id != user.id
+                or sess_cur.revoked_at is not None
+                or _ensure_utc(sess_cur.expires_at) <= now_commit
+                or sess_cur.credential_version != old_ver
+            ):
+                tx_sess.rollback()
+                raise AuthServiceError(
+                    "Credential state or session changed concurrently. Please re-authenticate.",
+                    status_code=409,
+                )
+
+            user.password_hash = new_hash
+            user.password_algo = "vk-scrypt-v1"
+            user.password_updated_at = now_commit
+            user.credential_version = (user.credential_version or 1) + 1
+            user.updated_at = now_commit
+
+            tx_sess.execute(
+                update(AuthSession)
+                .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
+                .values(revoked_at=now_commit)
+            )
+            tx_sess.execute(
+                update(AuthRecoveryCode)
+                .where(
+                    AuthRecoveryCode.user_id == user.id,
+                    AuthRecoveryCode.used_at.is_(None),
+                    AuthRecoveryCode.revoked_at.is_(None),
+                )
+                .values(revoked_at=now_commit)
+            )
+            self._log_audit(
+                tx_sess,
+                action="PASSWORD_CHANGED",
+                entity_type="user",
+                entity_id=str(user.id),
+                actor_user_id=user.id,
+            )
+            tx_sess.commit()
+        except Exception:
+            tx_sess.rollback()
+            raise
+        finally:
+            tx_sess.close()
+
+    def enroll_password(
+        self,
+        *,
+        auth_ctx: AuthContext,
+        payload: PasswordEnrollIn,
+        client_ip: str = "127.0.0.1",
+    ) -> None:
+        """Allow an existing OTP-verified passwordless user to enroll a password after recent proof."""
+        from .passwords import validate_password_policy
+
+        now = self._now()
+        ro_sess = self.session_factory()
+        try:
+            user_ro = ro_sess.get(User, auth_ctx.user_id)
+            sess_ro = ro_sess.get(AuthSession, auth_ctx.session_id)
+            if user_ro is None or user_ro.status != "ACTIVE":
+                raise AuthServiceError("Account is inactive.", status_code=403)
+            if user_ro.password_hash is not None:
+                raise AuthServiceError(
+                    "Password already enrolled. Use the password change flow.",
+                    status_code=409,
+                )
+            if not (user_ro.phone_verified or user_ro.is_verified):
+                raise AuthServiceError("Verified OTP account required for password enrollment.", status_code=403)
+            user_phone = user_ro.phone
+            old_ver = user_ro.credential_version
+
+            self._begin_auth_write_tx(ro_sess, (f"ip:{client_ip}", f"phone:{user_phone}"))
+            self._check_password_rate_limit(
+                ro_sess,
+                phone=user_phone,
+                client_ip=client_ip,
+                event_kind="PASSWORD_ENROLL_ATTEMPT",
+                now=now,
+            )
+            ro_sess.commit()
+
+            fresh_session = (
+                sess_ro is not None
+                and sess_ro.user_id == auth_ctx.user_id
+                and sess_ro.revoked_at is None
+                and _ensure_utc(sess_ro.expires_at) > now
+                and sess_ro.parent_session_id is None
+                and (now - _ensure_utc(sess_ro.created_at)).total_seconds() <= 300
+            )
+            if not fresh_session:
+                if payload.otp_challenge_id is None or not payload.otp:
+                    raise AuthServiceError(
+                        "Recent OTP verification is required to enroll a password.",
+                        status_code=403,
+                    )
+                if self.config.env == "production" and not self.config.allow_simulated_otp:
+                    raise AuthServiceError(
+                        "OTP verification for password enrollment requires an active OTP provider.",
+                        status_code=403,
+                    )
+        except Exception:
+            ro_sess.rollback()
+            raise
+        finally:
+            ro_sess.close()
+
+        if not fresh_session and payload.otp_challenge_id is not None and payload.otp:
+            self._verify_challenge(
+                challenge_id=payload.otp_challenge_id,
+                phone=user_phone,
+                otp=payload.otp,
+                purpose="LOGIN",
+            )
+
+        try:
+            norm_pw = validate_password_policy(
+                payload.new_password, payload.confirm_password, phone=user_phone
+            )
+        except PasswordPolicyError as exc:
+            raise AuthServiceError(f"{exc.code}: {exc.message}", status_code=400) from exc
+
+        pw_hash = self._run_password_hash(norm_pw)
+
+        tx_sess = self.session_factory()
+        try:
+            self._begin_auth_write_tx(tx_sess, (f"phone:{user_phone}",))
+            u_stmt = select(User).where(User.id == auth_ctx.user_id)
+            s_stmt = select(AuthSession).where(AuthSession.id == auth_ctx.session_id)
+            if tx_sess.get_bind().dialect.name == "postgresql":
+                u_stmt = u_stmt.with_for_update()
+                s_stmt = s_stmt.with_for_update()
+            user = tx_sess.scalar(u_stmt)
+            sess_cur = tx_sess.scalar(s_stmt)
+            now_commit = self._now()
+            if (
+                user is None
+                or user.status != "ACTIVE"
+                or user.password_hash is not None
+                or user.credential_version != old_ver
+                or sess_cur is None
+                or sess_cur.user_id != user.id
+                or sess_cur.revoked_at is not None
+                or _ensure_utc(sess_cur.expires_at) <= now_commit
+                or sess_cur.credential_version != old_ver
+            ):
+                tx_sess.rollback()
+                raise AuthServiceError("Password enrollment cannot be completed.", status_code=409)
+
+            user.password_hash = pw_hash
+            user.password_algo = "vk-scrypt-v1"
+            user.password_updated_at = now_commit
+            user.credential_version = (user.credential_version or 1) + 1
+            user.updated_at = now_commit
+
+            tx_sess.execute(
+                update(AuthSession)
+                .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
+                .values(revoked_at=now_commit)
+            )
+            self._log_audit(
+                tx_sess,
+                action="PASSWORD_ENROLLED",
+                entity_type="user",
+                entity_id=str(user.id),
+                actor_user_id=user.id,
+            )
+            tx_sess.commit()
+        except Exception:
+            tx_sess.rollback()
+            raise
+        finally:
+            tx_sess.close()
+
+    def regenerate_recovery_codes(
+        self,
+        *,
+        auth_ctx: AuthContext,
+        current_password: str,
+        client_ip: str = "127.0.0.1",
+    ) -> list[str]:
+        now = self._now()
+        ro_sess = self.session_factory()
+        try:
+            user_ro = ro_sess.get(User, auth_ctx.user_id)
+            sess_ro = ro_sess.get(AuthSession, auth_ctx.session_id)
+            if user_ro is None or user_ro.status != "ACTIVE" or not user_ro.password_hash:
+                raise AuthServiceError("Password authentication required.", status_code=403)
+            if (
+                sess_ro is None
+                or sess_ro.user_id != auth_ctx.user_id
+                or sess_ro.revoked_at is not None
+                or _ensure_utc(sess_ro.expires_at) <= now
+                or sess_ro.credential_version != user_ro.credential_version
+            ):
+                raise AuthServiceError("Session is invalid or expired.", status_code=401)
+            cur_hash = user_ro.password_hash
+            cur_ver = user_ro.credential_version
+            user_phone = user_ro.phone
+            self._begin_auth_write_tx(ro_sess, (f"ip:{client_ip}", f"phone:{user_phone}"))
+            self._check_password_rate_limit(
+                ro_sess,
+                phone=user_phone,
+                client_ip=client_ip,
+                event_kind="RECOVERY_CODES_REGENERATE_ATTEMPT",
+                now=now,
+            )
+            ro_sess.commit()
+        except Exception:
+            ro_sess.rollback()
+            raise
+        finally:
+            ro_sess.close()
+
+        if not self._run_password_verify(current_password, cur_hash):
+            raise AuthServiceError("Current password is incorrect.", status_code=401)
+
+        plaintext_codes = generate_recovery_codes(10)
+        batch_id = uuid.uuid4().hex
+        tx_sess = self.session_factory()
+        try:
+            self._begin_auth_write_tx(tx_sess, (f"phone:{user_phone}",))
+            u_stmt = select(User).where(User.id == auth_ctx.user_id)
+            s_stmt = select(AuthSession).where(AuthSession.id == auth_ctx.session_id)
+            if tx_sess.get_bind().dialect.name == "postgresql":
+                u_stmt = u_stmt.with_for_update()
+                s_stmt = s_stmt.with_for_update()
+            user = tx_sess.scalar(u_stmt)
+            sess_cur = tx_sess.scalar(s_stmt)
+            now_commit = self._now()
+            if (
+                user is None
+                or user.status != "ACTIVE"
+                or user.password_hash != cur_hash
+                or user.credential_version != cur_ver
+                or sess_cur is None
+                or sess_cur.user_id != user.id
+                or sess_cur.revoked_at is not None
+                or _ensure_utc(sess_cur.expires_at) <= now_commit
+                or sess_cur.credential_version != cur_ver
+            ):
+                tx_sess.rollback()
+                raise AuthServiceError(
+                    "Credential state or session changed concurrently. Please re-authenticate.",
+                    status_code=409,
+                )
+
+            tx_sess.execute(
+                update(AuthRecoveryCode)
+                .where(
+                    AuthRecoveryCode.user_id == auth_ctx.user_id,
+                    AuthRecoveryCode.used_at.is_(None),
+                    AuthRecoveryCode.revoked_at.is_(None),
+                )
+                .values(revoked_at=now_commit)
+            )
+            for code in plaintext_codes:
+                tx_sess.add(
+                    AuthRecoveryCode(
+                        user_id=auth_ctx.user_id,
+                        batch_id=batch_id,
+                        code_digest=compute_recovery_code_digest(
+                            secret=self.config.auth_secret, user_id=auth_ctx.user_id, code=code
+                        ),
+                        created_at=now_commit,
+                    )
+                )
+            self._log_audit(
+                tx_sess,
+                action="RECOVERY_CODES_REGENERATED",
+                entity_type="user",
+                entity_id=str(auth_ctx.user_id),
+                actor_user_id=auth_ctx.user_id,
+                metadata={"batch_id": batch_id, "count": len(plaintext_codes)},
+            )
+            tx_sess.commit()
+            return plaintext_codes
+        except Exception:
+            tx_sess.rollback()
+            raise
+        finally:
+            tx_sess.close()
+
+    def join_with_password(
+        self, payload: PasswordJoinIn, *, client_ip: str = "127.0.0.1"
+    ) -> tuple[AuthSessionOut, str]:
+        """Register a brand-new employee password account using an authorized shop invitation."""
+        if self.config.auth_mode not in {"password", "password_and_otp"}:
+            raise AuthServiceError("Password onboarding is disabled.", status_code=403)
+        from .passwords import validate_password_policy
+
+        try:
+            norm_pw = validate_password_policy(
+                payload.password, payload.confirm_password, phone=payload.phone
+            )
+        except PasswordPolicyError as exc:
+            raise AuthServiceError(f"{exc.code}: {exc.message}", status_code=400) from exc
+
+        now = self._now()
+        # Step 1: Durable rate-limit check (shares PASSWORD_REGISTER_ATTEMPT abuse budget) BEFORE scrypt
+        pre_sess = self.session_factory()
+        try:
+            self._begin_auth_write_tx(pre_sess, (f"ip:{client_ip}", f"phone:{payload.phone}"))
+            self._check_password_rate_limit(
+                pre_sess,
+                phone=payload.phone,
+                client_ip=client_ip,
+                event_kind="PASSWORD_REGISTER_ATTEMPT",
+                now=now,
+            )
+            pre_sess.commit()
+        except Exception:
+            pre_sess.rollback()
+            raise
+        finally:
+            pre_sess.close()
+
+        # Step 2: Non-consuming pre-validation outside DB write locks BEFORE expensive scrypt hashing
+        ro_sess = self.session_factory()
+        try:
+            existing_ro = ro_sess.scalar(select(User).where(User.phone == payload.phone))
+            if existing_ro is not None:
+                raise AuthServiceError(
+                    "An account with this mobile number already exists. Please log in and accept the invitation.",
+                    status_code=409,
+                )
+            inv_ro = ro_sess.get(EmployeeInvitation, payload.invitation_id)
+            if inv_ro is None:
+                raise AuthServiceError("Invitation not found.", status_code=404)
+            if inv_ro.invited_phone != payload.phone:
+                raise AuthServiceError("This invitation is not addressed to your mobile number.", status_code=403)
+            if inv_ro.intended_role != "EMPLOYEE":
+                raise AuthServiceError("Unsupported invitation role.", status_code=403)
+            if inv_ro.status != "PENDING" or _ensure_utc(inv_ro.expires_at) <= now:
+                raise AuthServiceError("Invitation is expired, revoked, or already used.", status_code=403)
+            if not inv_ro.invite_secret_digest:
+                raise AuthServiceError("Invalid invitation secret.", status_code=403)
+            expected_digest = compute_invite_secret_digest(
+                secret=self.config.auth_secret,
+                shop_id=inv_ro.shop_id,
+                phone=payload.phone,
+                invite_secret=payload.invitation_secret,
+            )
+            if not hmac.compare_digest(expected_digest, inv_ro.invite_secret_digest):
+                raise AuthServiceError("Invalid invitation secret.", status_code=403)
+            shop_ro = ro_sess.get(Shop, inv_ro.shop_id)
+            if shop_ro is None or shop_ro.status != "ACTIVE":
+                raise AuthServiceError("Target shop is inactive or unavailable.", status_code=403)
+        finally:
+            ro_sess.close()
+
+        # Step 3: Bounded scrypt hashing outside database write locks
+        pw_hash = self._run_password_hash(norm_pw)
+
+        # Step 4: Final atomic write transaction with fresh post-lock timestamp
+        session = self.session_factory()
+        try:
+            self._begin_auth_write_tx(
+                session, (f"invite:{payload.invitation_id}", f"phone:{payload.phone}")
+            )
+            existing = session.scalar(select(User).where(User.phone == payload.phone))
+            if existing is not None:
+                session.rollback()
+                raise AuthServiceError(
+                    "An account with this mobile number already exists. Please log in and accept the invitation.",
+                    status_code=409,
+                )
+
+            inv_stmt = select(EmployeeInvitation).where(EmployeeInvitation.id == payload.invitation_id)
+            if session.get_bind().dialect.name == "postgresql":
+                inv_stmt = inv_stmt.with_for_update()
+            inv = session.scalar(inv_stmt)
+            if inv is None:
+                session.rollback()
+                raise AuthServiceError("Invitation not found.", status_code=404)
+            if inv.invited_phone != payload.phone:
+                session.rollback()
+                raise AuthServiceError("This invitation is not addressed to your mobile number.", status_code=403)
+            if inv.intended_role != "EMPLOYEE":
+                session.rollback()
+                raise AuthServiceError("Unsupported invitation role.", status_code=403)
+            if not inv.invite_secret_digest:
+                session.rollback()
+                raise AuthServiceError("Invalid invitation secret.", status_code=403)
+            expected_digest = compute_invite_secret_digest(
+                secret=self.config.auth_secret,
+                shop_id=inv.shop_id,
+                phone=payload.phone,
+                invite_secret=payload.invitation_secret,
+            )
+            if not hmac.compare_digest(expected_digest, inv.invite_secret_digest):
+                session.rollback()
+                raise AuthServiceError("Invalid invitation secret.", status_code=403)
+
+            shop_stmt = select(Shop).where(Shop.id == inv.shop_id)
+            if session.get_bind().dialect.name == "postgresql":
+                shop_stmt = shop_stmt.with_for_update()
+            shop = session.scalar(shop_stmt)
+            now_commit = self._now()
+            if inv.status != "PENDING" or _ensure_utc(inv.expires_at) <= now_commit:
+                session.rollback()
+                raise AuthServiceError("Invitation is expired, revoked, or already used.", status_code=403)
+            if shop is None or shop.status != "ACTIVE":
+                session.rollback()
+                raise AuthServiceError("Target shop is inactive or unavailable.", status_code=403)
+
+            clean_name = " ".join((inv.employee_name or "").strip().split())[:120] or "Employee"
+            user = User(
+                phone=payload.phone,
+                display_name=clean_name,
+                preferred_language=payload.preferred_language,
+                is_verified=False,
+                phone_verified=False,
+                password_hash=pw_hash,
+                password_algo="vk-scrypt-v1",
+                password_updated_at=now_commit,
+                credential_version=1,
+                status="ACTIVE",
+                terms_accepted_at=now_commit,
+                created_at=now_commit,
+                updated_at=now_commit,
+            )
+            session.add(user)
+            session.flush()
+
+            session.add(
+                ShopMembership(
+                    shop_id=shop.id,
+                    user_id=user.id,
+                    role="EMPLOYEE",
+                    status="ACTIVE",
+                    created_at=now_commit,
+                    updated_at=now_commit,
+                )
+            )
+            inv.status = "ACCEPTED"
+            inv.accepted_by_user_id = user.id
+            inv.accepted_at = now_commit
+            inv.updated_at = now_commit
+
+            out, refresh_token = self._issue_session(session, user=user, active_shop_id=shop.id)
+            self._log_audit(
+                session,
+                action="JOIN_PASSWORD",
+                entity_type="employee_invitation",
+                entity_id=str(inv.id),
+                shop_id=shop.id,
+                actor_user_id=user.id,
+                metadata={"role": "EMPLOYEE"},
+            )
+            session.commit()
+            return out, refresh_token
+        except IntegrityError as exc:
+            session.rollback()
+            raise AuthServiceError(
+                "Employee onboarding could not be completed. Please try again.",
+                status_code=409,
+            ) from exc
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def recover_password(self, payload: PasswordRecoverIn, *, client_ip: str = "127.0.0.1") -> None:
+        from .passwords import validate_password_policy
+
+        try:
+            norm_new = validate_password_policy(
+                payload.new_password, payload.confirm_password, phone=payload.phone
+            )
+        except PasswordPolicyError as exc:
+            raise AuthServiceError(f"{exc.code}: {exc.message}", status_code=400) from exc
+
+        now = self._now()
+        # Step 1: Durable rate limit & non-consuming recovery-code check BEFORE expensive scrypt hashing
+        pre_sess = self.session_factory()
+        try:
+            self._begin_auth_write_tx(pre_sess, (f"ip:{client_ip}", f"phone:{payload.phone}"))
+            self._check_password_rate_limit(
+                pre_sess,
+                phone=payload.phone,
+                client_ip=client_ip,
+                event_kind="PASSWORD_RECOVERY_ATTEMPT",
+                now=now,
+            )
+            pre_sess.commit()
+        except Exception:
+            pre_sess.rollback()
+            raise
+        finally:
+            pre_sess.close()
+
+        ro_sess = self.session_factory()
+        try:
+            user_ro = ro_sess.scalar(select(User).where(User.phone == payload.phone))
+            if user_ro is None or user_ro.status != "ACTIVE":
+                raise AuthServiceError("Invalid mobile number or recovery code.", status_code=401)
+            digest_ro = compute_recovery_code_digest(
+                secret=self.config.auth_secret, user_id=user_ro.id, code=payload.recovery_code
+            )
+            rc_ro = ro_sess.scalar(
+                select(AuthRecoveryCode).where(
+                    AuthRecoveryCode.user_id == user_ro.id,
+                    AuthRecoveryCode.code_digest == digest_ro,
+                )
+            )
+            if rc_ro is None or rc_ro.used_at is not None or rc_ro.revoked_at is not None:
+                raise AuthServiceError("Invalid mobile number or recovery code.", status_code=401)
+        finally:
+            ro_sess.close()
+
+        # Step 2: Bounded scrypt hashing outside DB write locks
+        new_hash = self._run_password_hash(norm_new)
+
+        # Step 3: Reacquire lock & atomically consume code + revoke remaining batch + revoke all sessions
+        now_commit = self._now()
+        session = self.session_factory()
+        try:
+            self._begin_auth_write_tx(session, (f"phone:{payload.phone}",))
+            u_stmt = select(User).where(User.phone == payload.phone)
+            if session.get_bind().dialect.name == "postgresql":
+                u_stmt = u_stmt.with_for_update()
+            user = session.scalar(u_stmt)
+            if user is None or user.status != "ACTIVE":
+                session.rollback()
+                raise AuthServiceError("Invalid mobile number or recovery code.", status_code=401)
+
+            digest = compute_recovery_code_digest(
+                secret=self.config.auth_secret, user_id=user.id, code=payload.recovery_code
+            )
+            rc_stmt = select(AuthRecoveryCode).where(
+                AuthRecoveryCode.user_id == user.id,
+                AuthRecoveryCode.code_digest == digest,
+            )
+            if session.get_bind().dialect.name == "postgresql":
+                rc_stmt = rc_stmt.with_for_update()
+            rc = session.scalar(rc_stmt)
+            if rc is None or rc.used_at is not None or rc.revoked_at is not None:
+                session.rollback()
+                raise AuthServiceError("Invalid mobile number or recovery code.", status_code=401)
+
+            rc.used_at = now_commit
+            session.execute(
+                update(AuthRecoveryCode)
+                .where(
+                    AuthRecoveryCode.user_id == user.id,
+                    AuthRecoveryCode.id != rc.id,
+                    AuthRecoveryCode.used_at.is_(None),
+                    AuthRecoveryCode.revoked_at.is_(None),
+                )
+                .values(revoked_at=now_commit)
+            )
+            user.password_hash = new_hash
+            user.password_algo = "vk-scrypt-v1"
+            user.password_updated_at = now_commit
+            user.credential_version = (user.credential_version or 1) + 1
+            user.updated_at = now_commit
+
+            session.execute(
+                update(AuthSession)
+                .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
+                .values(revoked_at=now_commit)
+            )
+            self._log_audit(
+                session,
+                action="PASSWORD_RECOVERED",
+                entity_type="user",
+                entity_id=str(user.id),
+                actor_user_id=user.id,
+            )
+            session.commit()
         except Exception:
             session.rollback()
             raise

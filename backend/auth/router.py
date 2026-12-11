@@ -21,10 +21,19 @@ from .schemas import (
     LoginRequestOtpIn,
     LoginVerifyOtpIn,
     OtpRequestOut,
+    PasswordChangeIn,
+    PasswordEnrollIn,
+    PasswordJoinIn,
+    PasswordLoginIn,
+    PasswordRecoverIn,
+    PasswordRegisterIn,
+    RecoveryCodesOut,
+    RecoveryRegenerateIn,
     RegisterRequestOtpIn,
     RegisterVerifyOtpIn,
     SelectShopIn,
     ShopSummaryOut,
+    StatusMessageOut,
     UserOut,
 )
 from .service import AuthService, AuthServiceError
@@ -64,8 +73,131 @@ def create_auth_router(
     )
     verify_origin = make_origin_csrf_dependency(config)
 
+    def _require_otp_mode() -> None:
+        if config.auth_mode == "password":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="OTP authentication is disabled in this deployment.",
+            )
+
+    @router.get("/capabilities")
+    def auth_capabilities() -> dict[str, object]:
+        return {
+            "auth_mode": config.auth_mode,
+            "restricted_registration": config.restricted_registration,
+            "password_enabled": config.auth_mode in {"password", "password_and_otp"},
+            "otp_enabled": config.auth_mode in {"otp", "password_and_otp"},
+        }
+
+    @router.post("/register/password", response_model=AuthSessionOut, status_code=status.HTTP_201_CREATED)
+    def register_password(
+        payload: PasswordRegisterIn, request: Request, response: Response
+    ) -> AuthSessionOut:
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        try:
+            out, refresh_token = auth_service.register_with_password(payload, client_ip=client_ip)
+        except AuthServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        _set_refresh_cookie(response, config, refresh_token)
+        return out
+
+    @router.post("/join/password", response_model=AuthSessionOut, status_code=status.HTTP_201_CREATED)
+    def join_password(
+        payload: PasswordJoinIn, request: Request, response: Response
+    ) -> AuthSessionOut:
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        try:
+            out, refresh_token = auth_service.join_with_password(payload, client_ip=client_ip)
+        except AuthServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        _set_refresh_cookie(response, config, refresh_token)
+        return out
+
+    @router.post("/login/password", response_model=AuthSessionOut)
+    def login_password(
+        payload: PasswordLoginIn, request: Request, response: Response
+    ) -> AuthSessionOut:
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        try:
+            out, refresh_token = auth_service.login_with_password(payload, client_ip=client_ip)
+        except AuthServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        _set_refresh_cookie(response, config, refresh_token)
+        return out
+
+    @router.post("/password/change", response_model=StatusMessageOut)
+    def change_password(
+        payload: PasswordChangeIn,
+        request: Request,
+        response: Response,
+        ctx: AuthContext = Depends(get_current_auth),
+    ) -> StatusMessageOut:
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        try:
+            auth_service.change_password(auth_ctx=ctx, payload=payload, client_ip=client_ip)
+        except AuthServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        _clear_refresh_cookie(response, config)
+        return StatusMessageOut(
+            message="Password updated. Please log in again and generate a fresh recovery code batch."
+        )
+
+    @router.post("/password/enroll", response_model=StatusMessageOut)
+    def enroll_password(
+        payload: PasswordEnrollIn,
+        request: Request,
+        response: Response,
+        ctx: AuthContext = Depends(get_current_auth),
+    ) -> StatusMessageOut:
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        try:
+            auth_service.enroll_password(auth_ctx=ctx, payload=payload, client_ip=client_ip)
+        except AuthServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        _clear_refresh_cookie(response, config)
+        return StatusMessageOut(message="Password enrolled. Please log in with your password.")
+
+    @router.post("/recovery-codes/regenerate", response_model=RecoveryCodesOut)
+    def regenerate_recovery_codes(
+        payload: RecoveryRegenerateIn,
+        request: Request,
+        response: Response,
+        ctx: AuthContext = Depends(get_current_auth),
+    ) -> RecoveryCodesOut:
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        try:
+            codes = auth_service.regenerate_recovery_codes(
+                auth_ctx=ctx, current_password=payload.current_password, client_ip=client_ip
+            )
+        except AuthServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return RecoveryCodesOut(
+            codes=codes,
+            message="Store these single-use recovery codes safely. They will not be shown again.",
+        )
+
+    @router.post("/password/recover", response_model=StatusMessageOut)
+    def recover_password(payload: PasswordRecoverIn, request: Request) -> StatusMessageOut:
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        try:
+            auth_service.recover_password(payload, client_ip=client_ip)
+        except AuthServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return StatusMessageOut(
+            message="Password reset successful. Please log in and generate new recovery codes."
+        )
+
     @router.post("/register/request-otp", response_model=OtpRequestOut)
     def register_request_otp(payload: RegisterRequestOtpIn, request: Request) -> OtpRequestOut:
+        _require_otp_mode()
         client_ip = request.client.host if request.client else "127.0.0.1"
         try:
             return auth_service.request_registration_otp(payload, client_ip=client_ip)
@@ -74,6 +206,7 @@ def create_auth_router(
 
     @router.post("/register/verify-otp", response_model=AuthSessionOut, status_code=status.HTTP_201_CREATED)
     def register_verify_otp(payload: RegisterVerifyOtpIn, response: Response) -> AuthSessionOut:
+        _require_otp_mode()
         try:
             out, refresh_token = auth_service.verify_registration_otp(payload)
         except AuthServiceError as exc:
@@ -83,6 +216,7 @@ def create_auth_router(
 
     @router.post("/login/request-otp", response_model=OtpRequestOut)
     def login_request_otp(payload: LoginRequestOtpIn, request: Request) -> OtpRequestOut:
+        _require_otp_mode()
         client_ip = request.client.host if request.client else "127.0.0.1"
         try:
             return auth_service.request_login_otp(payload, client_ip=client_ip)
@@ -91,6 +225,7 @@ def create_auth_router(
 
     @router.post("/login/verify-otp", response_model=AuthSessionOut)
     def login_verify_otp(payload: LoginVerifyOtpIn, response: Response) -> AuthSessionOut:
+        _require_otp_mode()
         try:
             out, refresh_token = auth_service.verify_login_otp(payload)
         except AuthServiceError as exc:
@@ -100,6 +235,7 @@ def create_auth_router(
 
     @router.post("/join/request-otp", response_model=OtpRequestOut)
     def join_request_otp(payload: JoinRequestOtpIn, request: Request) -> OtpRequestOut:
+        _require_otp_mode()
         client_ip = request.client.host if request.client else "127.0.0.1"
         try:
             return auth_service.request_join_otp(payload, client_ip=client_ip)
@@ -108,6 +244,7 @@ def create_auth_router(
 
     @router.post("/join/verify-otp", response_model=AuthSessionOut)
     def join_verify_otp(payload: JoinVerifyOtpIn, response: Response) -> AuthSessionOut:
+        _require_otp_mode()
         try:
             out, refresh_token = auth_service.verify_join_otp(payload)
         except AuthServiceError as exc:

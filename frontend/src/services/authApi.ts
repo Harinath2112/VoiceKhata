@@ -1,9 +1,12 @@
 import type {
+  AuthCapabilitiesOut,
   AuthSessionOut,
   EmptyShopSummaryOut,
   OtpRequestOut,
   R3Language,
+  RecoveryCodesOut,
   ShopSummaryOut,
+  StatusMessageOut,
   UserOut,
 } from '../types/auth';
 
@@ -41,6 +44,32 @@ export function validateIndianMobileInput(raw: string): {
     };
   }
   return { valid: true, normalized: `+91${digits}`, error: null };
+}
+
+export function normalizePasswordInput(raw: string): string {
+  return typeof raw.normalize === 'function' ? raw.normalize('NFKC') : raw;
+}
+
+export function getUnicodeCodePointLength(text: string): number {
+  return Array.from(normalizePasswordInput(text)).length;
+}
+
+export function validatePasswordInput(
+  password: string,
+  confirmPassword?: string,
+): { valid: boolean; code: string | null } {
+  const norm = normalizePasswordInput(password);
+  const cpLen = Array.from(norm).length;
+  if (cpLen < 15) {
+    return { valid: false, code: 'PASSWORD_TOO_SHORT' };
+  }
+  if (cpLen > 128) {
+    return { valid: false, code: 'PASSWORD_TOO_LONG' };
+  }
+  if (confirmPassword !== undefined && norm !== normalizePasswordInput(confirmPassword)) {
+    return { valid: false, code: 'PASSWORD_CONFIRMATION_MISMATCH' };
+  }
+  return { valid: true, code: null };
 }
 
 async function authRequest<T>(
@@ -195,5 +224,88 @@ export const authApi = {
 
   getR3ShopSummary(accessToken: string): Promise<EmptyShopSummaryOut> {
     return authRequest<EmptyShopSummaryOut>('/api/r3/shop/summary', undefined, accessToken);
+  },
+
+  getCapabilities(): Promise<AuthCapabilitiesOut> {
+    return authRequest<AuthCapabilitiesOut>('/api/auth/capabilities');
+  },
+
+  registerWithPassword(payload: {
+    shop_name: string;
+    location: string;
+    phone: string;
+    password: string;
+    confirm_password: string;
+    preferred_language: R3Language;
+    registration_code: string;
+    terms_accepted: boolean;
+  }): Promise<AuthSessionOut> {
+    return authRequest<AuthSessionOut>('/api/auth/register/password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  joinWithPassword(payload: {
+    phone: string;
+    password: string;
+    confirm_password: string;
+    preferred_language: R3Language;
+    invitation_id: number;
+    invitation_secret: string;
+    terms_accepted: boolean;
+  }): Promise<AuthSessionOut> {
+    return authRequest<AuthSessionOut>('/api/auth/join/password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  loginWithPassword(payload: { phone: string; password: string }): Promise<AuthSessionOut> {
+    return authRequest<AuthSessionOut>('/api/auth/login/password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  changePassword(
+    accessToken: string,
+    payload: {
+      current_password: string;
+      new_password: string;
+      confirm_password: string;
+    },
+  ): Promise<StatusMessageOut> {
+    return authRequest<StatusMessageOut>(
+      '/api/auth/password/change',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      accessToken,
+    );
+  },
+
+  regenerateRecoveryCodes(accessToken: string, current_password: string): Promise<RecoveryCodesOut> {
+    return authRequest<RecoveryCodesOut>(
+      '/api/auth/recovery-codes/regenerate',
+      {
+        method: 'POST',
+        body: JSON.stringify({ current_password }),
+      },
+      accessToken,
+    );
+  },
+
+  recoverPassword(payload: {
+    phone: string;
+    recovery_code: string;
+    new_password: string;
+    confirm_password: string;
+  }): Promise<StatusMessageOut> {
+    return authRequest<StatusMessageOut>('/api/auth/password/recover', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };

@@ -22,6 +22,7 @@ import { R3_LANGUAGE_OPTIONS, type R3Language } from '../../types/auth';
 import {
   PendingInvalidationController,
   hasExecutablePending,
+  routeTypedConfirmationInput,
 } from '../../utils/pendingConfirmationGuard';
 import {
   ConfirmationLifecycleController,
@@ -170,6 +171,7 @@ export function R3VoiceTab({
   );
   const [result, setResult] = useState<R3VoiceParseResult | null>(null);
   const [committedTx, setCommittedTx] = useState<R3Transaction | null>(null);
+  const [createdCustomerName, setCreatedCustomerName] = useState<string | null>(null);
   const [contextToken, setContextToken] = useState<string | null>(null);
   const [conversationContext, setConversationContext] = useState<
     R3VoiceParseResult['conversation_context'] | null
@@ -368,6 +370,7 @@ export function R3VoiceTab({
     setTranscript('');
     setResult(null);
     setCommittedTx(null);
+    setCreatedCustomerName(null);
     setContextToken(null);
     setConversationContext(null);
     setContextExpiredNotice(false);
@@ -419,6 +422,7 @@ export function R3VoiceTab({
     setUiState('Processing');
     setError(null);
     setCommittedTx(null);
+    setCreatedCustomerName(null);
     try {
       const res = await r3Api.parseVoice(
         accessToken,
@@ -446,8 +450,8 @@ export function R3VoiceTab({
       setContextToken(res.context_token ?? null);
       setConversationContext(res.conversation_context ?? null);
       setContextExpiredNotice(Boolean(res.context_expired));
-      setUiState(res.can_commit && res.confirmation_token ? 'Awaiting confirmation' : 'Ready');
-      if (res.can_commit && res.confirmation_token && fromVoice && speechAvailable && spokenEnabled) {
+      setUiState(hasExecutablePending(res) ? 'Awaiting confirmation' : 'Ready');
+      if (hasExecutablePending(res) && fromVoice && speechAvailable && spokenEnabled) {
         getConfirmLifecycle().begin(
           res.spoken_reply || res.confirmation_prompt || res.assistant_reply,
           interactionLang,
@@ -535,12 +539,10 @@ export function R3VoiceTab({
       busy ||
       cancelling ||
       invalidationBlocked ||
+      !hasExecutablePending(targetResult) ||
       !targetResult ||
-      !targetResult.can_commit ||
       !targetResult.confirmation_token ||
-      !targetResult.client_tx_id ||
-      !targetResult.parsed.matched_customer_id ||
-      !targetResult.parsed.amount_paise
+      !targetResult.client_tx_id
     ) {
       return;
     }
@@ -556,6 +558,42 @@ export function R3VoiceTab({
     setUiState('Processing');
     setError(null);
     try {
+      if (targetResult.intent === 'CREATE_CUSTOMER') {
+        const customerName = (
+          targetResult.parsed.customer_name ??
+          targetResult.parsed.new_customer_name ??
+          ''
+        ).trim();
+        if (!customerName) {
+          setError(mapError(400, 'Customer name is required.'));
+          setUiState('Recognition error');
+          return;
+        }
+        const created = await r3Api.commitVoiceCustomer(
+          accessToken,
+          {
+            name: customerName,
+            preferred_language: language,
+            client_tx_id: targetResult.client_tx_id,
+            confirmation_token: targetResult.confirmation_token,
+            raw_transcript: targetResult.transcript,
+          },
+          { shopId, shopContextVersion },
+        );
+        setCommittedTx(null);
+        setCreatedCustomerName(created.customer.name);
+        setResult(null);
+        setInvalidationBlocked(false);
+        setUiState('Transaction saved');
+        onDataChanged();
+        const createdText = t('voice.customerCreated', { name: created.customer.name });
+        speakAssistantResponse(createdText, language);
+        return;
+      }
+
+      if (!targetResult.parsed.matched_customer_id || !targetResult.parsed.amount_paise) {
+        return;
+      }
       const tx = await r3Api.commitTransaction(
         accessToken,
         {
@@ -570,6 +608,7 @@ export function R3VoiceTab({
         },
         { shopId, shopContextVersion },
       );
+      setCreatedCustomerName(null);
       setCommittedTx(tx);
       setResult(null);
       setInvalidationBlocked(false);
@@ -864,7 +903,15 @@ export function R3VoiceTab({
                 />
               )}
 
-              {!result && !committedTx && !error && (
+              {createdCustomerName && (
+                <InlineBanner
+                  tone="success"
+                  title={t('voice.newCustomerLabel')}
+                  message={t('voice.customerCreated', { name: createdCustomerName })}
+                />
+              )}
+
+              {!result && !committedTx && !createdCustomerName && !error && (
                 <div className="rounded-2xl border border-dashed border-slate-200 bg-white px-5 py-7 text-center">
                   <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-[#D1FAE5] text-[#064E3B]">
                     <MessageSquare className="h-5 w-5" />
@@ -901,42 +948,55 @@ export function R3VoiceTab({
                     </div>
                   </div>
 
-                  {/* Transaction Confirmation Card */}
-                  {result.can_commit && result.confirmation_token && result.parsed.amount_paise && (
+                  {/* Transaction or Customer-Creation Confirmation Card */}
+                  {hasExecutablePending(result) && (
                     <div className="rounded-2xl border border-amber-200 bg-amber-50/80 p-4 shadow-sm">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-sm font-semibold text-[#0F172A]">
-                          {t('voice.confirmCardTitle', {
-                            name: result.parsed.matched_customer_name ?? t('nav.customers'),
-                          })}
+                          {result.intent === 'CREATE_CUSTOMER'
+                            ? t('voice.confirmCreateCustomerTitle', {
+                                name:
+                                  result.parsed.customer_name ??
+                                  result.parsed.new_customer_name ??
+                                  t('nav.customers'),
+                              })
+                            : t('voice.confirmCardTitle', {
+                                name: result.parsed.matched_customer_name ?? t('nav.customers'),
+                              })}
                         </div>
-                        <TxTypeBadge txType={result.intent} />
+                        {result.intent === 'CREATE_CUSTOMER' ? (
+                          <StatusBadge tone="emerald" label={t('voice.newCustomerLabel')} />
+                        ) : (
+                          <TxTypeBadge txType={result.intent} />
+                        )}
                       </div>
 
-                      <div className="mt-3 grid grid-cols-1 gap-2 rounded-xl bg-white p-3.5 text-xs sm:grid-cols-3">
-                        <div>
-                          <div className="text-[#475569]">{t('common.amount')}</div>
-                          <div className="mt-0.5 text-lg font-bold text-[#0F172A] tabular-nums">
-                            {formatCurrency(result.parsed.amount_paise)}
+                      {result.intent !== 'CREATE_CUSTOMER' && result.parsed.amount_paise != null && (
+                        <div className="mt-3 grid grid-cols-1 gap-2 rounded-xl bg-white p-3.5 text-xs sm:grid-cols-3">
+                          <div>
+                            <div className="text-[#475569]">{t('common.amount')}</div>
+                            <div className="mt-0.5 text-lg font-bold text-[#0F172A] tabular-nums">
+                              {formatCurrency(result.parsed.amount_paise)}
+                            </div>
                           </div>
+                          {result.current_balance_paise != null && (
+                            <div>
+                              <div className="text-[#475569]">{t('voice.currentBalance')}</div>
+                              <div className="mt-0.5 text-sm font-semibold text-[#0F172A] tabular-nums">
+                                {formatCurrency(result.current_balance_paise)}
+                              </div>
+                            </div>
+                          )}
+                          {result.projected_balance_paise != null && (
+                            <div>
+                              <div className="text-[#475569]">{t('voice.resultingBalance')}</div>
+                              <div className="mt-0.5 text-sm font-bold text-[#059669] tabular-nums">
+                                {formatCurrency(result.projected_balance_paise)}
+                              </div>
+                            </div>
+                          )}
                         </div>
-                        {result.current_balance_paise != null && (
-                          <div>
-                            <div className="text-[#475569]">{t('voice.currentBalance')}</div>
-                            <div className="mt-0.5 text-sm font-semibold text-[#0F172A] tabular-nums">
-                              {formatCurrency(result.current_balance_paise)}
-                            </div>
-                          </div>
-                        )}
-                        {result.projected_balance_paise != null && (
-                          <div>
-                            <div className="text-[#475569]">{t('voice.resultingBalance')}</div>
-                            <div className="mt-0.5 text-sm font-bold text-[#059669] tabular-nums">
-                              {formatCurrency(result.projected_balance_paise)}
-                            </div>
-                          </div>
-                        )}
-                      </div>
+                      )}
 
                       {confirmSnapshot &&
                         (confirmSnapshot.stage === 'speaking' ||
@@ -1303,7 +1363,18 @@ export function R3VoiceTab({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                void runParse(transcript);
+                const route = routeTypedConfirmationInput(transcript, result);
+                if (route.action === 'CONFIRM') {
+                  setTranscript('');
+                  void handleConfirm();
+                } else if (route.action === 'CANCEL') {
+                  setTranscript('');
+                  void handleCancel();
+                } else if (route.action === 'UNCLEAR') {
+                  setError(t('voice.confirmUnclear'));
+                } else {
+                  void runParse(transcript);
+                }
               }}
               className="border-t border-slate-200 bg-white p-4"
             >
@@ -1315,12 +1386,7 @@ export function R3VoiceTab({
                   id="voice-command-input"
                   type="text"
                   value={transcript}
-                  onChange={(e) => {
-                    setTranscript(e.target.value);
-                    if (hasExecutablePending(result)) {
-                      void ensurePendingCancelled();
-                    }
-                  }}
+                  onChange={(e) => setTranscript(e.target.value)}
                   placeholder={t('voice.commandPlaceholder')}
                   className="min-h-[46px] flex-1 rounded-xl border border-slate-300 bg-[#F8FAF9] px-3.5 text-sm text-[#0F172A] placeholder:text-slate-400 focus:bg-white"
                 />

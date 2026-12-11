@@ -21,6 +21,8 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   applySession: (session: AuthSessionOut) => void;
   selectShop: (shopId: number) => Promise<void>;
+  refreshShops: () => Promise<void>;
+  forceClearSession: () => void;
   logout: () => Promise<void>;
 }
 
@@ -104,6 +106,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [accessToken, applySession],
   );
 
+  const refreshShops = useCallback(async () => {
+    if (!accessToken) return;
+    const latest = await authApi.getShops(accessToken);
+    setShops(latest);
+  }, [accessToken]);
+
+  const forceClearSession = useCallback(() => {
+    clearSession();
+    channelRef.current?.postMessage({ type: 'LOGOUT' });
+  }, [clearSession]);
+
   const logout = useCallback(async () => {
     try {
       await authApi.logout();
@@ -128,6 +141,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isAuthenticated: Boolean(accessToken && user),
         applySession,
         selectShop,
+        refreshShops,
+        forceClearSession,
         logout,
       }}
     >

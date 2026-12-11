@@ -61,15 +61,29 @@ def run_migrations_online() -> None:
     connectable = create_db_engine(db_config)
 
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            compare_type=True,
-            render_as_batch=db_config.is_sqlite,
-        )
+        if db_config.is_sqlite:
+            if connection.in_transaction():
+                connection.commit()
+            connection.exec_driver_sql("PRAGMA foreign_keys = OFF;")
+            if connection.in_transaction():
+                connection.commit()
+        try:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                compare_type=True,
+                render_as_batch=db_config.is_sqlite,
+            )
 
-        with context.begin_transaction():
-            context.run_migrations()
+            with context.begin_transaction():
+                context.run_migrations()
+        finally:
+            if db_config.is_sqlite:
+                if connection.in_transaction():
+                    connection.rollback()
+                connection.exec_driver_sql("PRAGMA foreign_keys = ON;")
+                if connection.in_transaction():
+                    connection.commit()
 
 
 if context.is_offline_mode():

@@ -11,6 +11,7 @@ import { Card } from '../ui/Card';
 import { InlineBanner } from '../ui/FeedbackStates';
 import { LanguageSelector } from '../ui/LanguageSelector';
 import { RoleBadge } from '../ui/StatusBadge';
+import { AcceptInviteByCodeForm } from './AcceptInviteByCodeForm';
 
 export function ShopSelectView() {
   const { accessToken, user, shops, selectShop, logout } = useAuth();
@@ -126,6 +127,10 @@ export function ShopSelectView() {
               ))}
             </div>
           )}
+
+          <div className="mt-5">
+            <AcceptInviteByCodeForm />
+          </div>
 
           <div className="mt-5">
             {shops.length === 0 ? (

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from typing import Optional
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 
 from backend.auth.dependencies import AuthContext, ShopContext
 
 from .schemas import (
+    R3AcceptInvitationIn,
     R3AcceptInvitationOut,
     R3InvitationOut,
     R3InviteCreateIn,
@@ -37,12 +40,16 @@ def create_r3_team_router(
     @router.post("/team/invitations", response_model=R3InvitationOut, status_code=201)
     def create_invitation(
         payload: R3InviteCreateIn,
+        response: Response,
         ctx: ShopContext = Depends(get_current_shop_mutation),
     ) -> R3InvitationOut:
         try:
-            return service.create_invitation(ctx, payload)
+            out = service.create_invitation(ctx, payload)
         except R3TeamError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return out
 
     @router.post("/team/invitations/{invitation_id}/revoke", response_model=R3InvitationOut)
     def revoke_invitation(
@@ -96,10 +103,15 @@ def create_r3_team_router(
     @router.post("/invitations/{invitation_id}/accept", response_model=R3AcceptInvitationOut)
     def accept_invitation(
         invitation_id: int,
+        payload: Optional[R3AcceptInvitationIn] = Body(default=None),
         auth_ctx: AuthContext = Depends(get_current_auth),
     ) -> R3AcceptInvitationOut:
         try:
-            return service.accept_invitation(auth_ctx, invitation_id)
+            return service.accept_invitation(
+                auth_ctx,
+                invitation_id,
+                invitation_secret=payload.invitation_secret if payload is not None else None,
+            )
         except R3TeamError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 

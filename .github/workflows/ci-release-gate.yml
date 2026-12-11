@@ -1,0 +1,256 @@
+name: Release Gate CI (Batch 3)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - pg-verify-phase19*
+      - round3-phase19
+
+jobs:
+  backend-full-regression:
+    name: Backend Full Regression (Linux Python 3.12 + eSpeak NG)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install eSpeak NG
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends espeak-ng
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pytest
+      - name: Run full backend test suite (including Linux TTS)
+        env:
+          VOICEKHATA_ENV: test
+          VOICEKHATA_RUN_TTS_TESTS: "1"
+        run: |
+          set +e
+          python -m pytest backend/tests -v --strict-markers --junitxml=backend-junit.xml
+          pytest_rc=$?
+          set -e
+          python - <<'EOF' "$pytest_rc"
+          import sys
+          import xml.etree.ElementTree as ET
+          pytest_rc = int(sys.argv[1])
+          assert pytest_rc == 0, f"pytest exited with {pytest_rc}"
+          root = ET.parse("backend-junit.xml").getroot()
+          suite = root if root.tag == "testsuite" else root.find("testsuite")
+          tests = int(suite.attrib["tests"])
+          failures = int(suite.attrib["failures"])
+          errors = int(suite.attrib["errors"])
+          skipped = int(suite.attrib["skipped"])
+          assert tests > 0 and failures == 0 and errors == 0, suite.attrib
+          for tc in root.findall(".//testcase"):
+              sk = tc.find("skipped")
+              if sk is not None:
+                  assert "test_postgres_integration" in tc.attrib.get("classname", ""), f"Unexpected skip: {tc.attrib}"
+          print(f"BACKEND_JUNIT_OK tests={tests} passed={tests - skipped} skipped={skipped}")
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-junit-report
+          path: backend-junit.xml
+
+  frontend-tests-and-build:
+    name: Frontend Tests, TypeScript & Production Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+      - name: Run frontend unit & i18n tests
+        run: npm --prefix frontend test
+      - name: Run TypeScript check and production build
+        run: |
+          npm --prefix frontend exec tsc -- --noEmit
+          npm --prefix frontend run build
+
+  postgres-integration-and-backup:
+    name: PostgreSQL 16 Integration & Nonempty Backup/Restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vk_test
+          POSTGRES_PASSWORD: vk_test_password
+          POSTGRES_DB: voicekhata_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PostgreSQL 16 client & backend dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+          pg_dump --version
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pytest
+      - name: Run Alembic migrations and live PostgreSQL integration tests
+        env:
+          VOICEKHATA_ENV: test
+          VOICEKHATA_RUN_PG_TESTS: "1"
+          DATABASE_URL: postgresql+psycopg://vk_test:vk_test_password@127.0.0.1:5432/voicekhata_ci
+        run: |
+          alembic upgrade head
+          set +e
+          python -m pytest backend/tests/test_postgres_integration.py -v --strict-markers --junitxml=pg-junit.xml
+          pytest_rc=$?
+          set -e
+          python backend/tests/validate_postgres_junit.py --xml pg-junit.xml --pytest-exit "$pytest_rc"
+      - name: Verify nonempty pg_dump and isolated pg_restore parity
+        env:
+          PGPASSWORD: vk_test_password
+        run: |
+          pg_dump -h 127.0.0.1 -U vk_test -d voicekhata_ci --format=custom --no-owner --no-privileges --file=/tmp/vk_ci.dump
+          createdb -h 127.0.0.1 -U vk_test voicekhata_ci_restore
+          pg_restore -h 127.0.0.1 -U vk_test -d voicekhata_ci_restore --no-owner --no-privileges /tmp/vk_ci.dump
+          python - <<'EOF'
+          import psycopg
+          def snap(db):
+              with psycopg.connect(f"postgresql://vk_test:vk_test_password@127.0.0.1:5432/{db}") as conn:
+                  rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+                  counts = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("shops", "users", "customers", "transactions", "reminder_delivery_logs")}
+                  bal = conn.execute("SELECT COALESCE(SUM(CASE WHEN tx_type='CREDIT' THEN amount_paise ELSE -amount_paise END), 0) FROM transactions").fetchone()[0]
+                  return rev, counts, int(bal)
+          orig = snap("voicekhata_ci")
+          rest = snap("voicekhata_ci_restore")
+          print("ORIG:", orig)
+          print("REST:", rest)
+          assert orig[1]["customers"] > 0 and orig[1]["transactions"] > 0, "Expected nonempty synthetic PG data"
+          assert orig == rest, f"Backup/restore mismatch: {orig} != {rest}"
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: postgres-junit-report
+          path: pg-junit.xml
+
+  docker-smoke-test:
+    name: Docker Production Image Build & Container Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vk_smoke
+          POSTGRES_PASSWORD: vk_smoke_password
+          POSTGRES_DB: voicekhata_smoke
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production Docker image
+        run: docker build -t voicekhata:ci-smoke .
+      - name: Verify non-root user inside image
+        run: |
+          uid=$(docker run --rm voicekhata:ci-smoke id -u)
+          test "$uid" != "0"
+      - name: Run container migration and full smoke test
+        env:
+          DATABASE_URL: postgresql+psycopg://vk_smoke:vk_smoke_password@127.0.0.1:5432/voicekhata_smoke
+        run: |
+          docker run --rm --network host \
+            -e VOICEKHATA_ENV=production \
+            -e DATABASE_URL="$DATABASE_URL" \
+            -e VOICEKHATA_AUTH_SECRET="ci-auth-secret-32-chars-minimum-001" \
+            -e VOICEKHATA_OTP_SECRET="ci-otp-secret-32-chars-minimum-0002" \
+            -e VOICEKHATA_REFRESH_SECRET="ci-ref-secret-32-chars-minimum-0003" \
+            -e VOICEKHATA_ALLOWED_ORIGINS="https://ci.voicekhata.local" \
+            voicekhata:ci-smoke alembic upgrade head
+
+          docker run -d --name vk-smoke --network host \
+            -e PORT=18080 \
+            -e VOICEKHATA_ENV=production \
+            -e VOICEKHATA_AUTH_MODE=password \
+            -e VOICEKHATA_RESTRICTED_REGISTRATION=true \
+            -e VOICEKHATA_ALLOW_SIMULATED_OTP=false \
+            -e VOICEKHATA_DEV_OTP_INBOX=false \
+            -e VOICEKHATA_LEGACY_ROUTES=false \
+            -e VOICEKHATA_SEED_DEMO=false \
+            -e VOICEKHATA_MESSAGING_MODE=SIMULATION \
+            -e VOICEKHATA_MESSAGING_LIVE_ENABLED=false \
+            -e DATABASE_URL="$DATABASE_URL" \
+            -e VOICEKHATA_AUTH_SECRET="ci-auth-secret-32-chars-minimum-001" \
+            -e VOICEKHATA_OTP_SECRET="ci-otp-secret-32-chars-minimum-0002" \
+            -e VOICEKHATA_REFRESH_SECRET="ci-ref-secret-32-chars-minimum-0003" \
+            -e VOICEKHATA_ALLOWED_ORIGINS="https://ci.voicekhata.local" \
+            voicekhata:ci-smoke
+
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "=== vk-smoke container logs ==="
+              docker logs vk-smoke || true
+            fi
+            docker rm -f vk-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/api/ready >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/api/ready >/dev/null
+
+          python3 - <<'EOF'
+          import json, urllib.request, urllib.error
+
+          def get(path):
+              with urllib.request.urlopen("http://127.0.0.1:18080" + path, timeout=5) as r:
+                  return r.status, dict(r.headers), r.read().decode()
+
+          st, hdrs, body = get("/api/health")
+          assert st == 200 and json.loads(body)["status"] == "ok" and json.loads(body)["customers_count"] == 0, body
+          assert hdrs.get("X-Content-Type-Options") == "nosniff"
+          assert hdrs.get("X-Frame-Options") == "DENY"
+
+          st, _, body = get("/api/ready")
+          assert st == 200 and json.loads(body) == {"status": "ready", "database": "ok", "schema_ready": True}, body
+
+          st, _, body = get("/api/auth/capabilities")
+          cap = json.loads(body)
+          assert st == 200 and cap["auth_mode"] == "password" and cap["password_enabled"] is True, cap
+          assert cap["otp_enabled"] is False and cap["restricted_registration"] is True, cap
+
+          st, hdrs, html = get("/")
+          assert st == 200 and "text/html" in hdrs.get("Content-Type", "") and 'id="root"' in html
+          st, hdrs, html2 = get("/customers")
+          assert st == 200 and "text/html" in hdrs.get("Content-Type", "") and 'id="root"' in html2
+
+          try:
+              get("/api/nonexistent-endpoint")
+              raise AssertionError("Expected 404 JSON for unknown API route")
+          except urllib.error.HTTPError as e:
+              assert e.code == 404
+              assert "application/json" in e.headers.get("Content-Type", "")
+          print("DOCKER_SMOKE_OK")
+          EOF

@@ -393,12 +393,26 @@ class R3VoiceParseOut(BaseModel):
     used_context: bool = False
 
 
+class R3VoiceCustomerCommitRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    preferred_language: str = Field(default="en-IN", max_length=16)
+    client_tx_id: str = Field(..., min_length=1, max_length=64)
+    confirmation_token: str = Field(..., min_length=10, max_length=2048)
+    raw_transcript: Optional[str] = Field(default=None, max_length=500)
+
+
+class R3VoiceCustomerCommitOut(BaseModel):
+    customer: R3CustomerOut
+    duplicate_prevented: bool = False
+
+
 class R3ReminderSettingsUpdate(BaseModel):
     auto_reminders_enabled: Optional[bool] = None
     reminder_time_local: Optional[str] = Field(default=None, min_length=5, max_length=5)
     timezone: Optional[str] = Field(default=None, min_length=3, max_length=64)
     reminder_sms_enabled: Optional[bool] = None
     reminder_whatsapp_enabled: Optional[bool] = None
+    reminder_mode: Optional[Literal["MANUAL_SMS", "SIMULATION"]] = None
 
 
 class R3ReminderSettingsOut(BaseModel):
@@ -408,6 +422,7 @@ class R3ReminderSettingsOut(BaseModel):
     timezone: str
     reminder_sms_enabled: bool
     reminder_whatsapp_enabled: bool
+    reminder_mode: str = "MANUAL_SMS"
     next_scheduled_period: str
     next_scheduled_at_utc: str
     simulation_mode: bool = True
@@ -451,6 +466,80 @@ class R3ReminderPreviewItemOut(BaseModel):
     sms_reason: str = ""
     message_text: str
     sms_message_text: str = ""
+
+
+class R3ManualSmsItemOut(BaseModel):
+    log_id: Optional[int] = None
+    customer_id: int
+    customer_name: str
+    masked_phone: str
+    billing_period: str
+    channel: str = "SMS"
+    delivery_namespace: str = "MANUAL_SMS"
+    status: str
+    eligible: bool
+    eligibility_reason: str
+    current_balance_paise: int
+    current_balance_display: str
+    planned_amount_paise: Optional[int] = None
+    reported_amount_paise: Optional[int] = None
+    reported_amount_display: Optional[str] = None
+    message_text: str
+    message_language: str
+    consent_revision: Optional[int] = None
+    prepared_at: Optional[str] = None
+    handoff_requested_at: Optional[str] = None
+    user_reported_sent_at: Optional[str] = None
+    status_reason: Optional[str] = None
+    is_stale: bool = False
+    stale_reason: Optional[str] = None
+    sms_uri: Optional[str] = None
+    updated_at: str
+
+
+class R3ManualSmsListOut(BaseModel):
+    shop_id: int
+    billing_period: str
+    reminder_mode: str
+    due_count: int
+    prepared_count: int
+    handoff_requested_count: int
+    user_reported_sent_count: int
+    skipped_count: int
+    cancelled_count: int
+    ineligible_count: int
+    expired_count: int
+    eligible_count: int
+    total_eligible_amount_paise: int
+    total_eligible_amount_display: str
+    items: list[R3ManualSmsItemOut]
+
+
+class R3ManualSmsCatchupRequest(BaseModel):
+    billing_period: Optional[str] = Field(default=None, max_length=16)
+
+
+class R3ManualSmsCatchupOut(BaseModel):
+    billing_period: str
+    created_due_count: int
+    expired_count: int
+    marked_ineligible_count: int
+    auto_reminders_enabled: bool
+
+
+class R3ManualSmsPrepareRequest(BaseModel):
+    billing_period: Optional[str] = Field(default=None, max_length=16)
+    custom_message: Optional[str] = Field(default=None, max_length=480)
+
+
+class R3ManualSmsHandoffRequest(BaseModel):
+    expected_balance_paise: Optional[int] = Field(default=None, ge=0)
+    expected_message_text: Optional[str] = Field(default=None, max_length=500)
+
+
+class R3ManualSmsSkipCancelRequest(BaseModel):
+    action: Literal["SKIP", "CANCEL"] = "SKIP"
+    reason: str = Field(default="", max_length=120)
 
 
 class R3ReminderDispatchOut(BaseModel):

@@ -57,9 +57,15 @@ class R3TeamService:
         *,
         session_factory: sessionmaker[Session],
         invitation_ttl_days: int = 7,
+        invite_secret_key: Optional[str] = None,
+        env: str = "development",
     ) -> None:
+        dev_fallback = "voicekhata-dev-only-auth-secret-do-not-use-in-prod-32bytes"
+        if env == "production" and (not invite_secret_key or invite_secret_key == dev_fallback):
+            raise ValueError("Production R3TeamService requires an explicit invite_secret_key.")
         self.session_factory = session_factory
         self.invitation_ttl_days = invitation_ttl_days
+        self.invite_secret_key = invite_secret_key or dev_fallback
 
     def _log_audit(
         self,
@@ -204,12 +210,25 @@ class R3TeamService:
                     status_code=409,
                 )
 
+            from backend.auth.passwords import (
+                compute_invite_secret_digest,
+                generate_high_entropy_secret,
+            )
+
+            raw_invite_secret = generate_high_entropy_secret()
+            invite_secret_digest = compute_invite_secret_digest(
+                secret=self.invite_secret_key,
+                shop_id=ctx.shop_id,
+                phone=payload.phone,
+                invite_secret=raw_invite_secret,
+            )
             inv = EmployeeInvitation(
                 shop_id=ctx.shop_id,
                 invited_phone=payload.phone,
                 employee_name=payload.employee_name,
                 intended_role="EMPLOYEE",
                 invited_by_user_id=ctx.user_id,
+                invite_secret_digest=invite_secret_digest,
                 status="PENDING",
                 expires_at=now + timedelta(days=self.invitation_ttl_days),
                 created_at=now,
@@ -248,6 +267,7 @@ class R3TeamService:
                 status=inv.status,
                 expires_at=_ensure_utc(inv.expires_at).isoformat(),
                 created_at=_ensure_utc(inv.created_at).isoformat(),
+                invitation_secret=raw_invite_secret,
             )
         except Exception:
             session.rollback()
@@ -513,11 +533,16 @@ class R3TeamService:
             session.close()
 
     def list_my_invitations(self, auth_ctx: AuthContext) -> list[R3UserInvitationOut]:
+        from backend.auth.dependencies import is_user_credential_active
+
         session = self.session_factory()
         try:
             user = session.get(User, auth_ctx.user_id)
-            if user is None or user.status != "ACTIVE" or not user.is_verified:
+            if not is_user_credential_active(user):
                 raise R3TeamError("User account is unavailable.", status_code=403)
+            if not (user.phone_verified or user.is_verified):
+                # Unverified-phone password accounts must never enumerate invitations by phone
+                return []
             self._expire_stale_invitations(session, phone=user.phone)
             session.commit()
 
@@ -549,8 +574,16 @@ class R3TeamService:
             session.close()
 
     def accept_invitation(
-        self, auth_ctx: AuthContext, invitation_id: int
+        self,
+        auth_ctx: AuthContext,
+        invitation_id: int,
+        *,
+        invitation_secret: Optional[str] = None,
     ) -> R3AcceptInvitationOut:
+        import hmac
+        from backend.auth.dependencies import is_user_credential_active
+        from backend.auth.passwords import compute_invite_secret_digest
+
         now = utc_now()
         session = self.session_factory()
         try:
@@ -559,13 +592,14 @@ class R3TeamService:
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
             user = session.get(User, auth_ctx.user_id)
-            if user is None or user.status != "ACTIVE" or not user.is_verified:
-                raise R3TeamError("Verified active account required.", status_code=403)
+            if not is_user_credential_active(user):
+                raise R3TeamError("Active authenticated account required.", status_code=403)
 
             inv_stmt = select(EmployeeInvitation).where(EmployeeInvitation.id == invitation_id)
             if dialect_name == "postgresql":
                 inv_stmt = inv_stmt.with_for_update()
             inv = session.scalar(inv_stmt)
+            now = utc_now()
             if inv is None:
                 raise R3TeamError("Invitation not found.", status_code=404)
             if inv.invited_phone != user.phone:
@@ -573,6 +607,24 @@ class R3TeamService:
                     "This invitation is not addressed to your verified mobile number.",
                     status_code=403,
                 )
+            phone_is_verified = bool(user.phone_verified or user.is_verified)
+            if not phone_is_verified or invitation_secret is not None:
+                if not invitation_secret or not inv.invite_secret_digest:
+                    raise R3TeamError(
+                        "Valid invitation secret is required to accept this invitation.",
+                        status_code=403,
+                    )
+                expected_digest = compute_invite_secret_digest(
+                    secret=self.invite_secret_key,
+                    shop_id=inv.shop_id,
+                    phone=user.phone,
+                    invite_secret=invitation_secret,
+                )
+                if not hmac.compare_digest(expected_digest, inv.invite_secret_digest):
+                    raise R3TeamError(
+                        "Invalid invitation secret for this shop invitation.",
+                        status_code=403,
+                    )
             if inv.status == "PENDING" and _ensure_utc(inv.expires_at) <= now:
                 inv.status = "EXPIRED"
                 inv.updated_at = now
@@ -595,6 +647,12 @@ class R3TeamService:
             if dialect_name == "postgresql":
                 mem_stmt = mem_stmt.with_for_update()
             membership = session.scalar(mem_stmt)
+            now = utc_now()
+            if inv.status == "PENDING" and _ensure_utc(inv.expires_at) <= now:
+                inv.status = "EXPIRED"
+                inv.updated_at = now
+                session.commit()
+                raise R3TeamError("Invitation has expired.", status_code=400)
             if membership is None:
                 membership = ShopMembership(
                     shop_id=inv.shop_id,

@@ -6,15 +6,20 @@ React frontend (`frontend/dist`) on port 3000 with SPA fallback.
 
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Query, Response, status
+from fastapi import FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+
+logger = logging.getLogger("voicekhata.ops")
 
 from .auth import (
     AuthConfig,
@@ -141,7 +146,15 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         _initialize_db()
+        logger.info(
+            "VoiceKhata startup complete: env=%s db_dialect=%s auth_mode=%s legacy_routes=%s",
+            resolved_auth.env,
+            "postgresql" if resolved_r3_db.is_postgresql else "sqlite",
+            resolved_auth.auth_mode,
+            legacy_enabled,
+        )
         yield
+        logger.info("VoiceKhata shutdown: env=%s", resolved_auth.env)
 
     app = FastAPI(
         title="VoiceKhata API",
@@ -149,6 +162,27 @@ def create_app(
         version="0.2.0",
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def _security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def _redacted_validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        sanitized = [
+            {
+                "type": err.get("type", "value_error"),
+                "loc": err.get("loc", []),
+                "msg": err.get("msg", "Invalid input."),
+            }
+            for err in exc.errors()
+        ]
+        return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"detail": sanitized})
 
     # Ensure schema is ready even if app is called without ASGI lifespan in unit tests
     _initialize_db()
@@ -194,7 +228,11 @@ def create_app(
             get_current_shop_mutation=get_current_shop_mutation,
         )
     )
-    r3_team_service = R3TeamService(session_factory=r3_session_factory)
+    r3_team_service = R3TeamService(
+        session_factory=r3_session_factory,
+        invite_secret_key=resolved_auth.auth_secret,
+        env=resolved_auth.env,
+    )
     get_current_auth = make_current_auth_dependency(
         config=resolved_auth,
         session_factory=r3_session_factory,
@@ -233,6 +271,40 @@ def create_app(
             db_path="redacted",
             customers_count=0,
             transactions_count=0,
+        )
+
+    @app.get("/api/ready")
+    def readiness() -> JSONResponse:
+        from alembic.config import Config as AlembicConfig
+        from alembic.script import ScriptDirectory
+
+        alembic_cfg = AlembicConfig(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+        expected_head = ScriptDirectory.from_config(alembic_cfg).get_current_head()
+        sess = r3_session_factory()
+        try:
+            sess.execute(text("SELECT 1"))
+            current_rev = sess.execute(text("SELECT version_num FROM alembic_version")).scalar()
+        except Exception:
+            logger.warning("Readiness check failed: database_unavailable")
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "unavailable", "database": "unavailable", "schema_ready": False},
+                headers={"Cache-Control": "no-store"},
+            )
+        finally:
+            sess.close()
+
+        if not current_rev or current_rev != expected_head:
+            logger.warning("Readiness check failed: schema_mismatch")
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "unavailable", "database": "ok", "schema_ready": False},
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "ready", "database": "ok", "schema_ready": True},
+            headers={"Cache-Control": "no-store"},
         )
 
     if legacy_enabled and ledger is not None and reminders is not None:

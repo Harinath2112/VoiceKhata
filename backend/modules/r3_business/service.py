@@ -109,6 +109,7 @@ from backend.modules.r3_reminders.scheduler import (
     parse_reminder_time,
 )
 from backend.modules.r3_reminders.templates import render_reminder_message
+from backend.modules.r3_reminders.manual_sms import ManualSmsError, ManualSmsReminderService
 
 from .speech_responses import build_spoken_response, format_spoken_amount
 from .schemas import (
@@ -143,6 +144,8 @@ from .schemas import (
     R3TransactionCancelRequest,
     R3TransactionCommitRequest,
     R3TransactionDetailOut,
+    R3VoiceCustomerCommitOut,
+    R3VoiceCustomerCommitRequest,
     R3TransactionOut,
     R3TransactionPreviewOut,
     R3TransactionPreviewRequest,
@@ -803,7 +806,7 @@ class R3BusinessService:
                         consent_source="manual",
                         consent_revision=1,
                         consent_purpose="MONTHLY_BALANCE_REMINDER",
-                        consent_recipient_phone=(phone or "") if wa_consent else "",
+                        consent_recipient_phone=(clean_phone or "") if wa_consent else "",
                         actor_user_id=ctx.user_id,
                         notice_version="v1",
                         updated_at=now,
@@ -817,7 +820,7 @@ class R3BusinessService:
                         consent_source="manual",
                         consent_revision=1,
                         consent_purpose="MONTHLY_BALANCE_REMINDER",
-                        consent_recipient_phone=(phone or "") if sms_consent else "",
+                        consent_recipient_phone=(clean_phone or "") if sms_consent else "",
                         actor_user_id=ctx.user_id,
                         notice_version="v1",
                         updated_at=now,
@@ -839,6 +842,253 @@ class R3BusinessService:
                 balance_paise=0,
                 whatsapp_opted_in=wa_consent,
                 sms_opted_in=sms_consent,
+            )
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def commit_voice_customer(
+        self, ctx: ShopContext, payload: R3VoiceCustomerCommitRequest
+    ) -> R3VoiceCustomerCommitOut:
+        assert_shop_permission(ctx, PERM_CUSTOMER_CREATE)
+        clean_name = " ".join(payload.name.strip().split())
+        if not clean_name:
+            raise R3BusinessError("Customer name is required.", status_code=400)
+
+        try:
+            token_data = verify_confirmation_token(
+                secret=self.auth_config.auth_secret,
+                token=payload.confirmation_token,
+                expected_user_id=ctx.user_id,
+                expected_session_id=ctx.session_id,
+                expected_shop_id=ctx.shop_id,
+                expected_shop_context_version=ctx.shop_context_version,
+                expected_customer_id=0,
+                expected_tx_type="CREATE_CUSTOMER",
+                expected_amount_paise=0,
+                expected_client_tx_id=payload.client_tx_id,
+                expected_reason_hash=hash_reversal_reason(clean_name),
+            )
+        except ConfirmationTokenError as exc:
+            raise R3BusinessError(str(exc), status_code=400) from exc
+
+        session = self.session_factory()
+        try:
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+            # Lock order: AuthSession -> ShopMembership -> Shop (aligned with team/session ops)
+            sess_stmt = select(AuthSession).where(AuthSession.id == ctx.session_id)
+            if dialect_name == "postgresql":
+                sess_stmt = sess_stmt.with_for_update()
+            auth_sess = session.scalar(sess_stmt)
+
+            mem_stmt = select(ShopMembership).where(
+                ShopMembership.user_id == ctx.user_id,
+                ShopMembership.shop_id == ctx.shop_id,
+                ShopMembership.status == "ACTIVE",
+            )
+            if dialect_name == "postgresql":
+                mem_stmt = mem_stmt.with_for_update()
+            live_membership = session.scalar(mem_stmt)
+
+            shop_stmt = select(Shop).where(Shop.id == ctx.shop_id)
+            if dialect_name == "postgresql":
+                shop_stmt = shop_stmt.with_for_update()
+            live_shop = session.scalar(shop_stmt)
+            live_user = session.get(User, ctx.user_id)
+
+            # Capture authoritative server timestamp AFTER acquiring all required locks
+            now = utc_now()
+            if (
+                auth_sess is None
+                or auth_sess.user_id != ctx.user_id
+                or auth_sess.revoked_at is not None
+                or _ensure_utc(auth_sess.expires_at) <= now
+                or auth_sess.active_shop_id != ctx.shop_id
+                or (auth_sess.shop_context_version or 1) != ctx.shop_context_version
+            ):
+                raise R3BusinessError(
+                    "Confirmation is no longer valid for the current shop or session.",
+                    status_code=409,
+                )
+            if (
+                live_user is None
+                or live_user.status != "ACTIVE"
+                or not (live_user.phone_verified or live_user.is_verified or live_user.password_hash)
+                or live_shop is None
+                or live_shop.status != "ACTIVE"
+                or live_membership is None
+                or not has_shop_permission(live_membership.role, PERM_CUSTOMER_CREATE)
+            ):
+                raise R3BusinessError(
+                    "User, shop, or membership is no longer authorized.",
+                    status_code=403,
+                )
+            if (auth_sess.credential_version or 1) != (live_user.credential_version or 1):
+                raise R3BusinessError(
+                    "Session credentials are no longer valid. Please sign in again.",
+                    status_code=401,
+                )
+
+            # Re-verify signed confirmation token after all locks using authoritative server clock
+            try:
+                token_data = verify_confirmation_token(
+                    secret=self.auth_config.auth_secret,
+                    token=payload.confirmation_token,
+                    expected_user_id=ctx.user_id,
+                    expected_session_id=ctx.session_id,
+                    expected_shop_id=ctx.shop_id,
+                    expected_shop_context_version=ctx.shop_context_version,
+                    expected_customer_id=0,
+                    expected_tx_type="CREATE_CUSTOMER",
+                    expected_amount_paise=0,
+                    expected_client_tx_id=payload.client_tx_id,
+                    expected_reason_hash=hash_reversal_reason(clean_name),
+                    now_ts=int(now.timestamp()),
+                )
+            except ConfirmationTokenError as exc:
+                raise R3BusinessError(str(exc), status_code=400) from exc
+
+            revocation_id = hashlib.sha256(
+                f"{ctx.shop_id}:{token_data.jti}:{token_data.client_tx_id}".encode("utf-8")
+            ).hexdigest()
+            cancelled_event = session.scalar(
+                select(AuditEvent).where(
+                    AuditEvent.shop_id == ctx.shop_id,
+                    AuditEvent.action == "CONFIRMATION_CANCELLED",
+                    AuditEvent.entity_type == "confirmation_token",
+                    AuditEvent.entity_id == revocation_id,
+                )
+            )
+            if cancelled_event is not None:
+                raise R3BusinessError(
+                    "This confirmation was cancelled and cannot be executed.",
+                    status_code=409,
+                )
+
+            existing_commit = session.scalar(
+                select(AuditEvent).where(
+                    AuditEvent.shop_id == ctx.shop_id,
+                    AuditEvent.action == "VOICE_CUSTOMER_CREATED",
+                    AuditEvent.entity_type == "voice_customer_commit",
+                    AuditEvent.entity_id == payload.client_tx_id,
+                )
+            )
+            if existing_commit is not None:
+                meta = json.loads(existing_commit.metadata_json or "{}")
+                if meta.get("normalized_name") != normalize_name(clean_name):
+                    raise R3BusinessError(
+                        "client_tx_id was already used for a different customer.",
+                        status_code=409,
+                    )
+                existing_cust = session.scalar(
+                    select(Customer).where(
+                        Customer.shop_id == ctx.shop_id,
+                        Customer.id == int(meta["customer_id"]),
+                    )
+                )
+                if existing_cust is None:
+                    raise R3BusinessError("Committed customer record not found.", status_code=404)
+                cur_bal = self._compute_shop_balances(
+                    session, shop_id=ctx.shop_id, customer_ids=[existing_cust.id]
+                ).get(existing_cust.id, 0)
+                consents = self._get_consents_map(
+                    session, shop_id=ctx.shop_id, customer_ids=[existing_cust.id]
+                )
+                wa_opted, sms_opted = consents.get(existing_cust.id, (False, False))
+                return R3VoiceCustomerCommitOut(
+                    customer=self._to_customer_out(
+                        existing_cust,
+                        balance_paise=cur_bal,
+                        whatsapp_opted_in=wa_opted,
+                        sms_opted_in=sms_opted,
+                    ),
+                    duplicate_prevented=True,
+                )
+
+            dup_cust = session.scalar(
+                select(Customer).where(
+                    Customer.shop_id == ctx.shop_id,
+                    Customer.normalized_name == normalize_name(clean_name),
+                    Customer.is_archived.is_(False),
+                )
+            )
+            if dup_cust is not None:
+                raise R3BusinessError(
+                    f"Customer '{dup_cust.name}' already exists in this shop.",
+                    status_code=409,
+                )
+
+            now = utc_now()
+            customer = Customer(
+                shop_id=ctx.shop_id,
+                name=clean_name,
+                normalized_name=normalize_name(clean_name),
+                phone="",
+                address="",
+                preferred_language=payload.preferred_language,
+                is_archived=False,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(customer)
+            session.flush()
+            session.add_all(
+                [
+                    CustomerConsent(
+                        shop_id=ctx.shop_id,
+                        customer_id=customer.id,
+                        channel="WHATSAPP",
+                        is_consented=False,
+                        consented_at=None,
+                        consent_source="voice",
+                        consent_revision=1,
+                        consent_purpose="MONTHLY_BALANCE_REMINDER",
+                        consent_recipient_phone="",
+                        actor_user_id=ctx.user_id,
+                        notice_version="v1",
+                        updated_at=now,
+                    ),
+                    CustomerConsent(
+                        shop_id=ctx.shop_id,
+                        customer_id=customer.id,
+                        channel="SMS",
+                        is_consented=False,
+                        consented_at=None,
+                        consent_source="voice",
+                        consent_revision=1,
+                        consent_purpose="MONTHLY_BALANCE_REMINDER",
+                        consent_recipient_phone="",
+                        actor_user_id=ctx.user_id,
+                        notice_version="v1",
+                        updated_at=now,
+                    ),
+                ]
+            )
+            self._log_audit(
+                session,
+                shop_id=ctx.shop_id,
+                actor_user_id=ctx.user_id,
+                action="VOICE_CUSTOMER_CREATED",
+                entity_type="voice_customer_commit",
+                entity_id=payload.client_tx_id,
+                metadata={
+                    "customer_id": customer.id,
+                    "name": clean_name,
+                    "normalized_name": normalize_name(clean_name),
+                    "raw_transcript": (payload.raw_transcript or "")[:200],
+                },
+            )
+            session.commit()
+            return R3VoiceCustomerCommitOut(
+                customer=self._to_customer_out(
+                    customer, balance_paise=0, whatsapp_opted_in=False, sms_opted_in=False
+                ),
+                duplicate_prevented=False,
             )
         except Exception:
             session.rollback()
@@ -1927,19 +2177,6 @@ class R3BusinessService:
             if dialect_name == "postgresql":
                 sess_stmt = sess_stmt.with_for_update()
             auth_sess = session.scalar(sess_stmt)
-            now = utc_now()
-            if (
-                auth_sess is None
-                or auth_sess.user_id != ctx.user_id
-                or auth_sess.revoked_at is not None
-                or _ensure_utc(auth_sess.expires_at) <= now
-                or auth_sess.active_shop_id != ctx.shop_id
-                or (auth_sess.shop_context_version or 1) != ctx.shop_context_version
-            ):
-                raise R3BusinessError(
-                    "Confirmation is no longer valid for the current shop or session.",
-                    status_code=409,
-                )
 
             mem_stmt = select(ShopMembership).where(
                 ShopMembership.user_id == ctx.user_id,
@@ -1960,10 +2197,25 @@ class R3BusinessService:
 
             live_user = session.get(User, ctx.user_id)
             live_shop = session.get(Shop, ctx.shop_id)
+
+            # Capture authoritative server timestamp AFTER acquiring all required locks
+            now = utc_now()
+            if (
+                auth_sess is None
+                or auth_sess.user_id != ctx.user_id
+                or auth_sess.revoked_at is not None
+                or _ensure_utc(auth_sess.expires_at) <= now
+                or auth_sess.active_shop_id != ctx.shop_id
+                or (auth_sess.shop_context_version or 1) != ctx.shop_context_version
+            ):
+                raise R3BusinessError(
+                    "Confirmation is no longer valid for the current shop or session.",
+                    status_code=409,
+                )
             if (
                 live_user is None
                 or live_user.status != "ACTIVE"
-                or not live_user.is_verified
+                or not (live_user.phone_verified or live_user.is_verified or live_user.password_hash)
                 or live_shop is None
                 or live_shop.status != "ACTIVE"
                 or live_membership is None
@@ -1972,6 +2224,27 @@ class R3BusinessService:
                     "User, shop, or membership is no longer active.",
                     status_code=403,
                 )
+            if (auth_sess.credential_version or 1) != (live_user.credential_version or 1):
+                raise R3BusinessError(
+                    "Session credentials are no longer valid. Please sign in again.",
+                    status_code=401,
+                )
+            try:
+                token_data = verify_confirmation_token(
+                    secret=self.auth_config.auth_secret,
+                    token=payload.confirmation_token,
+                    expected_user_id=ctx.user_id,
+                    expected_session_id=ctx.session_id,
+                    expected_shop_id=ctx.shop_id,
+                    expected_shop_context_version=ctx.shop_context_version,
+                    expected_customer_id=payload.customer_id,
+                    expected_tx_type=payload.tx_type,
+                    expected_amount_paise=payload.amount_paise,
+                    expected_client_tx_id=payload.client_tx_id,
+                    now_ts=int(now.timestamp()),
+                )
+            except ConfirmationTokenError as exc:
+                raise R3BusinessError(str(exc), status_code=400) from exc
 
             if customer is None:
                 raise R3BusinessError("Customer not found.", status_code=404)
@@ -2122,6 +2395,27 @@ class R3BusinessService:
             if dialect_name == "postgresql":
                 sess_stmt = sess_stmt.with_for_update()
             auth_sess = session.scalar(sess_stmt)
+
+            customer = None
+            if token_data.tx_type != "CREATE_CUSTOMER":
+                stmt = select(Customer).where(
+                    Customer.id == token_data.customer_id,
+                    Customer.shop_id == ctx.shop_id,
+                )
+                if dialect_name == "postgresql":
+                    stmt = stmt.with_for_update()
+                customer = session.scalar(stmt)
+
+            live_user = session.get(User, ctx.user_id)
+            live_shop = session.get(Shop, ctx.shop_id)
+            live_membership = session.scalar(
+                select(ShopMembership).where(
+                    ShopMembership.user_id == ctx.user_id,
+                    ShopMembership.shop_id == ctx.shop_id,
+                    ShopMembership.status == "ACTIVE",
+                )
+            )
+            # Capture authoritative server timestamp AFTER acquiring all required locks
             now = utc_now()
             if (
                 auth_sess is None
@@ -2135,20 +2429,10 @@ class R3BusinessService:
                     "Confirmation is no longer valid for the current shop or session.",
                     status_code=409,
                 )
-
-            live_user = session.get(User, ctx.user_id)
-            live_shop = session.get(Shop, ctx.shop_id)
-            live_membership = session.scalar(
-                select(ShopMembership).where(
-                    ShopMembership.user_id == ctx.user_id,
-                    ShopMembership.shop_id == ctx.shop_id,
-                    ShopMembership.status == "ACTIVE",
-                )
-            )
             if (
                 live_user is None
                 or live_user.status != "ACTIVE"
-                or not live_user.is_verified
+                or not (live_user.phone_verified or live_user.is_verified or live_user.password_hash)
                 or live_shop is None
                 or live_shop.status != "ACTIVE"
                 or live_membership is None
@@ -2157,28 +2441,54 @@ class R3BusinessService:
                     "User, shop, or membership is no longer active.",
                     status_code=403,
                 )
-
-            stmt = select(Customer).where(
-                Customer.id == token_data.customer_id,
-                Customer.shop_id == ctx.shop_id,
-            )
-            if dialect_name == "postgresql":
-                stmt = stmt.with_for_update()
-            customer = session.scalar(stmt)
-            if customer is None:
-                raise R3BusinessError("Customer not found.", status_code=404)
-
-            existing_tx = session.scalar(
-                select(LedgerTransaction).where(
-                    LedgerTransaction.shop_id == ctx.shop_id,
-                    LedgerTransaction.client_tx_id == payload.client_tx_id,
-                )
-            )
-            if existing_tx is not None:
+            if (auth_sess.credential_version or 1) != (live_user.credential_version or 1):
                 raise R3BusinessError(
-                    "Transaction has already been committed and cannot be cancelled.",
-                    status_code=409,
+                    "Session credentials are no longer valid. Please sign in again.",
+                    status_code=401,
                 )
+            try:
+                token_data = verify_confirmation_token_for_cancel(
+                    secret=self.auth_config.auth_secret,
+                    token=payload.confirmation_token,
+                    expected_user_id=ctx.user_id,
+                    expected_session_id=ctx.session_id,
+                    expected_shop_id=ctx.shop_id,
+                    expected_shop_context_version=ctx.shop_context_version,
+                    expected_client_tx_id=payload.client_tx_id,
+                    now_ts=int(now.timestamp()),
+                )
+            except ConfirmationTokenError as exc:
+                raise R3BusinessError(str(exc), status_code=400) from exc
+
+            if token_data.tx_type == "CREATE_CUSTOMER":
+                existing_cust_commit = session.scalar(
+                    select(AuditEvent).where(
+                        AuditEvent.shop_id == ctx.shop_id,
+                        AuditEvent.action == "VOICE_CUSTOMER_CREATED",
+                        AuditEvent.entity_type == "voice_customer_commit",
+                        AuditEvent.entity_id == payload.client_tx_id,
+                    )
+                )
+                if existing_cust_commit is not None:
+                    raise R3BusinessError(
+                        "Customer creation has already been committed and cannot be cancelled.",
+                        status_code=409,
+                    )
+            else:
+                if customer is None:
+                    raise R3BusinessError("Customer not found.", status_code=404)
+
+                existing_tx = session.scalar(
+                    select(LedgerTransaction).where(
+                        LedgerTransaction.shop_id == ctx.shop_id,
+                        LedgerTransaction.client_tx_id == payload.client_tx_id,
+                    )
+                )
+                if existing_tx is not None:
+                    raise R3BusinessError(
+                        "Transaction has already been committed and cannot be cancelled.",
+                        status_code=409,
+                    )
             already = session.scalar(
                 select(AuditEvent).where(
                     AuditEvent.shop_id == ctx.shop_id,
@@ -2953,7 +3263,9 @@ class R3BusinessService:
 
         session = self.session_factory()
         try:
-            if is_explicit_query(payload.transcript):
+            _tr_low = payload.transcript.lower()
+            _is_reminder_req = any(w in _tr_low for w in ("reminder", "reminders", "remind", "रिमाइंडर"))
+            if is_explicit_query(payload.transcript) and not _is_reminder_req:
                 query_verified_cand_ids: Optional[set[int]] = None
                 query_allow_selected = False
                 if payload.disambiguation_token is not None:
@@ -3421,6 +3733,48 @@ class R3BusinessService:
                     )
                     assistant_reply = spoken_reply
                     confirmation_prompt = spoken_reply
+            elif resp.intent == VoiceIntent.CREATE_CUSTOMER:
+                new_cust_name = " ".join((resp.parsed.customer_name or "").strip().split())
+                if matched_id is not None:
+                    can_commit = False
+                    confirmation_prompt = None
+                    confirmation_token = None
+                    spoken_reply = build_spoken_response(
+                        "customer_already_exists",
+                        reply_lang,
+                        customer_name=matched_name,
+                    )
+                    assistant_reply = spoken_reply
+                elif not new_cust_name:
+                    can_commit = False
+                    confirmation_prompt = None
+                    confirmation_token = None
+                    spoken_reply = build_spoken_response("ambiguous_command", reply_lang)
+                    assistant_reply = spoken_reply
+                else:
+                    can_commit = True
+                    client_tx_id = f"cust-{uuid.uuid4().hex[:16]}"
+                    confirmation_token = sign_confirmation_token(
+                        secret=self.auth_config.auth_secret,
+                        user_id=ctx.user_id,
+                        session_id=ctx.session_id,
+                        shop_id=ctx.shop_id,
+                        shop_context_version=ctx.shop_context_version,
+                        customer_id=0,
+                        tx_type="CREATE_CUSTOMER",
+                        amount_paise=0,
+                        client_tx_id=client_tx_id,
+                        expected_balance_paise=0,
+                        ttl_seconds=self.confirmation_ttl_seconds,
+                        reason_hash=hash_reversal_reason(new_cust_name),
+                    )
+                    spoken_reply = build_spoken_response(
+                        "customer_create_preview",
+                        reply_lang,
+                        customer_name=new_cust_name,
+                    )
+                    assistant_reply = spoken_reply
+                    confirmation_prompt = spoken_reply
             elif resp.intent == VoiceIntent.BALANCE_QUERY and matched_id is not None:
                 spoken_reply = build_spoken_response(
                     "customer_balance",
@@ -3437,6 +3791,38 @@ class R3BusinessService:
                     count=summary.customers_with_dues_count,
                 )
                 assistant_reply = spoken_reply
+            elif resp.intent == VoiceIntent.REMINDER_QUERY:
+                manual_view = self.list_manual_reminders(ctx)
+                if matched_id is not None:
+                    cust_item = next(
+                        (it for it in manual_view["items"] if it["customer_id"] == matched_id),
+                        None,
+                    )
+                    if cust_item and cust_item["eligible"]:
+                        spoken_reply = (
+                            f"{matched_name} is eligible for a manual SMS reminder of {cust_item['current_balance_display']}. "
+                            f"Open the Reminders tab to prepare and send via your phone's SMS app."
+                        )
+                    else:
+                        reason_txt = cust_item["eligibility_reason"] if cust_item else "NOT_ELIGIBLE"
+                        spoken_reply = (
+                            f"{matched_name} is not currently eligible for a manual SMS reminder ({reason_txt})."
+                        )
+                else:
+                    pending_cnt = (
+                        manual_view["due_count"]
+                        + manual_view["prepared_count"]
+                        + manual_view["handoff_requested_count"]
+                    )
+                    spoken_reply = (
+                        f"{manual_view['eligible_count']} customers are eligible for manual SMS reminders "
+                        f"({pending_cnt} pending, total {manual_view['total_eligible_amount_display']}). "
+                        f"Open the Reminders tab to review and send."
+                    )
+                assistant_reply = spoken_reply
+                can_commit = False
+                confirmation_prompt = None
+                confirmation_token = None
             elif resp.intent == VoiceIntent.TRANSACTION_HISTORY and matched_id is not None:
                 txs = session.scalars(
                     select(LedgerTransaction)
@@ -3557,6 +3943,7 @@ class R3BusinessService:
                 timezone=shop.timezone,
                 reminder_sms_enabled=bool(shop.reminder_sms_enabled),
                 reminder_whatsapp_enabled=bool(shop.reminder_whatsapp_enabled),
+                reminder_mode=shop.reminder_mode or "MANUAL_SMS",
                 next_scheduled_period=next_period,
                 next_scheduled_at_utc=next_utc.isoformat(),
                 simulation_mode=True,
@@ -3595,6 +3982,8 @@ class R3BusinessService:
                 shop.reminder_sms_enabled = bool(payload.reminder_sms_enabled)
             if payload.reminder_whatsapp_enabled is not None:
                 shop.reminder_whatsapp_enabled = bool(payload.reminder_whatsapp_enabled)
+            if payload.reminder_mode is not None:
+                shop.reminder_mode = payload.reminder_mode
             shop.updated_at = utc_now()
             self._log_audit(
                 session,
@@ -3608,6 +3997,7 @@ class R3BusinessService:
                     "reminder_time_local": shop.reminder_time_local,
                     "reminder_sms_enabled": shop.reminder_sms_enabled,
                     "reminder_whatsapp_enabled": shop.reminder_whatsapp_enabled,
+                    "reminder_mode": shop.reminder_mode,
                 },
             )
             session.commit()
@@ -3622,6 +4012,7 @@ class R3BusinessService:
                 timezone=shop.timezone,
                 reminder_sms_enabled=bool(shop.reminder_sms_enabled),
                 reminder_whatsapp_enabled=bool(shop.reminder_whatsapp_enabled),
+                reminder_mode=shop.reminder_mode or "MANUAL_SMS",
                 next_scheduled_period=next_period,
                 next_scheduled_at_utc=next_utc.isoformat(),
                 simulation_mode=True,
@@ -3632,6 +4023,101 @@ class R3BusinessService:
             raise
         finally:
             session.close()
+
+    def _manual_sms_svc(self) -> ManualSmsReminderService:
+        return ManualSmsReminderService(self.session_factory, now_fn=utc_now)
+
+    def list_manual_reminders(
+        self,
+        ctx: ShopContext,
+        *,
+        billing_period: Optional[str] = None,
+        status: Optional[str] = None,
+        q: Optional[str] = None,
+    ) -> dict:
+        try:
+            return self._manual_sms_svc().list_manual_reminders(
+                ctx, billing_period=billing_period, status=status, q=q
+            )
+        except ManualSmsError as exc:
+            raise R3BusinessError(exc.detail, status_code=exc.status_code) from exc
+
+    def catchup_manual_reminders(
+        self, ctx: ShopContext, *, billing_period: Optional[str] = None
+    ) -> dict:
+        try:
+            return self._manual_sms_svc().catchup_manual_reminders(
+                ctx, billing_period=billing_period
+            )
+        except ManualSmsError as exc:
+            raise R3BusinessError(exc.detail, status_code=exc.status_code) from exc
+
+    def prepare_manual_reminder(
+        self,
+        ctx: ShopContext,
+        customer_id: int,
+        *,
+        billing_period: Optional[str] = None,
+        custom_message: Optional[str] = None,
+    ) -> dict:
+        try:
+            return self._manual_sms_svc().prepare_manual_reminder(
+                ctx, customer_id, billing_period=billing_period, custom_message=custom_message
+            )
+        except ManualSmsError as exc:
+            raise R3BusinessError(exc.detail, status_code=exc.status_code) from exc
+
+    def authorize_manual_copy(
+        self,
+        ctx: ShopContext,
+        log_id: int,
+        *,
+        expected_balance_paise: Optional[int] = None,
+        expected_message_text: Optional[str] = None,
+    ) -> dict:
+        try:
+            return self._manual_sms_svc().authorize_manual_copy(
+                ctx,
+                log_id,
+                expected_balance_paise=expected_balance_paise,
+                expected_message_text=expected_message_text,
+            )
+        except ManualSmsError as exc:
+            raise R3BusinessError(exc.detail, status_code=exc.status_code) from exc
+
+    def request_manual_handoff(
+        self,
+        ctx: ShopContext,
+        log_id: int,
+        *,
+        expected_balance_paise: Optional[int] = None,
+        expected_message_text: Optional[str] = None,
+    ) -> dict:
+        try:
+            return self._manual_sms_svc().request_manual_handoff(
+                ctx,
+                log_id,
+                expected_balance_paise=expected_balance_paise,
+                expected_message_text=expected_message_text,
+            )
+        except ManualSmsError as exc:
+            raise R3BusinessError(exc.detail, status_code=exc.status_code) from exc
+
+    def mark_manual_sent(self, ctx: ShopContext, log_id: int) -> dict:
+        try:
+            return self._manual_sms_svc().mark_manual_sent(ctx, log_id)
+        except ManualSmsError as exc:
+            raise R3BusinessError(exc.detail, status_code=exc.status_code) from exc
+
+    def skip_or_cancel_manual_reminder(
+        self, ctx: ShopContext, log_id: int, *, action: str = "SKIP", reason: str = ""
+    ) -> dict:
+        try:
+            return self._manual_sms_svc().skip_or_cancel_manual_reminder(
+                ctx, log_id, action=action, reason=reason
+            )
+        except ManualSmsError as exc:
+            raise R3BusinessError(exc.detail, status_code=exc.status_code) from exc
 
     def get_reminder_monthly_summary(
         self, ctx: ShopContext, *, billing_period: Optional[str] = None
@@ -3729,7 +4215,7 @@ class R3BusinessService:
                     R3ReminderPreviewItemOut(
                         customer_id=c.id,
                         customer_name=c.name,
-                        phone=c.phone,
+                        phone=c.phone or "",
                         masked_phone=mask_phone_display(c.phone),
                         preferred_language=c.preferred_language,
                         balance_paise=bal,

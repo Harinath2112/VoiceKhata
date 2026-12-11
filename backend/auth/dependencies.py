@@ -39,6 +39,13 @@ class ShopContext:
     shop_context_version: int
 
 
+def is_user_credential_active(user: Optional[User]) -> bool:
+    """Return True if user is ACTIVE and holds either a verified phone or a password credential."""
+    if user is None or user.status != "ACTIVE":
+        return False
+    return bool(user.phone_verified or user.is_verified or user.password_hash)
+
+
 def _extract_origin(request: Request) -> Optional[str]:
     origin = request.headers.get("origin")
     if origin:
@@ -128,10 +135,15 @@ def make_current_auth_dependency(
                     detail="Session has expired.",
                 )
             user = session.get(User, user_id)
-            if user is None or user.status != "ACTIVE" or not user.is_verified:
+            if not is_user_credential_active(user):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Account is disabled or unverified.",
+                )
+            if auth_sess.credential_version != user.credential_version:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session invalidated by credential change.",
                 )
             return AuthContext(
                 user_id=user_id,
@@ -203,10 +215,15 @@ def make_current_shop_dependency(
                     detail="Session has expired.",
                 )
             user = session.get(User, user_id)
-            if user is None or user.status != "ACTIVE" or not user.is_verified:
+            if not is_user_credential_active(user):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Account is disabled or unverified.",
+                )
+            if auth_sess.credential_version != user.credential_version:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session invalidated by credential change.",
                 )
             shop_id = auth_sess.active_shop_id
             if shop_id is None:

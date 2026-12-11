@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Ban,
   Clock,
+  Copy,
+  KeyRound,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -13,6 +15,7 @@ import {
 import { validateIndianMobileInput } from '../../services/authApi';
 import { useTranslation } from '../../hooks/useTranslation';
 import { R3ApiError, r3Api } from '../../services/r3Api';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import type { R3TeamActivity, R3TeamOverview } from '../../types/r3';
 import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
@@ -49,6 +52,13 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
   const [formError, setFormError] = useState<string | null>(null);
 
   const [confirmTarget, setConfirmTarget] = useState<{ id: number; name: string } | null>(null);
+  const [issuedSecret, setIssuedSecret] = useState<{
+    id: number;
+    employeeName: string;
+    maskedPhone: string;
+    expiresAt: string;
+    secret: string;
+  } | null>(null);
 
   const loadData = useCallback(
     async (signal?: AbortSignal) => {
@@ -99,7 +109,7 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
 
     setBusy(true);
     try {
-      await r3Api.createInvitation(
+      const created = await r3Api.createInvitation(
         accessToken,
         { employee_name: cleanName, phone: phoneCheck.normalized, intended_role: 'EMPLOYEE' },
         { shopId, shopContextVersion },
@@ -107,6 +117,15 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
       setEmpName('');
       setEmpPhone('');
       setNotice(`Invitation sent to ${cleanName}.`);
+      if (created.invitation_secret) {
+        setIssuedSecret({
+          id: created.id,
+          employeeName: created.employee_name,
+          maskedPhone: created.masked_phone,
+          expiresAt: created.expires_at,
+          secret: created.invitation_secret,
+        });
+      }
       await loadData();
     } catch (err) {
       setError(err instanceof R3ApiError ? err.detail : 'Failed to create invitation.');
@@ -258,6 +277,48 @@ export function R3TeamTab({ accessToken, shopId, shopContextVersion }: Props) {
           </div>
           {formError && <p className="mt-2 text-xs font-semibold text-red-700">{formError}</p>}
         </form>
+        {issuedSecret && (
+          <div className="mt-4 space-y-2.5 rounded-2xl border border-emerald-300 bg-[#ECFDF5] p-4">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#064E3B]">
+              <KeyRound className="h-4 w-4" />
+              <span>{t('auth.inviteSecretTitle')}</span>
+            </div>
+            <p className="text-xs text-[#064E3B]">{t('auth.inviteSecretWarning')}</p>
+            <div className="grid grid-cols-1 gap-2 rounded-xl border border-emerald-200 bg-white p-3 text-xs sm:grid-cols-2">
+              <div><span className="font-semibold">{issuedSecret.employeeName}</span> ({issuedSecret.maskedPhone})</div>
+              <div>{t('auth.invitationIdLabel')}: <code className="font-mono font-bold">{issuedSecret.id}</code></div>
+              <div className="sm:col-span-2 break-all">
+                {t('auth.invitationSecretLabel')}: <code className="font-mono font-bold">{issuedSecret.secret}</code>
+              </div>
+              <div className="text-[#475569] sm:col-span-2">{formatDateTime(issuedSecret.expiresAt)}</div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={async () => {
+                  const text = `Invitation ID: ${issuedSecret.id}\nInvitation Secret: ${issuedSecret.secret}`;
+                  setError(null);
+                  setNotice(null);
+                  const copied = await copyTextToClipboard(text);
+                  if (copied) {
+                    setNotice(t('auth.inviteCopied'));
+                  } else {
+                    setError(t('auth.copyFailed'));
+                  }
+                }}
+              >
+                <Copy className="h-3.5 w-3.5" />
+                {t('auth.copyInviteDetails')}
+              </Button>
+              <Button type="button" size="sm" onClick={() => setIssuedSecret(null)}>
+                {t('common.close')}
+              </Button>
+            </div>
+            <p className="text-[11px] text-[#475569]">{t('auth.inviteSecretLostHint')}</p>
+          </div>
+        )}
       </Card>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">

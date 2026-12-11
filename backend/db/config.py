@@ -79,6 +79,11 @@ def get_database_config(
     ).strip()
 
     if resolved_env == "production":
+        if (
+            os.getenv("VOICEKHATA_SEED_DEMO", "false").strip().lower() in {"1", "true", "yes"}
+            or os.getenv("VOICEKHATA_DEMO_SEED", "false").strip().lower() in {"1", "true", "yes"}
+        ):
+            raise ValueError("Demo seeding is forbidden in production.")
         if not raw_db_url:
             raise ValueError(
                 "DATABASE_URL is required when VOICEKHATA_ENV='production'; SQLite fallback is disabled."
@@ -88,12 +93,16 @@ def get_database_config(
             raise ValueError(
                 "Production DATABASE_URL must be a PostgreSQL URL (postgresql+psycopg://...)."
             )
+        pool_size = max(1, min(20, int(os.getenv("VOICEKHATA_DB_POOL_SIZE", "5"))))
+        max_overflow = max(0, min(20, int(os.getenv("VOICEKHATA_DB_MAX_OVERFLOW", "5"))))
         return DatabaseConfig(
             env=resolved_env,
             database_url=normalized,
             is_sqlite=False,
             is_postgresql=True,
             seed_demo_allowed=False,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
         )
 
     if raw_db_url:

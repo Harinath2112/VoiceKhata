@@ -510,6 +510,216 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
         ).all()
         assert len(rem_conc) == 0
 
+    # Phase 19.1 PostgreSQL password registration grant, login rate-limit, recovery replay, & session invalidation
+    from backend.auth.dependencies import AuthContext
+    from backend.auth.schemas import PasswordLoginIn, PasswordRecoverIn, PasswordRegisterIn
+    from backend.auth.security import decode_access_token
+    from backend.db.models import AuthRegistrationGrant
+
+    max_pg_shop = "P" * 120
+    pg_grant_code, _ = pg_w1.issue_registration_grant(phone="9849077001", ttl_hours=24)
+    pg_pw_barrier = threading.Barrier(2)
+
+    def _pg_pw_reg(worker: AuthService) -> int:
+        pg_pw_barrier.wait(timeout=5.0)
+        try:
+            worker.register_with_password(
+                PasswordRegisterIn(
+                    shop_name=max_pg_shop,
+                    location="Hyderabad",
+                    phone="9849077001",
+                    password="PG Kirana Passphrase 2026!",
+                    confirm_password="PG Kirana Passphrase 2026!",
+                    preferred_language="en-IN",
+                    terms_accepted=True,
+                    registration_code=pg_grant_code,
+                ),
+                client_ip="10.30.0.1",
+            )
+            return 201
+        except AuthServiceError as e:
+            return e.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pw_reg_codes = list(pool.map(_pg_pw_reg, [pg_w1, pg_w2]))
+    assert sorted(pw_reg_codes) in ([201, 403], [201, 409])
+
+    pg_pw_out, pg_pw_ref = pg_w1.login_with_password(
+        PasswordLoginIn(phone="9849077001", password="PG Kirana Passphrase 2026!"),
+        client_ip="10.30.0.2",
+    )
+    assert pg_pw_out.user.phone_verified is False and pg_pw_out.user.has_password is True
+    assert len(pg_pw_out.shops) == 1 and pg_pw_out.shops[0].role == "OWNER"
+    assert pg_pw_out.shops[0].name == max_pg_shop
+
+    with factory() as s:
+        pg_grant_row = s.scalar(
+            select(AuthRegistrationGrant).where(AuthRegistrationGrant.bound_phone == "+919849077001")
+        )
+        assert pg_grant_row is not None and pg_grant_row.consumed_at is not None
+        assert pg_grant_row.consumed_by_user_id == pg_pw_out.user.id
+
+    pg_claims = decode_access_token(token=pg_pw_out.access_token, secret=auth_cfg.auth_secret)
+    pg_auth_ctx = AuthContext(
+        user_id=pg_pw_out.user.id,
+        session_id=int(pg_claims["sid"]),
+        active_shop_id=pg_pw_out.active_shop_id,
+    )
+    pg_rc_codes = pg_w1.regenerate_recovery_codes(
+        auth_ctx=pg_auth_ctx,
+        current_password="PG Kirana Passphrase 2026!",
+        client_ip="10.30.0.2",
+    )
+    assert len(pg_rc_codes) == 10
+    with sf() as s:
+        rl_rows = s.scalars(
+            select(AuthRateLimitEvent).where(
+                AuthRateLimitEvent.event_kind == "RECOVERY_CODES_REGENERATE_ATTEMPT"
+            )
+        ).all()
+        assert {(r.scope_type, r.scope_key) for r in rl_rows} >= {
+            ("PHONE", "+919849077001"),
+            ("IP", "10.30.0.2"),
+        }
+    pg_rc_barrier = threading.Barrier(2)
+
+    def _pg_pw_rec(worker: AuthService) -> int:
+        pg_rc_barrier.wait(timeout=5.0)
+        try:
+            worker.recover_password(
+                PasswordRecoverIn(
+                    phone="9849077001",
+                    recovery_code=pg_rc_codes[0],
+                    new_password="PG Recovered Passphrase 2026!",
+                    confirm_password="PG Recovered Passphrase 2026!",
+                ),
+                client_ip="10.30.0.3",
+            )
+            return 200
+        except AuthServiceError as e:
+            return e.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rec_codes_res = list(pool.map(_pg_pw_rec, [pg_w1, pg_w2]))
+    assert sorted(rec_codes_res) == [200, 401]
+
+    # Verify credential_version increment, old session invalidation, old password rejection, & new password login
+    with factory() as s:
+        pg_u = s.get(User, pg_pw_out.user.id)
+        assert pg_u is not None and pg_u.credential_version == 2
+        assert (
+            s.scalars(
+                select(AuthSession).where(AuthSession.user_id == pg_u.id, AuthSession.revoked_at.is_(None))
+            ).all()
+            == []
+        )
+    with pytest.raises(AuthServiceError) as pg_old_ref_exc:
+        pg_w1.refresh_session(pg_pw_ref)
+    assert pg_old_ref_exc.value.status_code == 401
+    with pytest.raises(AuthServiceError) as pg_old_pw_exc:
+        pg_w1.login_with_password(
+            PasswordLoginIn(phone="9849077001", password="PG Kirana Passphrase 2026!"),
+            client_ip="10.30.0.4",
+        )
+    assert pg_old_pw_exc.value.status_code == 401
+    pg_new_out, _ = pg_w1.login_with_password(
+        PasswordLoginIn(phone="9849077001", password="PG Recovered Passphrase 2026!"),
+        client_ip="10.30.0.5",
+    )
+    assert pg_new_out.access_token
+
+    # Phase 19.1.2 PostgreSQL employee password onboarding: atomic join, concurrent consumption, duplicate phone, & revocation race
+    from backend.auth.schemas import PasswordJoinIn
+    from backend.modules.r3_team.schemas import R3InviteCreateIn
+    from backend.modules.r3_team.service import R3TeamService
+
+    pg_team_svc = R3TeamService(session_factory=factory, invite_secret_key=auth_cfg.auth_secret, env="test")
+    pg_owner_claims = decode_access_token(token=pg_new_out.access_token, secret=auth_cfg.auth_secret)
+    from backend.auth.dependencies import ShopContext
+
+    pg_shop_ctx = ShopContext(
+        user_id=pg_new_out.user.id,
+        session_id=int(pg_owner_claims["sid"]),
+        shop_id=pg_new_out.shops[0].id,
+        shop_name=pg_new_out.shops[0].name,
+        shop_location="Hyderabad",
+        default_language="en-IN",
+        timezone="Asia/Kolkata",
+        role="OWNER",
+        shop_context_version=pg_new_out.shop_context_version,
+    )
+    pg_emp_inv = pg_team_svc.create_invitation(
+        pg_shop_ctx, R3InviteCreateIn(employee_name="PG Emp One", phone="9849077002")
+    )
+    assert pg_emp_inv.invitation_secret is not None
+
+    with factory() as s:
+        shops_before = len(s.scalars(select(Shop)).all())
+
+    pg_emp_barrier = threading.Barrier(2)
+
+    def _pg_emp_join(worker: AuthService) -> int:
+        pg_emp_barrier.wait(timeout=5.0)
+        try:
+            worker.join_with_password(
+                PasswordJoinIn(
+                    phone="9849077002",
+                    password="PG Employee Passphrase 2026!",
+                    confirm_password="PG Employee Passphrase 2026!",
+                    preferred_language="en-IN",
+                    invitation_id=pg_emp_inv.id,
+                    invitation_secret=pg_emp_inv.invitation_secret or "",
+                    terms_accepted=True,
+                ),
+                client_ip="10.30.0.6",
+            )
+            return 201
+        except AuthServiceError as e:
+            return e.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        emp_join_codes = list(pool.map(_pg_emp_join, [pg_w1, pg_w2]))
+    assert sorted(emp_join_codes) in ([201, 403], [201, 409])
+
+    with factory() as s:
+        assert len(s.scalars(select(Shop)).all()) == shops_before  # No extra shop created
+        pg_emp_u = s.scalar(select(User).where(User.phone == "+919849077002"))
+        assert pg_emp_u is not None and pg_emp_u.phone_verified is False
+        pg_emp_mems = s.scalars(select(ShopMembership).where(ShopMembership.user_id == pg_emp_u.id)).all()
+        assert len(pg_emp_mems) == 1 and pg_emp_mems[0].role == "EMPLOYEE"
+
+    # Deterministic invitation revocation race on PostgreSQL (REV-P19-013)
+    pg_rev_inv = pg_team_svc.create_invitation(
+        pg_shop_ctx, R3InviteCreateIn(employee_name="PG Rev Emp", phone="9849077003")
+    )
+    orig_pg_hash = pg_w1._run_password_hash
+
+    def _pg_revoke_mid_join(p: str) -> str:
+        pg_w1._run_password_hash = orig_pg_hash  # type: ignore[method-assign]
+        pg_team_svc.revoke_invitation(pg_shop_ctx, pg_rev_inv.id)
+        return orig_pg_hash(p)
+
+    pg_w1._run_password_hash = _pg_revoke_mid_join  # type: ignore[method-assign]
+    try:
+        with pytest.raises(AuthServiceError) as pg_rev_exc:
+            pg_w1.join_with_password(
+                PasswordJoinIn(
+                    phone="9849077003",
+                    password="PG Employee Passphrase 2026!",
+                    confirm_password="PG Employee Passphrase 2026!",
+                    preferred_language="en-IN",
+                    invitation_id=pg_rev_inv.id,
+                    invitation_secret=pg_rev_inv.invitation_secret or "",
+                    terms_accepted=True,
+                ),
+                client_ip="10.30.0.7",
+            )
+        assert pg_rev_exc.value.status_code == 403
+    finally:
+        pg_w1._run_password_hash = orig_pg_hash  # type: ignore[method-assign]
+    with factory() as s:
+        assert s.scalar(select(User).where(User.phone == "+919849077003")) is None
+
 
 @pytest.mark.postgres
 def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> None:
@@ -1865,3 +2075,183 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
         if rt.status_code == 201:
             assert rt.json()["created_by_name"] == "PG Employee"
         assert emp_c.get("/api/r3/dashboard", headers=emp_hdr).status_code == 403
+
+        # DEF-P19-014: Exercise voice CREATE_CUSTOMER + concurrent replay + two-preview dup race on PostgreSQL
+        pg_vc_pv = own_c.post(
+            "/api/r3/voice/parse",
+            headers=own_hdr,
+            json={"transcript": "Add a new customer named PG Voice Cust.", "language": "en-IN"},
+        )
+        assert pg_vc_pv.status_code == 200
+        pg_vc = pg_vc_pv.json()
+        assert pg_vc["can_commit"] is True and pg_vc["confirmation_token"]
+
+        def _pg_vc_commit():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/voice/create-customer",
+                    headers=own_hdr,
+                    json={
+                        "name": "PG Voice Cust",
+                        "preferred_language": "en-IN",
+                        "client_tx_id": pg_vc["client_tx_id"],
+                        "confirmation_token": pg_vc["confirmation_token"],
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            v1 = pool.submit(_pg_vc_commit)
+            v2 = pool.submit(_pg_vc_commit)
+            rv1, rv2 = v1.result(), v2.result()
+        assert sorted([rv1.status_code, rv2.status_code]) == [200, 201]
+
+        pg_d1 = own_c.post(
+            "/api/r3/voice/parse",
+            headers=own_hdr,
+            json={"transcript": "Add a new customer named PG Dup Name.", "language": "en-IN"},
+        ).json()
+        pg_d2 = own_c.post(
+            "/api/r3/voice/parse",
+            headers=own_hdr,
+            json={"transcript": "Add a new customer named PG Dup Name.", "language": "en-IN"},
+        ).json()
+        pg_dup_bar = threading.Barrier(2)
+
+        def _pg_dup_commit(pv_obj: dict):
+            pg_dup_bar.wait(timeout=5.0)
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/voice/create-customer",
+                    headers=own_hdr,
+                    json={
+                        "name": "PG Dup Name",
+                        "preferred_language": "en-IN",
+                        "client_tx_id": pv_obj["client_tx_id"],
+                        "confirmation_token": pv_obj["confirmation_token"],
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            df1 = pool.submit(_pg_dup_commit, pg_d1)
+            df2 = pool.submit(_pg_dup_commit, pg_d2)
+            dr1, dr2 = df1.result(), df2.result()
+        assert sorted([dr1.status_code, dr2.status_code]) == [201, 409]
+
+        # Batch 1 Manual SMS Reminder workflow & concurrent catch-up on PostgreSQL
+        pg_sms_cust = own_c.post(
+            "/api/r3/customers",
+            headers=own_hdr,
+            json={"name": "PG Manual SMS", "phone": "9876543888", "preferred_language": "te-IN", "sms_opted_in": True},
+        )
+        assert pg_sms_cust.status_code == 201
+        pg_sms_cid = pg_sms_cust.json()["id"]
+        pg_sms_cr = own_c.post(
+            "/api/r3/transactions/preview",
+            headers=own_hdr,
+            json={"customer_id": pg_sms_cid, "tx_type": "CREDIT", "amount_rupees": "300"},
+        ).json()
+        assert own_c.post(
+            "/api/r3/transactions",
+            headers=own_hdr,
+            json={
+                "customer_id": pg_sms_cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 30000,
+                "client_tx_id": pg_sms_cr["client_tx_id"],
+                "confirmation_token": pg_sms_cr["confirmation_token"],
+            },
+        ).status_code == 201
+        assert own_c.patch(
+            "/api/r3/reminders/settings",
+            headers=own_hdr,
+            json={"auto_reminders_enabled": True, "reminder_sms_enabled": True, "reminder_mode": "MANUAL_SMS"},
+        ).status_code == 200
+
+        pg_cu_bar = threading.Barrier(2)
+
+        def _pg_cu():
+            pg_cu_bar.wait(timeout=5.0)
+            with TestClient(app) as c:
+                return c.post("/api/r3/reminders/manual/catchup", headers=own_hdr, json={})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cf1 = pool.submit(_pg_cu)
+            cf2 = pool.submit(_pg_cu)
+            cr1, cr2 = cf1.result(), cf2.result()
+        assert cr1.status_code == 200 and cr2.status_code == 200
+        prep_pg = own_c.post(f"/api/r3/reminders/manual/customers/{pg_sms_cid}/prepare", headers=own_hdr, json={})
+        assert prep_pg.status_code == 200
+        pg_log_id = prep_pg.json()["log_id"]
+        assert own_c.post(f"/api/r3/reminders/manual/{pg_log_id}/handoff", headers=own_hdr, json={"expected_balance_paise": 30000}).status_code == 200
+        sent_pg = own_c.post(f"/api/r3/reminders/manual/{pg_log_id}/mark-sent", headers=own_hdr)
+        assert sent_pg.status_code == 200 and sent_pg.json()["status"] == "USER_REPORTED_SENT"
+
+        # DEF-B2-001 / DEF-B2-004 / DEF-B2-006: PostgreSQL copy authorization & FOR UPDATE lock-wait revalidation
+        pg_lock_cust = own_c.post(
+            "/api/r3/customers",
+            headers=own_hdr,
+            json={"name": "PG Lock SMS", "phone": "9876543889", "preferred_language": "en-IN", "sms_opted_in": True},
+        )
+        assert pg_lock_cust.status_code == 201
+        pg_lock_cid = pg_lock_cust.json()["id"]
+        pg_lock_cr = own_c.post(
+            "/api/r3/transactions/preview",
+            headers=own_hdr,
+            json={"customer_id": pg_lock_cid, "tx_type": "CREDIT", "amount_rupees": "250"},
+        ).json()
+        assert own_c.post(
+            "/api/r3/transactions",
+            headers=own_hdr,
+            json={
+                "customer_id": pg_lock_cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 25000,
+                "client_tx_id": pg_lock_cr["client_tx_id"],
+                "confirmation_token": pg_lock_cr["confirmation_token"],
+            },
+        ).status_code == 201
+        prep_lock = own_c.post(f"/api/r3/reminders/manual/customers/{pg_lock_cid}/prepare", headers=own_hdr, json={})
+        assert prep_lock.status_code == 200
+        pg_lock_log_id = prep_lock.json()["log_id"]
+        cp_pg = own_c.post(
+            f"/api/r3/reminders/manual/{pg_lock_log_id}/copy",
+            headers=own_hdr,
+            json={"expected_balance_paise": 25000, "expected_message_text": prep_lock.json()["message_text"]},
+        )
+        assert cp_pg.status_code == 200 and cp_pg.json()["status"] == "PREPARED"
+
+        # Hold FOR UPDATE on Customer row in one PG session, update balance inside that lock,
+        # while a concurrent copy request waits on the lock and then rejects stale state (409).
+        import time as _time
+        pg_engine = create_db_engine(_pg_config())
+        pg_sf = create_session_factory(pg_engine)
+        lock_acquired = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def _locked_holder() -> None:
+                with pg_sf() as ls:
+                    ls.execute(
+                        text("SELECT id FROM customers WHERE id = :cid FOR UPDATE"),
+                        {"cid": pg_lock_cid},
+                    )
+                    lock_acquired.set()
+                    _time.sleep(0.35)
+                    ls.execute(
+                        text(
+                            "INSERT INTO transactions "
+                            "(shop_id, customer_id, client_tx_id, tx_type, amount_paise, note, source, created_at) "
+                            "VALUES (:sid, :cid, :ctx, 'CREDIT', 5000, 'lock wait add', 'manual', NOW())"
+                        ),
+                        {"sid": shop_a_id, "cid": pg_lock_cid, "ctx": "pg-lock-wait-5000"},
+                    )
+                    ls.commit()
+
+            fut_holder = pool.submit(_locked_holder)
+            assert lock_acquired.wait(timeout=5.0)
+            cp_wait = own_c.post(
+                f"/api/r3/reminders/manual/{pg_lock_log_id}/copy",
+                headers=own_hdr,
+                json={"expected_balance_paise": 25000},
+            )
+            fut_holder.result()
+        pg_engine.dispose()
+        assert cp_wait.status_code == 409

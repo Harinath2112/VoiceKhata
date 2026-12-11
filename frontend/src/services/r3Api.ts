@@ -7,6 +7,9 @@ import type {
   R3DashboardSummary,
   R3DuplicateWarning,
   R3Invitation,
+  R3ManualSmsCatchupResult,
+  R3ManualSmsItem,
+  R3ManualSmsList,
   R3ProviderReadiness,
   R3ReminderDispatchResult,
   R3ReminderLog,
@@ -419,6 +422,28 @@ export const r3Api = {
     );
   },
 
+  commitVoiceCustomer(
+    accessToken: string,
+    body: {
+      name: string;
+      preferred_language: R3SupportedLang;
+      client_tx_id: string;
+      confirmation_token: string;
+      raw_transcript?: string | null;
+    },
+    shopContext?: R3ShopContextHeader,
+  ): Promise<{ customer: R3Customer; duplicate_prevented: boolean }> {
+    return r3Request<{ customer: R3Customer; duplicate_prevented: boolean }>(
+      '/api/r3/voice/create-customer',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
+  },
+
   getReminderSettings(
     accessToken: string,
     signal?: AbortSignal,
@@ -434,6 +459,7 @@ export const r3Api = {
       timezone?: string;
       reminder_sms_enabled?: boolean;
       reminder_whatsapp_enabled?: boolean;
+      reminder_mode?: 'MANUAL_SMS' | 'SIMULATION';
     },
     shopContext?: R3ShopContextHeader,
   ): Promise<R3ReminderSettings> {
@@ -533,6 +559,117 @@ export const r3Api = {
     });
   },
 
+  listManualReminders(
+    accessToken: string,
+    filters?: { billing_period?: string; status?: string; q?: string; signal?: AbortSignal },
+  ): Promise<R3ManualSmsList> {
+    const params = new URLSearchParams();
+    if (filters?.billing_period) params.set('billing_period', filters.billing_period);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.q) params.set('q', filters.q);
+    const qs = params.toString();
+    return r3Request<R3ManualSmsList>(`/api/r3/reminders/manual${qs ? `?${qs}` : ''}`, accessToken, {
+      signal: filters?.signal,
+    });
+  },
+
+  catchupManualReminders(
+    accessToken: string,
+    body?: { billing_period?: string },
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3ManualSmsCatchupResult> {
+    return r3Request<R3ManualSmsCatchupResult>(
+      '/api/r3/reminders/manual/catchup',
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      },
+      shopContext,
+    );
+  },
+
+  prepareManualReminder(
+    accessToken: string,
+    customerId: number,
+    body?: { billing_period?: string; custom_message?: string },
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3ManualSmsItem> {
+    return r3Request<R3ManualSmsItem>(
+      `/api/r3/reminders/manual/customers/${customerId}/prepare`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      },
+      shopContext,
+    );
+  },
+
+  authorizeManualCopy(
+    accessToken: string,
+    logId: number,
+    body?: { expected_balance_paise?: number; expected_message_text?: string },
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3ManualSmsItem> {
+    return r3Request<R3ManualSmsItem>(
+      `/api/r3/reminders/manual/${logId}/copy`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      },
+      shopContext,
+    );
+  },
+
+  requestManualHandoff(
+    accessToken: string,
+    logId: number,
+    body?: { expected_balance_paise?: number; expected_message_text?: string },
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3ManualSmsItem> {
+    return r3Request<R3ManualSmsItem>(
+      `/api/r3/reminders/manual/${logId}/handoff`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      },
+      shopContext,
+    );
+  },
+
+  markManualSent(
+    accessToken: string,
+    logId: number,
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3ManualSmsItem> {
+    return r3Request<R3ManualSmsItem>(
+      `/api/r3/reminders/manual/${logId}/mark-sent`,
+      accessToken,
+      { method: 'POST' },
+      shopContext,
+    );
+  },
+
+  skipOrCancelManualReminder(
+    accessToken: string,
+    logId: number,
+    body: { action: 'SKIP' | 'CANCEL'; reason?: string },
+    shopContext?: R3ShopContextHeader,
+  ): Promise<R3ManualSmsItem> {
+    return r3Request<R3ManualSmsItem>(
+      `/api/r3/reminders/manual/${logId}/skip-cancel`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      shopContext,
+    );
+  },
+
   getSettings(accessToken: string, signal?: AbortSignal): Promise<R3ShopSettings> {
     return r3Request<R3ShopSettings>('/api/r3/settings', accessToken, { signal });
   },
@@ -628,11 +765,14 @@ export const r3Api = {
   acceptInvitation(
     accessToken: string,
     invitationId: number,
+    invitationSecret?: string,
   ): Promise<R3AcceptInvitationResult> {
     return r3Request<R3AcceptInvitationResult>(
       `/api/r3/invitations/${invitationId}/accept`,
       accessToken,
-      { method: 'POST' },
+      invitationSecret
+        ? { method: 'POST', body: JSON.stringify({ invitation_secret: invitationSecret }) }
+        : { method: 'POST' },
     );
   },
 

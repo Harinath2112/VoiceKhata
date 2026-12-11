@@ -26,6 +26,13 @@ from .schemas import (
     R3CustomerUpdate,
     R3DashboardSummaryOut,
     R3DuplicateWarningOut,
+    R3ManualSmsCatchupOut,
+    R3ManualSmsCatchupRequest,
+    R3ManualSmsHandoffRequest,
+    R3ManualSmsItemOut,
+    R3ManualSmsListOut,
+    R3ManualSmsPrepareRequest,
+    R3ManualSmsSkipCancelRequest,
     R3ReminderAttemptOut,
     R3ReminderDispatchOut,
     R3ReminderDispatchRequest,
@@ -46,6 +53,8 @@ from .schemas import (
     R3TransactionOut,
     R3TransactionPreviewOut,
     R3TransactionPreviewRequest,
+    R3VoiceCustomerCommitOut,
+    R3VoiceCustomerCommitRequest,
     R3VoiceParseOut,
     R3VoiceParseRequest,
 )
@@ -309,6 +318,26 @@ def create_r3_business_router(
         except R3BusinessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
+    @router.post(
+        "/voice/create-customer",
+        response_model=R3VoiceCustomerCommitOut,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def commit_voice_customer(
+        payload: R3VoiceCustomerCommitRequest,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> JSONResponse | R3VoiceCustomerCommitOut:
+        try:
+            result = service.commit_voice_customer(ctx, payload)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        if result.duplicate_prevented:
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content=result.model_dump(mode="json"),
+            )
+        return result
+
     @router.get("/reminders/settings", response_model=R3ReminderSettingsOut)
     def get_reminder_settings(
         ctx: ShopContext = Depends(get_current_shop),
@@ -385,6 +414,118 @@ def create_r3_business_router(
     ) -> R3ReminderLogOut:
         try:
             return service.retry_reminder_log(ctx, log_id)
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.get("/reminders/manual", response_model=R3ManualSmsListOut)
+    def list_manual_sms_reminders(
+        billing_period: Optional[str] = Query(default=None, max_length=16),
+        status_filter: Optional[str] = Query(default=None, alias="status", max_length=32),
+        q: Optional[str] = Query(default=None, max_length=100),
+        ctx: ShopContext = Depends(get_current_shop),
+    ) -> R3ManualSmsListOut:
+        try:
+            return R3ManualSmsListOut(
+                **service.list_manual_reminders(
+                    ctx, billing_period=billing_period, status=status_filter, q=q
+                )
+            )
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post("/reminders/manual/catchup", response_model=R3ManualSmsCatchupOut)
+    def catchup_manual_sms_reminders(
+        payload: Optional[R3ManualSmsCatchupRequest] = None,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> R3ManualSmsCatchupOut:
+        try:
+            return R3ManualSmsCatchupOut(
+                **service.catchup_manual_reminders(
+                    ctx, billing_period=payload.billing_period if payload else None
+                )
+            )
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post(
+        "/reminders/manual/customers/{customer_id}/prepare",
+        response_model=R3ManualSmsItemOut,
+    )
+    def prepare_manual_sms_reminder(
+        customer_id: int,
+        payload: Optional[R3ManualSmsPrepareRequest] = None,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> R3ManualSmsItemOut:
+        try:
+            return R3ManualSmsItemOut(
+                **service.prepare_manual_reminder(
+                    ctx,
+                    customer_id,
+                    billing_period=payload.billing_period if payload else None,
+                    custom_message=payload.custom_message if payload else None,
+                )
+            )
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post("/reminders/manual/{log_id}/copy", response_model=R3ManualSmsItemOut)
+    def authorize_manual_sms_copy(
+        log_id: int,
+        payload: Optional[R3ManualSmsHandoffRequest] = None,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> R3ManualSmsItemOut:
+        try:
+            return R3ManualSmsItemOut(
+                **service.authorize_manual_copy(
+                    ctx,
+                    log_id,
+                    expected_balance_paise=payload.expected_balance_paise if payload else None,
+                    expected_message_text=payload.expected_message_text if payload else None,
+                )
+            )
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post("/reminders/manual/{log_id}/handoff", response_model=R3ManualSmsItemOut)
+    def request_manual_sms_handoff(
+        log_id: int,
+        payload: Optional[R3ManualSmsHandoffRequest] = None,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> R3ManualSmsItemOut:
+        try:
+            return R3ManualSmsItemOut(
+                **service.request_manual_handoff(
+                    ctx,
+                    log_id,
+                    expected_balance_paise=payload.expected_balance_paise if payload else None,
+                    expected_message_text=payload.expected_message_text if payload else None,
+                )
+            )
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post("/reminders/manual/{log_id}/mark-sent", response_model=R3ManualSmsItemOut)
+    def mark_manual_sms_sent(
+        log_id: int,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> R3ManualSmsItemOut:
+        try:
+            return R3ManualSmsItemOut(**service.mark_manual_sent(ctx, log_id))
+        except R3BusinessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @router.post("/reminders/manual/{log_id}/skip-cancel", response_model=R3ManualSmsItemOut)
+    def skip_or_cancel_manual_sms(
+        log_id: int,
+        payload: R3ManualSmsSkipCancelRequest,
+        ctx: ShopContext = Depends(mutation_dep),
+    ) -> R3ManualSmsItemOut:
+        try:
+            return R3ManualSmsItemOut(
+                **service.skip_or_cancel_manual_reminder(
+                    ctx, log_id, action=payload.action, reason=payload.reason
+                )
+            )
         except R3BusinessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 

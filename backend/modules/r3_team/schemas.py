@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -49,6 +49,7 @@ class R3InvitationOut(BaseModel):
     status: str
     expires_at: str
     created_at: str
+    invitation_secret: Optional[str] = None
 
 
 class R3UserInvitationOut(BaseModel):
@@ -61,6 +62,7 @@ class R3UserInvitationOut(BaseModel):
     status: str
     expires_at: str
     created_at: str
+    invitation_secret: Optional[str] = None
 
 
 class R3TeamActivityOut(BaseModel):
@@ -71,6 +73,10 @@ class R3TeamActivityOut(BaseModel):
     actor_name: str
     metadata_json: str
     created_at: str
+
+
+class R3AcceptInvitationIn(BaseModel):
+    invitation_secret: Optional[str] = Field(default=None, min_length=8, max_length=128)
 
 
 class R3TeamOverviewOut(BaseModel):

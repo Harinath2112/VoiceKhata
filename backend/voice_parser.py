@@ -399,7 +399,7 @@ _STOPWORDS = (
         "my", "your", "his", "her", "their", "our", "i", "we", "you", "they", "he", "she",
         "this", "that", "there", "here", "s", "worth",
         "customer", "costomer", "customers", "costomers", "user", "person", "client",
-        "new", "create", "make", "register", "banao", "kholo", "naya", "nayi", "kotha",
+        "new", "create", "make", "register", "named", "called", "banao", "kholo", "naya", "nayi", "kotha",
         "phone", "mobile", "number", "no", "clear", "today", "monthly", "send",
         "please", "pls", "kindly", "just", "only", "now", "hey", "hi", "hello",
         "bro", "bhai", "bhaiya", "ji", "garu", "anna", "akka", "sir", "madam",

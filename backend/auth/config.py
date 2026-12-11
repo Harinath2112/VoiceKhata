@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import secrets
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 _DEV_FALLBACK_AUTH_SECRET = "voicekhata-dev-only-auth-secret-do-not-use-in-prod-32bytes"
 _DEV_FALLBACK_OTP_SECRET = "voicekhata-dev-only-otp-secret-do-not-use-in-prod-32bytes"
@@ -41,6 +42,14 @@ class AuthConfig:
     dev_otp_inbox_enabled: bool = False
     dev_otp_inbox_path: str = ".audit/dev_otp_inbox.json"
     legacy_routes_enabled: bool = False
+    auth_mode: str = "password_and_otp"
+    restricted_registration: bool = True
+    password_login_rate_limit_account_count: int = 5
+    password_login_rate_limit_ip_count: int = 15
+    password_login_rate_limit_window_seconds: int = 900
+    password_scrypt_n: int = 32768
+    password_scrypt_r: int = 8
+    password_scrypt_p: int = 3
 
 
 def get_auth_config(
@@ -53,6 +62,11 @@ def get_auth_config(
     dev_otp_inbox_enabled: bool | None = None,
     legacy_routes_enabled: bool | None = None,
     allowed_origins: tuple[str, ...] | None = None,
+    auth_mode: str | None = None,
+    restricted_registration: bool | None = None,
+    password_scrypt_n: int | None = None,
+    password_scrypt_r: int | None = None,
+    password_scrypt_p: int | None = None,
 ) -> AuthConfig:
     """Load and validate AuthConfig; fails closed in production."""
     resolved_env = (env or os.getenv("VOICEKHATA_ENV", "development")).strip().lower()
@@ -68,7 +82,38 @@ def get_auth_config(
         else os.getenv("VOICEKHATA_REFRESH_SECRET", "")
     ).strip()
 
+    resolved_auth_mode = (
+        auth_mode if auth_mode is not None else os.getenv("VOICEKHATA_AUTH_MODE", "").strip().lower()
+    )
+    resolved_restricted_reg = (
+        restricted_registration
+        if restricted_registration is not None
+        else os.getenv("VOICEKHATA_RESTRICTED_REGISTRATION", "true").lower() not in {"0", "false", "no"}
+    )
+    scrypt_n = password_scrypt_n if password_scrypt_n is not None else 32768
+    scrypt_r = password_scrypt_r if password_scrypt_r is not None else 8
+    scrypt_p = password_scrypt_p if password_scrypt_p is not None else 3
+
+    if (
+        scrypt_n < 1024
+        or scrypt_n > 65536
+        or (scrypt_n & (scrypt_n - 1)) != 0
+        or scrypt_r < 1
+        or scrypt_r > 16
+        or scrypt_p < 1
+        or scrypt_p > 8
+        or (128 * scrypt_n * scrypt_r) > (64 * 1024 * 1024)
+    ):
+        raise ValueError("Unsupported password scrypt configuration.")
+
     if resolved_env == "production":
+        if (scrypt_n, scrypt_r, scrypt_p) != (32768, 8, 3):
+            raise ValueError("Insecure or unsupported password scrypt parameters are forbidden in production.")
+        prod_auth_mode = resolved_auth_mode or "password"
+        if prod_auth_mode not in {"password", "password_and_otp"}:
+            raise ValueError(f"Unsupported VOICEKHATA_AUTH_MODE in production: {prod_auth_mode!r}")
+        if not resolved_restricted_reg:
+            raise ValueError("Unrestricted registration is forbidden in this production release.")
         for label, val, dev_default in (
             ("VOICEKHATA_AUTH_SECRET", raw_auth_secret, _DEV_FALLBACK_AUTH_SECRET),
             ("VOICEKHATA_OTP_SECRET", raw_otp_secret, _DEV_FALLBACK_OTP_SECRET),
@@ -91,6 +136,32 @@ def get_auth_config(
         )
         if not resolved_origins:
             raise ValueError("VOICEKHATA_ALLOWED_ORIGINS must be set in production.")
+        for origin in resolved_origins:
+            parsed = urlsplit(origin)
+            if (
+                parsed.scheme != "https"
+                or not parsed.netloc
+                or not parsed.hostname
+                or "*" in origin
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in ("", "/")
+                or bool(parsed.query)
+                or bool(parsed.fragment)
+            ):
+                raise ValueError(
+                    f"VOICEKHATA_ALLOWED_ORIGINS must contain explicit HTTPS origins only (invalid: {origin!r})."
+                )
+            if parsed.path == "/":
+                raise ValueError(
+                    f"VOICEKHATA_ALLOWED_ORIGINS must not include a trailing path (invalid: {origin!r})."
+                )
+        if (
+            os.getenv("VOICEKHATA_ENABLE_LIVE_MESSAGING", "false").strip().lower() in {"1", "true", "yes"}
+            or os.getenv("VOICEKHATA_MESSAGING_LIVE_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+            or os.getenv("VOICEKHATA_MESSAGING_MODE", "SIMULATION").strip().upper() == "LIVE"
+        ):
+            raise ValueError("Live external messaging is forbidden in this production release.")
 
         return AuthConfig(
             env=resolved_env,
@@ -103,6 +174,11 @@ def get_auth_config(
             allow_simulated_otp=False,
             dev_otp_inbox_enabled=False,
             legacy_routes_enabled=False,
+            auth_mode=prod_auth_mode,
+            restricted_registration=True,
+            password_scrypt_n=scrypt_n,
+            password_scrypt_r=scrypt_r,
+            password_scrypt_p=scrypt_p,
         )
 
     # Development / test defaults (explicit opt-in required for simulation & legacy routes)
@@ -139,6 +215,11 @@ def get_auth_config(
         allow_simulated_otp=resolved_sim,
         dev_otp_inbox_enabled=resolved_inbox,
         legacy_routes_enabled=resolved_legacy,
+        auth_mode=resolved_auth_mode or "password_and_otp",
+        restricted_registration=resolved_restricted_reg,
+        password_scrypt_n=scrypt_n,
+        password_scrypt_r=scrypt_r,
+        password_scrypt_p=scrypt_p,
     )
 
 

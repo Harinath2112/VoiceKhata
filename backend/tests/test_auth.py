@@ -570,6 +570,7 @@ def test_p18_12_def_002_003_004_cooldown_multiworker_and_jwt_typ(tmp_path: Path)
     command.upgrade(al_cfg, "head")
     command.downgrade(al_cfg, "0007_messaging_providers")
     command.upgrade(al_cfg, "0008_durable_auth_coordination")
+    command.upgrade(al_cfg, "head")
 
     eng = create_db_engine(db_cfg)
     sf = create_session_factory(eng)

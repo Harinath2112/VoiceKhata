@@ -986,3 +986,560 @@ def test_replaced_voice_preview_cannot_execute_after_cancel(tmp_path: Path) -> N
         assert commit.status_code == 201
         assert client.get(f"/api/r3/customers/{cid}", headers=headers).json()["customer"]["balance_paise"] == 25000
 
+
+def test_voice_create_customer_confirmation_safety_and_financial_smoke(tmp_path: Path) -> None:
+    """DEF-P19-011: voice CREATE_CUSTOMER requires signed confirmation, supports cancel/idempotency, and integrates cleanly with ledger smoke."""
+    app, _factory, provider = _build_app(tmp_path)
+    with TestClient(app) as client:
+        token, _user_id, shop_id = _register_shop(client, provider, phone="9876543288", shop_name="Voice Customer Store")
+        headers = {"Authorization": f"Bearer {token}", "X-Shop-Id": str(shop_id), "X-Shop-Context-Version": "1"}
+
+        # 1. Preview only: zero customers & zero transactions created
+        pv_cancel = client.post(
+            "/api/r3/voice/parse",
+            headers=headers,
+            json={"transcript": "Add a new customer named Suresh Test.", "language": "en-IN"},
+        )
+        assert pv_cancel.status_code == 200
+        pv1 = pv_cancel.json()
+        assert pv1["intent"] == "CREATE_CUSTOMER"
+        assert pv1["can_commit"] is True
+        assert pv1["confirmation_token"]
+        assert pv1["client_tx_id"]
+        assert pv1["parsed"]["customer_name"] == "Suresh Test"
+        assert client.get("/api/r3/customers", headers=headers).json() == []
+
+        # 2. Cancel prevents customer creation and blocks replay
+        c_res = client.post(
+            "/api/r3/transactions/cancel",
+            headers=headers,
+            json={"client_tx_id": pv1["client_tx_id"], "confirmation_token": pv1["confirmation_token"]},
+        )
+        assert c_res.status_code == 200 and c_res.json()["cancelled"] is True
+        replay_cancelled = client.post(
+            "/api/r3/voice/create-customer",
+            headers=headers,
+            json={
+                "name": "Suresh Test",
+                "preferred_language": "en-IN",
+                "client_tx_id": pv1["client_tx_id"],
+                "confirmation_token": pv1["confirmation_token"],
+            },
+        )
+        assert replay_cancelled.status_code == 409
+        assert client.get("/api/r3/customers", headers=headers).json() == []
+
+        # 3. Fresh preview -> tampered name rejected -> valid confirm creates customer with 0 tx
+        pv2 = client.post(
+            "/api/r3/voice/parse",
+            headers=headers,
+            json={"transcript": "Add a new customer named Suresh Test.", "language": "en-IN"},
+        ).json()
+        assert pv2["can_commit"] is True and pv2["confirmation_token"]
+
+        tampered = client.post(
+            "/api/r3/voice/create-customer",
+            headers=headers,
+            json={
+                "name": "Other Person",
+                "preferred_language": "en-IN",
+                "client_tx_id": pv2["client_tx_id"],
+                "confirmation_token": pv2["confirmation_token"],
+            },
+        )
+        assert tampered.status_code == 400
+
+        # Stale shop context version rejected
+        stale = client.post(
+            "/api/r3/voice/create-customer",
+            headers={"Authorization": f"Bearer {token}", "X-Shop-Id": str(shop_id), "X-Shop-Context-Version": "99"},
+            json={
+                "name": "Suresh Test",
+                "preferred_language": "en-IN",
+                "client_tx_id": pv2["client_tx_id"],
+                "confirmation_token": pv2["confirmation_token"],
+            },
+        )
+        assert stale.status_code == 409
+
+        created = client.post(
+            "/api/r3/voice/create-customer",
+            headers=headers,
+            json={
+                "name": "Suresh Test",
+                "preferred_language": "en-IN",
+                "client_tx_id": pv2["client_tx_id"],
+                "confirmation_token": pv2["confirmation_token"],
+                "raw_transcript": "Add a new customer named Suresh Test.",
+            },
+        )
+        assert created.status_code == 201
+        cust_out = created.json()["customer"]
+        assert cust_out["name"] == "Suresh Test"
+        assert cust_out["balance_paise"] == 0
+        suresh_id = cust_out["id"]
+
+        # Idempotent retry returns 200 duplicate_prevented=True with zero duplicate customer
+        dup_retry = client.post(
+            "/api/r3/voice/create-customer",
+            headers=headers,
+            json={
+                "name": "Suresh Test",
+                "preferred_language": "en-IN",
+                "client_tx_id": pv2["client_tx_id"],
+                "confirmation_token": pv2["confirmation_token"],
+            },
+        )
+        assert dup_retry.status_code == 200
+        assert dup_retry.json()["duplicate_prevented"] is True
+        assert dup_retry.json()["customer"]["id"] == suresh_id
+        assert len(client.get("/api/r3/customers", headers=headers).json()) == 1
+
+        # Customer creation creates zero ledger transactions
+        assert client.get("/api/r3/shop/summary", headers=headers).json()["total_outstanding_paise"] == 0
+
+        # 4. Financial smoke: ₹500 credit -> ₹200 repayment -> ₹300 balance query & dashboard
+        credit_pv = client.post(
+            "/api/r3/voice/parse",
+            headers=headers,
+            json={"transcript": "Add 500 rupees credit to Suresh Test", "language": "en-IN"},
+        ).json()
+        assert credit_pv["can_commit"] is True and credit_pv["parsed"]["matched_customer_id"] == suresh_id
+        assert client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": suresh_id,
+                "tx_type": "CREDIT",
+                "amount_paise": 50000,
+                "source": "VOICE",
+                "client_tx_id": credit_pv["client_tx_id"],
+                "confirmation_token": credit_pv["confirmation_token"],
+            },
+        ).status_code == 201
+
+        pay_pv = client.post(
+            "/api/r3/voice/parse",
+            headers=headers,
+            json={"transcript": "Suresh Test paid 200 rupees", "language": "en-IN"},
+        ).json()
+        assert pay_pv["can_commit"] is True and pay_pv["parsed"]["matched_customer_id"] == suresh_id
+        assert client.post(
+            "/api/r3/transactions",
+            headers=headers,
+            json={
+                "customer_id": suresh_id,
+                "tx_type": "PAYMENT",
+                "amount_paise": 20000,
+                "source": "VOICE",
+                "client_tx_id": pay_pv["client_tx_id"],
+                "confirmation_token": pay_pv["confirmation_token"],
+            },
+        ).status_code == 201
+
+        bal_q = client.post(
+            "/api/r3/voice/parse",
+            headers=headers,
+            json={"transcript": "How much does Suresh Test owe?", "language": "en-IN"},
+        ).json()
+        assert bal_q["can_commit"] is False
+        assert "300" in bal_q["assistant_reply"]
+
+        detail = client.get(f"/api/r3/customers/{suresh_id}", headers=headers).json()
+        assert detail["customer"]["balance_paise"] == 30000
+        assert len(detail["transactions"]) == 2
+        assert client.get("/api/r3/shop/summary", headers=headers).json()["total_outstanding_paise"] == 30000
+
+
+def test_p19_final_gate_voice_customer_auth_expiry_idempotency_and_concurrency(tmp_path: Path, monkeypatch) -> None:
+    """DEF-P19-012, DEF-P19-013, DEF-P19-014: post-lock auth/expiry, authoritative replay, and concurrency."""
+    from datetime import datetime, timedelta, timezone
+    import threading
+    import pytest
+    from sqlalchemy import select
+    from backend.db.models import AuditEvent, AuthSession, Customer, CustomerConsent, ShopMembership, User
+
+    app, factory, provider = _build_app(tmp_path)
+    with TestClient(app) as client:
+        owner_tok, owner_id, shop_a_id = _register_shop(
+            client, provider, phone="9876543281", shop_name="Final Gate Shop A"
+        )
+        owner_hdr = {"Authorization": f"Bearer {owner_tok}", "X-Shop-Id": str(shop_a_id), "X-Shop-Context-Version": "1"}
+
+        # Invite and join an employee for membership-deactivation & credential-version tests
+        inv = client.post(
+            "/api/r3/team/invitations",
+            headers=owner_hdr,
+            json={"employee_name": "Gate Emp", "phone": "9876543282", "role": "EMPLOYEE"},
+        ).json()
+        emp_tok, _emp_uid, _emp_shop_id = _register_shop(
+            client, provider, phone="9876543282", shop_name="Emp Shop B"
+        )
+        emp_acc = client.post(f"/api/r3/invitations/{inv['id']}/accept", headers={"Authorization": f"Bearer {emp_tok}"})
+        assert emp_acc.status_code == 200
+        emp_sel = client.post(
+            "/api/auth/select-shop",
+            headers={"Authorization": f"Bearer {emp_tok}"},
+            json={"shop_id": shop_a_id},
+        ).json()
+        emp_hdr = {
+            "Authorization": f"Bearer {emp_sel['access_token']}",
+            "X-Shop-Id": str(shop_a_id),
+            "X-Shop-Context-Version": str(emp_sel["shop_context_version"]),
+        }
+
+        # DEF-P19-012a: Membership deactivated between preview and commit_voice_customer (service-level revalidation)
+        pv_deact = client.post(
+            "/api/r3/voice/parse",
+            headers=emp_hdr,
+            json={"transcript": "Add a new customer named Deact Blocked.", "language": "en-IN"},
+        ).json()
+        assert pv_deact["can_commit"] is True
+        with factory() as s:
+            mem = s.scalar(
+                select(ShopMembership).where(
+                    ShopMembership.shop_id == shop_a_id,
+                    ShopMembership.role == "EMPLOYEE",
+                )
+            )
+            assert mem is not None
+            mem.status = "REVOKED"
+            s.commit()
+        deact_res = client.post(
+            "/api/r3/voice/create-customer",
+            headers=emp_hdr,
+            json={
+                "name": "Deact Blocked",
+                "preferred_language": "en-IN",
+                "client_tx_id": pv_deact["client_tx_id"],
+                "confirmation_token": pv_deact["confirmation_token"],
+            },
+        )
+        assert deact_res.status_code == 403
+        with factory() as s:
+            assert s.scalar(select(Customer).where(Customer.shop_id == shop_a_id, Customer.name == "Deact Blocked")) is None
+            assert s.scalar(select(AuditEvent).where(AuditEvent.shop_id == shop_a_id, AuditEvent.entity_id == pv_deact["client_tx_id"])) is None
+            # Restore employee membership for next test
+            mem = s.scalar(select(ShopMembership).where(ShopMembership.shop_id == shop_a_id, ShopMembership.role == "EMPLOYEE"))
+            mem.status = "ACTIVE"
+            s.commit()
+
+        # DEF-P19-012b: Credential version mismatch between preview and commit
+        pv_cred = client.post(
+            "/api/r3/voice/parse",
+            headers=owner_hdr,
+            json={"transcript": "Add a new customer named Cred Blocked.", "language": "en-IN"},
+        ).json()
+        with factory() as s:
+            u = s.get(User, owner_id)
+            u.credential_version = (u.credential_version or 1) + 1
+            s.commit()
+        cred_res = client.post(
+            "/api/r3/voice/create-customer",
+            headers=owner_hdr,
+            json={
+                "name": "Cred Blocked",
+                "preferred_language": "en-IN",
+                "client_tx_id": pv_cred["client_tx_id"],
+                "confirmation_token": pv_cred["confirmation_token"],
+            },
+        )
+        assert cred_res.status_code == 401
+        with factory() as s:
+            assert s.scalar(select(Customer).where(Customer.shop_id == shop_a_id, Customer.name == "Cred Blocked")) is None
+            # Align session credential_version back for subsequent tests
+            u = s.get(User, owner_id)
+            sess = s.scalar(select(AuthSession).where(AuthSession.user_id == owner_id))
+            sess.credential_version = u.credential_version
+            s.commit()
+
+        # DEF-P19-013: Controlled clock advances AFTER AuthSession/ShopMembership/Shop locks are acquired
+        # (Would pass the old pre-lock timestamp check and FAIL the old code, proving post-lock utc_now() is used)
+        pv_exp = client.post(
+            "/api/r3/voice/parse",
+            headers=owner_hdr,
+            json={"transcript": "Add a new customer named Expired Lock.", "language": "en-IN"},
+        ).json()
+        import backend.modules.r3_business.service as r3_svc_mod
+        from backend.db.models import LedgerTransaction
+        from backend.auth.dependencies import ShopContext
+        from backend.modules.r3_business.schemas import R3VoiceCustomerCommitRequest
+
+        future_utc = datetime.now(timezone.utc) + timedelta(seconds=600)
+        orig_utc_now = r3_svc_mod.utc_now
+        clock_state = {"expired": False}
+
+        def _controlled_clock():
+            return future_utc if clock_state["expired"] else orig_utc_now()
+
+        monkeypatch.setattr(r3_svc_mod, "utc_now", _controlled_clock)
+        with factory() as s:
+            sess = s.scalar(select(AuthSession).where(AuthSession.user_id == owner_id))
+            sess.expires_at = future_utc + timedelta(hours=1)
+            s.commit()
+
+        # Advance clock only when commit_voice_customer reaches session.get(User, ...) AFTER all locks
+        from sqlalchemy.orm import Session as _SASession
+        orig_sa_get = _SASession.get
+
+        def _spy_get(self_sess, entity, ident, **kw):
+            res = orig_sa_get(self_sess, entity, ident, **kw)
+            if entity is User:
+                # All row locks (AuthSession, ShopMembership, Shop) have now been acquired;
+                # advance clock so only a post-lock utc_now() observes expiry.
+                clock_state["expired"] = True
+            return res
+
+        monkeypatch.setattr(_SASession, "get", _spy_get)
+        exp_res = client.post(
+            "/api/r3/voice/create-customer",
+            headers=owner_hdr,
+            json={
+                "name": "Expired Lock",
+                "preferred_language": "en-IN",
+                "client_tx_id": pv_exp["client_tx_id"],
+                "confirmation_token": pv_exp["confirmation_token"],
+            },
+        )
+        monkeypatch.undo()
+        assert exp_res.status_code == 400
+        with factory() as s:
+            assert s.scalar(select(Customer).where(Customer.shop_id == shop_a_id, Customer.name == "Expired Lock")) is None
+            assert s.scalar(select(AuditEvent).where(AuditEvent.shop_id == shop_a_id, AuditEvent.entity_id == pv_exp["client_tx_id"])) is None
+
+        # DEF-P19-012c: Service-level final authorization with stale ShopContext after membership revocation
+        r3_service = r3_svc_mod.R3BusinessService(
+            session_factory=factory,
+            auth_config=get_auth_config(
+                env="test",
+                auth_secret="test-auth-secret-32-chars-minimum-01",
+                otp_secret="test-otp-secret-32-chars-minimum-002",
+                refresh_secret="test-refresh-secret-32-chars-min-003",
+                allow_simulated_otp=True,
+                legacy_routes_enabled=False,
+            ),
+        )
+        pv_svc = client.post(
+            "/api/r3/voice/parse",
+            headers=emp_hdr,
+            json={"transcript": "Add a new customer named Stale Ctx Cust.", "language": "en-IN"},
+        ).json()
+        with factory() as s:
+            emp_mem = s.scalar(select(ShopMembership).where(ShopMembership.shop_id == shop_a_id, ShopMembership.role == "EMPLOYEE"))
+            emp_sess = s.scalar(
+                select(AuthSession).where(
+                    AuthSession.user_id == emp_mem.user_id,
+                    AuthSession.active_shop_id == shop_a_id,
+                )
+            )
+            stale_ctx = ShopContext(
+                user_id=emp_mem.user_id,
+                session_id=emp_sess.id,
+                shop_id=shop_a_id,
+                shop_name="Final Gate Shop A",
+                shop_location="Hyd",
+                default_language="en-IN",
+                timezone="Asia/Kolkata",
+                role="EMPLOYEE",
+                shop_context_version=int(emp_sel["shop_context_version"]),
+            )
+            emp_mem.status = "REVOKED"
+            s.commit()
+        with pytest.raises(r3_svc_mod.R3BusinessError) as svc_exc:
+            r3_service.commit_voice_customer(
+                stale_ctx,
+                R3VoiceCustomerCommitRequest(
+                    name="Stale Ctx Cust",
+                    preferred_language="en-IN",
+                    client_tx_id=pv_svc["client_tx_id"],
+                    confirmation_token=pv_svc["confirmation_token"],
+                ),
+            )
+        assert svc_exc.value.status_code == 403
+        with factory() as s:
+            assert s.scalar(select(Customer).where(Customer.shop_id == shop_a_id, Customer.name == "Stale Ctx Cust")) is None
+            emp_mem = s.scalar(select(ShopMembership).where(ShopMembership.shop_id == shop_a_id, ShopMembership.role == "EMPLOYEE"))
+            emp_mem.status = "ACTIVE"
+            s.commit()
+
+        # DEF-P19-014: Authoritative idempotent replay after credit + WhatsApp consent update
+        pv_idem = client.post(
+            "/api/r3/voice/parse",
+            headers=owner_hdr,
+            json={"transcript": "Add a new customer named Suresh Retry.", "language": "en-IN"},
+        ).json()
+        c_idem = client.post(
+            "/api/r3/voice/create-customer",
+            headers=owner_hdr,
+            json={
+                "name": "Suresh Retry",
+                "preferred_language": "en-IN",
+                "client_tx_id": pv_idem["client_tx_id"],
+                "confirmation_token": pv_idem["confirmation_token"],
+            },
+        )
+        assert c_idem.status_code == 201
+        cid_idem = c_idem.json()["customer"]["id"]
+
+        # Update phone & enable WhatsApp consent + record ₹500 credit
+        assert client.patch(
+            f"/api/r3/customers/{cid_idem}",
+            headers=owner_hdr,
+            json={"phone": "9876511111"},
+        ).status_code == 200
+        assert client.patch(
+            f"/api/r3/customers/{cid_idem}/consents",
+            headers=owner_hdr,
+            json={"whatsapp_opted_in": True, "expected_phone": "+919876511111"},
+        ).status_code == 200
+        cr_pv = client.post(
+            "/api/r3/transactions/preview",
+            headers=owner_hdr,
+            json={"customer_id": cid_idem, "tx_type": "CREDIT", "amount_rupees": "500"},
+        ).json()
+        assert client.post(
+            "/api/r3/transactions",
+            headers=owner_hdr,
+            json={
+                "customer_id": cid_idem,
+                "tx_type": "CREDIT",
+                "amount_paise": 50000,
+                "client_tx_id": cr_pv["client_tx_id"],
+                "confirmation_token": cr_pv["confirmation_token"],
+            },
+        ).status_code == 201
+
+        replay = client.post(
+            "/api/r3/voice/create-customer",
+            headers=owner_hdr,
+            json={
+                "name": "Suresh Retry",
+                "preferred_language": "en-IN",
+                "client_tx_id": pv_idem["client_tx_id"],
+                "confirmation_token": pv_idem["confirmation_token"],
+            },
+        )
+        assert replay.status_code == 200
+        rj = replay.json()
+        assert rj["duplicate_prevented"] is True
+        assert rj["customer"]["id"] == cid_idem
+        assert rj["customer"]["balance_paise"] == 50000
+        assert rj["customer"]["whatsapp_opted_in"] is True
+        assert rj["customer"]["sms_opted_in"] is False
+
+        with factory() as s:
+            assert len(s.scalars(select(Customer).where(Customer.shop_id == shop_a_id, Customer.name == "Suresh Retry")).all()) == 1
+            assert len(s.scalars(select(CustomerConsent).where(CustomerConsent.customer_id == cid_idem)).all()) == 2
+            assert len(s.scalars(select(AuditEvent).where(AuditEvent.shop_id == shop_a_id, AuditEvent.action == "VOICE_CUSTOMER_CREATED", AuditEvent.entity_id == pv_idem["client_tx_id"])).all()) == 1
+
+        # Concurrent commits using same confirmation
+        pv_conc = client.post(
+            "/api/r3/voice/parse",
+            headers=owner_hdr,
+            json={"transcript": "Add a new customer named Race Same.", "language": "en-IN"},
+        ).json()
+
+        def _commit_race():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/voice/create-customer",
+                    headers=owner_hdr,
+                    json={
+                        "name": "Race Same",
+                        "preferred_language": "en-IN",
+                        "client_tx_id": pv_conc["client_tx_id"],
+                        "confirmation_token": pv_conc["confirmation_token"],
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_commit_race)
+            f2 = pool.submit(_commit_race)
+            r1 = f1.result()
+            r2 = f2.result()
+        assert sorted([r1.status_code, r2.status_code]) == [200, 201]
+        with factory() as s:
+            assert len(s.scalars(select(Customer).where(Customer.shop_id == shop_a_id, Customer.name == "Race Same")).all()) == 1
+
+        # Cancellation racing against commit
+        pv_rc = client.post(
+            "/api/r3/voice/parse",
+            headers=owner_hdr,
+            json={"transcript": "Add a new customer named Mahesh Alpha.", "language": "en-IN"},
+        ).json()
+        assert pv_rc["can_commit"] is True and pv_rc["confirmation_token"]
+
+        def _rc_commit():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/voice/create-customer",
+                    headers=owner_hdr,
+                    json={
+                        "name": "Mahesh Alpha",
+                        "preferred_language": "en-IN",
+                        "client_tx_id": pv_rc["client_tx_id"],
+                        "confirmation_token": pv_rc["confirmation_token"],
+                    },
+                )
+
+        def _rc_cancel():
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/transactions/cancel",
+                    headers=owner_hdr,
+                    json={"client_tx_id": pv_rc["client_tx_id"], "confirmation_token": pv_rc["confirmation_token"]},
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fc = pool.submit(_rc_commit)
+            fx = pool.submit(_rc_cancel)
+            res_c = fc.result()
+            res_x = fx.result()
+        assert (res_c.status_code == 201 and res_x.status_code == 409) or (res_c.status_code == 409 and res_x.status_code == 200)
+
+        # Two separate previews for same normalized name -> genuinely concurrent commit race
+        pv_d1 = client.post(
+            "/api/r3/voice/parse",
+            headers=owner_hdr,
+            json={"transcript": "Add a new customer named Dup Name.", "language": "en-IN"},
+        ).json()
+        pv_d2 = client.post(
+            "/api/r3/voice/parse",
+            headers=owner_hdr,
+            json={"transcript": "Add a new customer named Dup Name.", "language": "en-IN"},
+        ).json()
+        dup_barrier = threading.Barrier(2)
+
+        def _dup_race(pv_obj: dict):
+            dup_barrier.wait(timeout=5.0)
+            with TestClient(app) as c:
+                return c.post(
+                    "/api/r3/voice/create-customer",
+                    headers=owner_hdr,
+                    json={
+                        "name": "Dup Name",
+                        "preferred_language": "en-IN",
+                        "client_tx_id": pv_obj["client_tx_id"],
+                        "confirmation_token": pv_obj["confirmation_token"],
+                    },
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            df1 = pool.submit(_dup_race, pv_d1)
+            df2 = pool.submit(_dup_race, pv_d2)
+            d1_res = df1.result()
+            d2_res = df2.result()
+        assert sorted([d1_res.status_code, d2_res.status_code]) == [201, 409]
+        with factory() as s:
+            dup_custs = s.scalars(select(Customer).where(Customer.shop_id == shop_a_id, Customer.name == "Dup Name")).all()
+            assert len(dup_custs) == 1
+            assert len(s.scalars(select(CustomerConsent).where(CustomerConsent.customer_id == dup_custs[0].id)).all()) == 2
+            assert len(s.scalars(select(LedgerTransaction).where(LedgerTransaction.customer_id == dup_custs[0].id)).all()) == 0
+            assert len(s.scalars(select(AuditEvent).where(AuditEvent.shop_id == shop_a_id, AuditEvent.action == "VOICE_CUSTOMER_CREATED", AuditEvent.entity_id.in_([pv_d1["client_tx_id"], pv_d2["client_tx_id"]]))).all()) == 1
+        # Manual customer creation still permits a distinct-phone same-name customer
+        man_dup = client.post(
+            "/api/r3/customers",
+            headers=owner_hdr,
+            json={"name": "Dup Name", "phone": "9876533333", "preferred_language": "en-IN"},
+        )
+        assert man_dup.status_code == 201

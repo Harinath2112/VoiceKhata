@@ -4,6 +4,8 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTranslation } from '../../hooks/useTranslation';
 import { R3ApiError, r3Api } from '../../services/r3Api';
 import type { R3ShopSettings, R3SupportedLang } from '../../types/r3';
+import { AccountSecurityPanel } from '../auth/AccountSecurityPanel';
+import { AcceptInviteByCodeForm } from '../auth/AcceptInviteByCodeForm';
 import { Button } from '../ui/Button';
 import { Card } from '../ui/Card';
 import { InlineBanner, PageHeader } from '../ui/FeedbackStates';
@@ -196,6 +198,12 @@ export function R3SettingsTab({
         </form>
       </Card>
 
+      <AccountSecurityPanel />
+
+      <Card className="p-6">
+        <AcceptInviteByCodeForm />
+      </Card>
+
       <Card className="flex flex-wrap items-center justify-between gap-4 p-6">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#D1FAE5] text-[#064E3B]">
@@ -228,6 +236,12 @@ export function R3SettingsTab({
           <LogOut className="h-4 w-4" />
           {t('nav.signOut')}
         </Button>
+      </Card>
+
+      <Card className="p-6 space-y-2">
+        <div className="text-sm font-semibold text-[#0F172A]">{t('reminders.manualSmsTitle')}</div>
+        <p className="text-xs text-[#475569]">{t('reminders.manualSmsExplain')}</p>
+        <p className="text-[11px] text-[#475569]">{t('reminders.carrierChargesNote')}</p>
       </Card>
     </div>
   );
