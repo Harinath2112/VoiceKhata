@@ -576,7 +576,7 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
         client_ip="10.30.0.2",
     )
     assert len(pg_rc_codes) == 10
-    with sf() as s:
+    with factory() as s:
         rl_rows = s.scalars(
             select(AuthRateLimitEvent).where(
                 AuthRateLimitEvent.event_kind == "RECOVERY_CODES_REGENERATE_ATTEMPT"
@@ -2085,15 +2085,21 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
             assert rt.json()["created_by_name"] == "PG Employee"
         assert emp_c.get("/api/r3/dashboard", headers=emp_hdr).status_code == 403
 
-        # DEF-P19-014: Exercise voice CREATE_CUSTOMER + concurrent replay + two-preview dup race on PostgreSQL
+        # DEF-P19-014 / DEF-CI-006: Exercise voice CREATE_CUSTOMER with distinct names (avoiding fuzzy collision with "PG Team Cust")
         pg_vc_pv = owner_c.post(
             "/api/r3/voice/parse",
             headers=own_hdr,
-            json={"transcript": "Add a new customer named PG Voice Cust.", "language": "en-IN"},
+            json={"transcript": "Add a new customer named Karthik Rao.", "language": "en-IN"},
         )
-        assert pg_vc_pv.status_code == 200
+        assert pg_vc_pv.status_code == 200, pg_vc_pv.text
         pg_vc = pg_vc_pv.json()
-        assert pg_vc["can_commit"] is True and pg_vc["confirmation_token"]
+        assert pg_vc["can_commit"] is True and pg_vc["confirmation_token"], {
+            "intent": pg_vc.get("intent"),
+            "parsed": pg_vc.get("parsed"),
+            "can_commit": pg_vc.get("can_commit"),
+            "has_token": bool(pg_vc.get("confirmation_token")),
+            "assistant_reply": pg_vc.get("assistant_reply"),
+        }
 
         def _pg_vc_commit():
             with TestClient(app) as c:
@@ -2101,7 +2107,7 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
                     "/api/r3/voice/create-customer",
                     headers=own_hdr,
                     json={
-                        "name": "PG Voice Cust",
+                        "name": "Karthik Rao",
                         "preferred_language": "en-IN",
                         "client_tx_id": pg_vc["client_tx_id"],
                         "confirmation_token": pg_vc["confirmation_token"],
@@ -2117,13 +2123,14 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
         pg_d1 = owner_c.post(
             "/api/r3/voice/parse",
             headers=own_hdr,
-            json={"transcript": "Add a new customer named PG Dup Name.", "language": "en-IN"},
+            json={"transcript": "Add a new customer named Bhavana Devi.", "language": "en-IN"},
         ).json()
         pg_d2 = owner_c.post(
             "/api/r3/voice/parse",
             headers=own_hdr,
-            json={"transcript": "Add a new customer named PG Dup Name.", "language": "en-IN"},
+            json={"transcript": "Add a new customer named Bhavana Devi.", "language": "en-IN"},
         ).json()
+        assert pg_d1["can_commit"] is True and pg_d2["can_commit"] is True
         pg_dup_bar = threading.Barrier(2)
 
         def _pg_dup_commit(pv_obj: dict):
@@ -2133,7 +2140,7 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
                     "/api/r3/voice/create-customer",
                     headers=own_hdr,
                     json={
-                        "name": "PG Dup Name",
+                        "name": "Bhavana Devi",
                         "preferred_language": "en-IN",
                         "client_tx_id": pv_obj["client_tx_id"],
                         "confirmation_token": pv_obj["confirmation_token"],
@@ -2263,4 +2270,6 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
             )
             fut_holder.result()
         pg_engine.dispose()
-        assert cp_wait.status_code == 409
+        assert cp_wait.status_code == 409, cp_wait.text
+        cp_detail = (cp_wait.json().get("detail") or "").lower()
+        assert "changed" in cp_detail or "stale" in cp_detail, cp_wait.text
