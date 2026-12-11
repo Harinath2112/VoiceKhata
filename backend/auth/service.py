@@ -939,7 +939,10 @@ class AuthService:
             stmt = select(AuthSession).where(AuthSession.refresh_token_digest == digest)
             if dialect_name == "postgresql":
                 stmt = stmt.with_for_update()
-            inflight = session.get(AuthRefreshInflight, digest)
+            inflight_stmt = select(AuthRefreshInflight).where(AuthRefreshInflight.token_digest == digest)
+            if dialect_name == "postgresql":
+                inflight_stmt = inflight_stmt.with_for_update()
+            inflight = session.scalar(inflight_stmt)
             if inflight is None or inflight.worker_id != lease_owner:
                 raise AuthServiceError(
                     "Concurrent session refresh rejected.",
@@ -1045,17 +1048,25 @@ class AuthService:
             if dialect_name == "postgresql":
                 stmt = stmt.with_for_update()
             auth_sess = session.scalar(stmt)
-            if auth_sess is not None and auth_sess.revoked_at is None:
-                auth_sess.revoked_at = now
-                self._log_audit(
-                    session,
-                    action="LOGOUT",
-                    entity_type="auth_session",
-                    entity_id=str(auth_sess.id),
-                    shop_id=auth_sess.active_shop_id,
-                    actor_user_id=auth_sess.user_id,
+            if auth_sess is not None:
+                res = session.execute(
+                    update(AuthSession)
+                    .where(
+                        AuthSession.family_id == auth_sess.family_id,
+                        AuthSession.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=now)
                 )
-                session.commit()
+                if res.rowcount > 0:
+                    self._log_audit(
+                        session,
+                        action="LOGOUT",
+                        entity_type="auth_session",
+                        entity_id=str(auth_sess.id),
+                        shop_id=auth_sess.active_shop_id,
+                        actor_user_id=auth_sess.user_id,
+                    )
+                    session.commit()
         finally:
             session.close()
 

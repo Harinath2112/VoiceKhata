@@ -233,13 +233,35 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
     assert summary.imported_transactions == 8
 
     # Durable 0008 auth coordination on PostgreSQL: cooldown persistence, independent phone/IP quota, & multi-worker refresh
-    from datetime import datetime, timedelta, timezone
+    from datetime import timedelta
     from sqlalchemy import func
     from backend.auth.schemas import LoginRequestOtpIn
+    from backend.auth.security import compute_token_digest
     from backend.auth.service import AuthService, AuthServiceError
-    from backend.db.models import AuthRateLimitEvent, AuthRefreshInflight
+    from backend.db.models import AuthRateLimitEvent, AuthRefreshInflight, AuthSession, OtpChallenge, utc_now
 
-    pg_clock = [datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)]
+    # Initial registration OTP (1 event) is preserved in the DB; advance controlled clock beyond its 900s quota window
+    pg_window_start = utc_now() + timedelta(seconds=905)
+    pg_clock = [pg_window_start]
+    with session_scope(factory) as s:
+        prior_reg_cnt = s.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "PHONE",
+                AuthRateLimitEvent.scope_key == "+919849012345",
+                AuthRateLimitEvent.event_kind == "OTP_ISSUED",
+            )
+        )
+        assert prior_reg_cnt == 1
+        win_init_cnt = s.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "PHONE",
+                AuthRateLimitEvent.scope_key == "+919849012345",
+                AuthRateLimitEvent.event_kind == "OTP_ISSUED",
+                AuthRateLimitEvent.created_at >= pg_window_start - timedelta(seconds=auth_cfg.otp_rate_limit_window_seconds),
+            )
+        )
+        assert win_init_cnt == 0
+
     pg_w1 = AuthService(config=auth_cfg, session_factory=factory, otp_provider=provider, now_fn=lambda: pg_clock[0])
     pg_w2 = AuthService(config=auth_cfg, session_factory=factory, otp_provider=provider, now_fn=lambda: pg_clock[0])
     login_req_pg = LoginRequestOtpIn(phone="9849012345")
@@ -256,7 +278,7 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
                 AuthRateLimitEvent.event_kind == "OTP_COOLDOWN_REJECTED",
             )
         )
-        assert cd_cnt >= 1
+        assert cd_cnt == 1
         s.add(
             AuthRefreshInflight(
                 token_digest="pg-stale-digest",
@@ -283,9 +305,46 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
         cd_codes = list(pool.map(_pg_conc_cd, range(4)))
     assert cd_codes.count(200) == 1 and cd_codes.count(429) == 3
 
+    with session_scope(factory) as s:
+        mid_issued = s.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "PHONE",
+                AuthRateLimitEvent.scope_key == "+919849012345",
+                AuthRateLimitEvent.event_kind == "OTP_ISSUED",
+                AuthRateLimitEvent.created_at >= pg_window_start,
+            )
+        )
+        mid_cd = s.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "PHONE",
+                AuthRateLimitEvent.scope_key == "+919849012345",
+                AuthRateLimitEvent.event_kind == "OTP_COOLDOWN_REJECTED",
+                AuthRateLimitEvent.created_at >= pg_window_start,
+            )
+        )
+        # Cooldown rejections (4 total) do not consume the 5-per-900s issuance quota (only 2 issued so far)
+        assert mid_issued == 2 and mid_cd == 4
+
     for step_i in range(3):
         pg_clock[0] += timedelta(seconds=61)
         assert pg_w1.request_login_otp(login_req_pg, client_ip=f"10.10.1.{step_i}").challenge_id > 0
+    with session_scope(factory) as s:
+        win_issued = s.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "PHONE",
+                AuthRateLimitEvent.scope_key == "+919849012345",
+                AuthRateLimitEvent.event_kind == "OTP_ISSUED",
+                AuthRateLimitEvent.created_at >= pg_window_start,
+            )
+        )
+        login_chal_cnt = s.scalar(
+            select(func.count(OtpChallenge.id)).where(
+                OtpChallenge.phone == "+919849012345",
+                OtpChallenge.purpose == "LOGIN",
+            )
+        )
+        assert win_issued == 5 and login_chal_cnt == 5
+
     pg_clock[0] += timedelta(seconds=61)
     with pytest.raises(AuthServiceError) as pg_q_exc:
         pg_w2.request_login_otp(login_req_pg, client_ip="10.10.1.99")
@@ -317,8 +376,17 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
     with ThreadPoolExecutor(max_workers=17) as pool:
         pg_ip_codes = list(pool.map(_pg_ip_conc, range(17)))
     assert pg_ip_codes.count(200) == 15 and pg_ip_codes.count(429) == 2
+    with session_scope(factory) as s:
+        ip_issued_cnt = s.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "IP",
+                AuthRateLimitEvent.scope_key == "10.20.0.1",
+                AuthRateLimitEvent.event_kind == "OTP_ISSUED",
+            )
+        )
+        assert ip_issued_cnt == 15
 
-    # PostgreSQL slow-worker refresh lease fencing & concurrent logout/refresh safety
+    # PostgreSQL slow-worker refresh lease fencing, missing-lease rejection, & concurrent logout/refresh safety
     from backend.auth.schemas import RegisterVerifyOtpIn as PgRegVerifyOtpIn
     pg_lease_req = pg_w1.request_registration_otp(
         RegisterRequestOtpIn(
@@ -331,7 +399,8 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
         ),
         client_ip="10.20.0.2",
     )
-    pg_lease_otp = _read_latest_inbox_otp(inbox_path, "9849088001")
+    pg_lease_otp = provider.get_latest_for_test("+919849088001", "REGISTER")
+    assert pg_lease_otp is not None
     pg_lease_out, pg_lease_ref = pg_w1.verify_registration_otp(
         PgRegVerifyOtpIn(challenge_id=pg_lease_req.challenge_id, phone="9849088001", otp=pg_lease_otp)
     )
@@ -354,9 +423,28 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
     finally:
         pg_w1._acquire_refresh_inflight = orig_pg_acq  # type: ignore[method-assign]
 
-    # Family remains active; logout while inflight lease exists succeeds without NameError/500
+    # Family remains active; missing lease fails closed with 409; logout while inflight lease exists succeeds cleanly
     pg_out2, pg_ref2 = pg_w2.refresh_session(_pg_slow_acq.ref_t)  # type: ignore[attr-defined]
     assert pg_out2.access_token
+
+    def _pg_missing_acq(d: str, n: datetime) -> str:
+        _ = orig_pg_acq(d, n)
+        with factory() as s:
+            row = s.get(AuthRefreshInflight, d)
+            if row is not None:
+                s.delete(row)
+                s.commit()
+        return "pg-missing:9999"
+
+    pg_w1._acquire_refresh_inflight = _pg_missing_acq  # type: ignore[method-assign]
+    try:
+        with pytest.raises(AuthServiceError) as pg_miss_exc:
+            pg_w1.refresh_session(pg_ref2)
+        assert pg_miss_exc.value.status_code == 409
+        assert pg_miss_exc.value.clear_cookie is False
+    finally:
+        pg_w1._acquire_refresh_inflight = orig_pg_acq  # type: ignore[method-assign]
+
     pg_dig2 = compute_token_digest(secret=auth_cfg.refresh_secret, token=pg_ref2)
     with factory() as s:
         s.add(
@@ -376,6 +464,51 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
             )
         ).all()
         assert len(rem) == 0
+
+    # Concurrent logout + refresh on PostgreSQL: original logout invalidates family without logging out replacement token
+    pg_conc_req = pg_w1.request_registration_otp(
+        RegisterRequestOtpIn(
+            owner_name="PG Conc Logout",
+            phone="9849088002",
+            shop_name="PG Conc Shop",
+            location="Hyd",
+            preferred_language="en-IN",
+            terms_accepted=True,
+        ),
+        client_ip="10.20.0.3",
+    )
+    pg_conc_otp = provider.get_latest_for_test("+919849088002", "REGISTER")
+    assert pg_conc_otp is not None
+    pg_conc_out, pg_conc_ref = pg_w1.verify_registration_otp(
+        PgRegVerifyOtpIn(challenge_id=pg_conc_req.challenge_id, phone="9849088002", otp=pg_conc_otp)
+    )
+    pg_lr_barrier = threading.Barrier(2)
+
+    def _pg_do_logout() -> None:
+        pg_lr_barrier.wait(timeout=5.0)
+        pg_w2.logout(pg_conc_ref)
+
+    def _pg_do_refresh() -> None:
+        pg_lr_barrier.wait(timeout=5.0)
+        try:
+            pg_w1.refresh_session(pg_conc_ref)
+        except AuthServiceError:
+            pass
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_pg_do_logout)
+        f2 = pool.submit(_pg_do_refresh)
+        f1.result(timeout=5.0)
+        f2.result(timeout=5.0)
+
+    with factory() as s:
+        rem_conc = s.scalars(
+            select(AuthSession).where(
+                AuthSession.user_id == pg_conc_out.user.id,
+                AuthSession.revoked_at.is_(None),
+            )
+        ).all()
+        assert len(rem_conc) == 0
 
 
 @pytest.mark.postgres

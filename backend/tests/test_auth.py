@@ -964,16 +964,7 @@ def test_p18_12_def_002_003_004_cooldown_multiworker_and_jwt_typ(tmp_path: Path)
             f1.result(timeout=5.0)
             f2.result(timeout=5.0)
         assert ("logout", "ok") in conc_results
-        for kind, val in conc_results:
-            if kind == "refresh" and isinstance(val, str):
-                worker2.logout(val)
         with sf() as s:
-            active_conc = s.scalars(
-                select(AuthSession).where(
-                    AuthSession.family_id == out_conc.user.id,  # check via user_id below
-                )
-            ).all()
-            _ = active_conc
             user_active = s.scalars(
                 select(AuthSession).where(
                     AuthSession.user_id == out_conc.user.id,
