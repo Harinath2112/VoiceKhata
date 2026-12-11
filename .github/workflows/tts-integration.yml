@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - 'pg-verify-phase9'
+      - 'pg-verify-phase18'
 
 permissions:
   contents: read
