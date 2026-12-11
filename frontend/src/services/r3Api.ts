@@ -400,6 +400,7 @@ export const r3Api = {
       transcript: string;
       language: string;
       selected_customer_id?: number;
+      disambiguation_token?: string | null;
       context_token?: string | null;
       clear_context?: boolean;
     },

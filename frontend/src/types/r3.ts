@@ -233,6 +233,7 @@ export interface R3VoiceParseResult {
   can_commit: boolean;
   confirmation_prompt: string | null;
   confirmation_token: string | null;
+  disambiguation_token?: string | null;
   client_tx_id: string | null;
   current_balance_paise: number | null;
   projected_balance_paise: number | null;

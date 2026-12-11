@@ -285,15 +285,24 @@ def test_p10_directory_duplicates_passbook_archive_restore_and_voice_context(
         )
 
         # Same-timestamp transactions preserve deterministic chronological running balances across pagination
-        from datetime import datetime, timezone
+        from datetime import timedelta, timezone
+        from sqlalchemy import func, select
         from backend.db.models import LedgerTransaction
         from backend.db.session import create_db_engine, create_session_factory
         from backend.db.config import get_database_config
 
-        same_ts = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
         eng = create_db_engine(get_database_config(sqlite_path=str(tmp_path / "r3_p10.db")))
         sf = create_session_factory(eng)
         with sf() as s:
+            latest_ts = s.scalar(
+                select(func.max(LedgerTransaction.created_at)).where(
+                    LedgerTransaction.customer_id == cid_ramesh
+                )
+            )
+            assert latest_ts is not None
+            if latest_ts.tzinfo is None:
+                latest_ts = latest_ts.replace(tzinfo=timezone.utc)
+            same_ts = latest_ts + timedelta(seconds=5)
             s.add_all(
                 [
                     LedgerTransaction(
@@ -435,3 +444,404 @@ def test_p10_employee_cannot_archive_restore_or_change_consents(tmp_path: Path) 
                 ).status_code
                 == 403
             )
+
+
+def test_p18_4_1_ambiguous_duplicate_customer_disambiguation(tmp_path: Path) -> None:
+    """DEF-P18-005: Duplicate or equally matched active customers require explicit selection."""
+    app, provider = _make_app(tmp_path, "r3_ambig.db")
+    with TestClient(app) as client:
+        headers_a, _shop_a = _register_owner(client, provider, "9876511100", "Kirana A")
+        headers_b, _shop_b = _register_owner(client, provider, "9876522200", "Kirana B")
+
+        v1 = client.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": "Vijay", "phone": "9876500001"},
+        ).json()
+        v2 = client.post(
+            "/api/r3/customers",
+            headers=headers_a,
+            json={"name": "  vijay  ", "phone": "9876500002"},
+        ).json()
+        # Same name in unauthorized Shop B must never leak into Shop A candidates
+        vb = client.post(
+            "/api/r3/customers",
+            headers=headers_b,
+            json={"name": "Vijay", "phone": "9876500099"},
+        ).json()
+
+        # Give v1 a 50000 paise balance so both credit and repayment ambiguity can be tested
+        pv0 = client.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": v1["id"], "tx_type": "CREDIT", "amount_rupees": "500"},
+        ).json()
+        assert (
+            client.post(
+                "/api/r3/transactions",
+                headers=headers_a,
+                json={
+                    "customer_id": v1["id"],
+                    "tx_type": "CREDIT",
+                    "amount_paise": 50000,
+                    "client_tx_id": pv0["client_tx_id"],
+                    "confirmation_token": pv0["confirmation_token"],
+                },
+            ).status_code
+            == 201
+        )
+
+        # AMB-01, AMB-02, AMB-06, AMB-08: Identical/normalized names require disambiguation, mask phones, no token
+        res_credit = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Add 100 rupees credit to Vijay", "language": "en-IN"},
+        )
+        assert res_credit.status_code == 200
+        body = res_credit.json()
+        assert body["can_commit"] is False
+        assert body["confirmation_token"] is None
+        assert body["disambiguation_token"] is not None
+        assert body["parsed"]["matched_customer_id"] is None
+        cands = body["parsed"]["candidate_customers"]
+        assert {c["id"] for c in cands} == {v1["id"], v2["id"]}
+        assert vb["id"] not in {c["id"] for c in cands}
+        assert all("98765000" not in (c["phone"] or "") for c in cands)
+        disambig_tok = body["disambiguation_token"]
+
+        # Passive profile context (no disambiguation_token) must NOT resolve an ambiguous spoken name
+        r_passive = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={
+                "transcript": "Add 100 rupees credit to Vijay",
+                "language": "en-IN",
+                "selected_customer_id": v1["id"],
+            },
+        ).json()
+        assert r_passive["can_commit"] is False
+        assert r_passive["confirmation_token"] is None
+        assert r_passive["parsed"]["matched_customer_id"] is None
+
+        # AMB-09, AMB-10, AMB-11, AMB-12: Repayment, balance, history, and contextual ambiguity
+        r_repay_amb = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Vijay paid 100 rupees", "language": "en-IN"},
+        ).json()
+        assert r_repay_amb["can_commit"] is False
+        assert r_repay_amb["confirmation_token"] is None
+        assert r_repay_amb["parsed"]["matched_customer_id"] is None
+        assert {c["id"] for c in r_repay_amb["parsed"]["candidate_customers"]} == {v1["id"], v2["id"]}
+
+        for q_tr in ("What is Vijay balance", "Show Vijay transactions", "Add 100 rupees to him"):
+            r_q_amb = client.post(
+                "/api/r3/voice/parse",
+                headers=headers_a,
+                json={"transcript": q_tr, "language": "en-IN"},
+            ).json()
+            assert r_q_amb["can_commit"] is False
+            assert r_q_amb["confirmation_token"] is None
+            assert r_q_amb["intent"] == "CLARIFICATION_NEEDED"
+            assert r_q_amb["history_transactions"] == []
+            assert r_q_amb["current_balance_paise"] is None
+
+        # Regional-language ambiguous commands (real Hindi, Telugu, Tamil, Kannada text)
+        for reg_lang, reg_tr in (
+            ("hi-IN", "विजय के खाते में 100 रुपये जोड़ो"),
+            ("te-IN", "విజయ్ ఖాతాలో 100 రూపాయలు వేయి"),
+            ("ta-IN", "விஜய் கணக்கில் 100 ரூபாய் கடன் சேர்"),
+            ("kn-IN", "ವಿಜಯ್ ಖಾತೆಗೆ 100 ರೂಪಾಯಿ ಸಾಲ ಸೇರಿಸಿ"),
+        ):
+            r_reg = client.post(
+                "/api/r3/voice/parse",
+                headers=headers_a,
+                json={"transcript": reg_tr, "language": reg_lang},
+            ).json()
+            assert r_reg["can_commit"] is False, (reg_lang, r_reg)
+            assert r_reg["confirmation_token"] is None
+
+        # AMB-20: Foreign or invalid selected_customer_id cannot resolve ambiguity even with disambiguation_token
+        r_foreign = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={
+                "transcript": "Add 100 rupees credit to Vijay",
+                "language": "en-IN",
+                "selected_customer_id": vb["id"],
+                "disambiguation_token": disambig_tok,
+            },
+        ).json()
+        assert r_foreign["can_commit"] is False and r_foreign["confirmation_token"] is None
+
+        # AMB-14: Explicitly select and confirm FIRST candidate (v1)
+        r_sel1 = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={
+                "transcript": "Add 100 rupees credit to Vijay",
+                "language": "en-IN",
+                "selected_customer_id": v1["id"],
+                "disambiguation_token": disambig_tok,
+            },
+        ).json()
+        assert r_sel1["can_commit"] is True and r_sel1["parsed"]["matched_customer_id"] == v1["id"]
+        assert (
+            client.post(
+                "/api/r3/transactions",
+                headers=headers_a,
+                json={
+                    "customer_id": v1["id"],
+                    "tx_type": "CREDIT",
+                    "amount_paise": 10000,
+                    "client_tx_id": r_sel1["client_tx_id"],
+                    "confirmation_token": r_sel1["confirmation_token"],
+                },
+            ).status_code
+            == 201
+        )
+        assert client.get(f"/api/r3/customers/{v1['id']}", headers=headers_a).json()["customer"]["balance_paise"] == 60000
+        assert client.get(f"/api/r3/customers/{v2['id']}", headers=headers_a).json()["customer"]["balance_paise"] == 0
+
+        # AMB-15: Explicitly select and confirm SECOND candidate (v2) with real Hindi transcript
+        r_hi_amb = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "विजय के खाते में 100 रुपये जोड़ो", "language": "hi-IN"},
+        ).json()
+        r_sel2 = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={
+                "transcript": "विजय के खाते में 100 रुपये जोड़ो",
+                "language": "hi-IN",
+                "selected_customer_id": v2["id"],
+                "disambiguation_token": r_hi_amb["disambiguation_token"],
+            },
+        ).json()
+        assert r_sel2["can_commit"] is True and r_sel2["parsed"]["matched_customer_id"] == v2["id"]
+        assert (
+            client.post(
+                "/api/r3/transactions",
+                headers=headers_a,
+                json={
+                    "customer_id": v2["id"],
+                    "tx_type": "CREDIT",
+                    "amount_paise": 10000,
+                    "client_tx_id": r_sel2["client_tx_id"],
+                    "confirmation_token": r_sel2["confirmation_token"],
+                },
+            ).status_code
+            == 201
+        )
+        assert client.get(f"/api/r3/customers/{v1['id']}", headers=headers_a).json()["customer"]["balance_paise"] == 60000
+        assert client.get(f"/api/r3/customers/{v2['id']}", headers=headers_a).json()["customer"]["balance_paise"] == 10000
+
+        # AMB-18: Shop A -> Shop B -> Shop A context switch invalidates disambiguation_token
+        shop_a2 = client.post(
+            "/api/auth/shops",
+            headers=headers_a,
+            json={"shop_name": "Kirana A2", "location": "Hyderabad", "preferred_language": "en-IN"},
+        ).json()
+        sw_back = client.post(
+            "/api/auth/select-shop",
+            headers={"Authorization": headers_a["Authorization"]},
+            json={"shop_id": _shop_a},
+        ).json()
+        headers_a_new = {
+            "Authorization": f"Bearer {sw_back['access_token']}",
+            "X-Shop-Id": str(sw_back["active_shop_id"]),
+            "X-Shop-Context-Version": str(sw_back["shop_context_version"]),
+        }
+        assert shop_a2 is not None
+        r_aba = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a_new,
+            json={
+                "transcript": "Add 100 rupees credit to Vijay",
+                "language": "en-IN",
+                "selected_customer_id": v1["id"],
+                "disambiguation_token": disambig_tok,
+            },
+        ).json()
+        assert r_aba["can_commit"] is False and r_aba["confirmation_token"] is None and r_aba["parsed"]["matched_customer_id"] is None
+
+        # Fresh disambiguation_token before archiving v2
+        r_before_arch = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a_new,
+            json={"transcript": "Add 50 rupees credit to Vijay", "language": "en-IN"},
+        ).json()
+        tok_before_arch = r_before_arch["disambiguation_token"]
+
+        # AMB-07 & AMB-19: Archive v2; unique parse matches v1, but stale explicit selection of v2 FAILS CLOSED
+        assert client.post(f"/api/r3/customers/{v2['id']}/archive", headers=headers_a_new).status_code == 200
+        r_arch_sel = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a_new,
+            json={
+                "transcript": "Add 50 rupees credit to Vijay",
+                "language": "en-IN",
+                "selected_customer_id": v2["id"],
+                "disambiguation_token": tok_before_arch,
+            },
+        ).json()
+        assert r_arch_sel["can_commit"] is False
+        assert r_arch_sel["confirmation_token"] is None
+        assert r_arch_sel["parsed"]["matched_customer_id"] is None
+
+        r_uniq = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a_new,
+            json={"transcript": "Add 50 rupees credit to Vijay", "language": "en-IN"},
+        ).json()
+        assert r_uniq["can_commit"] is True and r_uniq["parsed"]["matched_customer_id"] == v1["id"]
+
+        # AMB-03: Equally ranked similar-name matches require disambiguation via Round 3 API
+        s1 = client.post("/api/r3/customers", headers=headers_a_new, json={"name": "Suresh Sharma"}).json()
+        s2 = client.post("/api/r3/customers", headers=headers_a_new, json={"name": "Suresh Verma"}).json()
+        r_sim = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a_new,
+            json={"transcript": "Add 100 rupees credit to Suresh", "language": "en-IN"},
+        ).json()
+        assert r_sim["can_commit"] is False and r_sim["confirmation_token"] is None
+        assert r_sim["parsed"]["matched_customer_id"] is None
+        assert {c["id"] for c in r_sim["parsed"]["candidate_customers"]} == {s1["id"], s2["id"]}
+        sim_tok = r_sim["disambiguation_token"]
+
+        # AMB-13: Confirmation attempted before selection -> no commit, balances unchanged
+        r_yes_before = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a_new,
+            json={"transcript": "Okay", "language": "en-IN"},
+        ).json()
+        assert r_yes_before["can_commit"] is False and r_yes_before["confirmation_token"] is None
+        assert client.get(f"/api/r3/customers/{s1['id']}", headers=headers_a_new).json()["customer"]["balance_paise"] == 0
+        assert client.get(f"/api/r3/customers/{s2['id']}", headers=headers_a_new).json()["customer"]["balance_paise"] == 0
+
+        # AMB-04: Legitimate shared phone numbers with distinct names resolve uniquely & isolate balances
+        sh1 = client.post("/api/r3/customers", headers=headers_a_new, json={"name": "Kiran", "phone": "9876540000"}).json()
+        sh2 = client.post("/api/r3/customers", headers=headers_a_new, json={"name": "Kiran Brother", "phone": "9876540000"}).json()
+        r_sh = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a_new,
+            json={"transcript": "Add 100 rupees credit to Kiran", "language": "en-IN"},
+        ).json()
+        assert r_sh["can_commit"] is True and r_sh["parsed"]["matched_customer_id"] == sh1["id"]
+        assert (
+            client.post(
+                "/api/r3/transactions",
+                headers=headers_a_new,
+                json={
+                    "customer_id": sh1["id"],
+                    "tx_type": "CREDIT",
+                    "amount_paise": 10000,
+                    "client_tx_id": r_sh["client_tx_id"],
+                    "confirmation_token": r_sh["confirmation_token"],
+                },
+            ).status_code
+            == 201
+        )
+        assert client.get(f"/api/r3/customers/{sh1['id']}", headers=headers_a_new).json()["customer"]["balance_paise"] == 10000
+        assert client.get(f"/api/r3/customers/{sh2['id']}", headers=headers_a_new).json()["customer"]["balance_paise"] == 0
+
+        # Signed disambiguation_token security checks: tampered, expired, mismatched transcript/lang, wrong user, & substitution
+        from backend.auth.config import get_auth_config
+        from backend.auth.security import decode_access_token
+        from backend.modules.r3_business.confirmation import sign_disambiguation_token
+
+        tampered_disambig = sim_tok[:-4] + "ZZZZ"
+        for bad_payload in (
+            {"transcript": "Add 100 rupees credit to Suresh", "language": "en-IN", "selected_customer_id": s1["id"], "disambiguation_token": tampered_disambig},
+            {"transcript": "Add 200 rupees credit to Suresh", "language": "en-IN", "selected_customer_id": s1["id"], "disambiguation_token": sim_tok},
+            {"transcript": "Add 100 rupees credit to Suresh", "language": "hi-IN", "selected_customer_id": s1["id"], "disambiguation_token": sim_tok},
+        ):
+            r_bad_d = client.post("/api/r3/voice/parse", headers=headers_a_new, json=bad_payload).json()
+            assert r_bad_d["can_commit"] is False and r_bad_d["confirmation_token"] is None and r_bad_d["parsed"]["matched_customer_id"] is None
+
+        auth_cfg = get_auth_config(
+            env="test",
+            auth_secret="test-auth-secret-32-chars-minimum-10",
+            otp_secret="test-otp-secret-32-chars-minimum-010",
+            refresh_secret="test-refresh-secret-32-chars-min-010",
+            allow_simulated_otp=True,
+            legacy_routes_enabled=False,
+        )
+        claims = decode_access_token(token=headers_a_new["Authorization"].split(" ", 1)[1], secret=auth_cfg.auth_secret)
+        exp_disambig = sign_disambiguation_token(
+            secret=auth_cfg.auth_secret,
+            user_id=int(claims["sub"]),
+            session_id=int(claims["sid"]),
+            shop_id=int(headers_a_new["X-Shop-Id"]),
+            shop_context_version=int(headers_a_new["X-Shop-Context-Version"]),
+            transcript="Add 100 rupees credit to Suresh",
+            language="en-IN",
+            candidate_ids=[s1["id"], s2["id"]],
+            ttl_seconds=-10,
+        )
+        r_exp_d = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a_new,
+            json={"transcript": "Add 100 rupees credit to Suresh", "language": "en-IN", "selected_customer_id": s1["id"], "disambiguation_token": exp_disambig},
+        ).json()
+        assert r_exp_d["can_commit"] is False and r_exp_d["confirmation_token"] is None
+
+        # Disambiguation token cannot substitute for financial confirmation_token
+        r_sub = client.post(
+            "/api/r3/transactions",
+            headers=headers_a_new,
+            json={
+                "customer_id": s1["id"],
+                "tx_type": "CREDIT",
+                "amount_paise": 10000,
+                "client_tx_id": "tx-sub-disambig",
+                "confirmation_token": sim_tok,
+            },
+        )
+        assert r_sub.status_code == 400
+
+        # Inclusive expiry boundary (now_ts == exp) must reject disambiguation_token
+        from backend.modules.r3_business.confirmation import ConfirmationTokenError, verify_disambiguation_token
+
+        exact_exp_tok = sign_disambiguation_token(
+            secret=auth_cfg.auth_secret,
+            user_id=int(claims["sub"]),
+            session_id=int(claims["sid"]),
+            shop_id=int(headers_a_new["X-Shop-Id"]),
+            shop_context_version=int(headers_a_new["X-Shop-Context-Version"]),
+            transcript="Add 100 rupees credit to Suresh",
+            language="en-IN",
+            candidate_ids=[s1["id"], s2["id"]],
+            ttl_seconds=60,
+            now_ts=1_700_000_000,
+        )
+        try:
+            verify_disambiguation_token(
+                secret=auth_cfg.auth_secret,
+                token=exact_exp_tok,
+                expected_user_id=int(claims["sub"]),
+                expected_session_id=int(claims["sid"]),
+                expected_shop_id=int(headers_a_new["X-Shop-Id"]),
+                expected_shop_context_version=int(headers_a_new["X-Shop-Context-Version"]),
+                expected_transcript="Add 100 rupees credit to Suresh",
+                expected_language="en-IN",
+                expected_selected_customer_id=s1["id"],
+                now_ts=1_700_000_060,
+            )
+            raise AssertionError("Expected inclusive expiry rejection at now_ts == exp")
+        except ConfirmationTokenError:
+            pass
+
+        # Explicit query with tampered disambiguation_token cannot bypass validation
+        r_q_tamper = client.post(
+            "/api/r3/voice/parse",
+            headers=headers_a_new,
+            json={
+                "transcript": "What is Suresh balance",
+                "language": "en-IN",
+                "selected_customer_id": s1["id"],
+                "disambiguation_token": tampered_disambig,
+            },
+        ).json()
+        assert r_q_tamper["can_commit"] is False and r_q_tamper["intent"] == "CLARIFICATION_NEEDED"

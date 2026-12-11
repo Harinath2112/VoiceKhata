@@ -10,12 +10,14 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.db.models import (
     AuditEvent,
+    AuthRateLimitEvent,
+    AuthRefreshInflight,
     AuthSession,
     EmployeeInvitation,
     OtpChallenge,
@@ -79,37 +81,102 @@ class AuthService:
         self.session_factory = session_factory
         self.otp_provider = otp_provider
         self._now = now_fn
-        self._ip_requests: dict[str, deque[float]] = defaultdict(deque)
-        self._phone_requests: dict[str, deque[float]] = defaultdict(deque)
+        self._worker_id = uuid.uuid4().hex[:16]
         self._refresh_lock = threading.Lock()
         self._inflight_refreshes: set[str] = set()
 
-    def _check_and_record_rate_limit(self, *, phone: str, client_ip: str) -> None:
-        now = time.monotonic()
-        window = self.config.otp_rate_limit_window_seconds
+    def _begin_auth_write_tx(
+        self, session: Session, lock_key: str | tuple[str, ...] = ""
+    ) -> None:
+        dialect_name = session.get_bind().dialect.name
+        if dialect_name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        elif dialect_name == "postgresql" and lock_key:
+            keys = sorted(lock_key) if isinstance(lock_key, tuple) else [lock_key]
+            for k in keys:
+                if k:
+                    session.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                        {"k": k},
+                    )
 
-        ip_q = self._ip_requests[client_ip]
-        while ip_q and now - ip_q[0] > window:
-            ip_q.popleft()
-        if len(ip_q) >= self.config.otp_rate_limit_ip_count:
+    def _record_rate_limit_event(
+        self,
+        session: Session,
+        *,
+        phone: str,
+        client_ip: str,
+        event_kind: str,
+        now: datetime,
+    ) -> None:
+        session.add_all(
+            [
+                AuthRateLimitEvent(
+                    scope_type="IP",
+                    scope_key=client_ip,
+                    event_kind=event_kind,
+                    created_at=now,
+                ),
+                AuthRateLimitEvent(
+                    scope_type="PHONE",
+                    scope_key=phone,
+                    event_kind=event_kind,
+                    created_at=now,
+                ),
+            ]
+        )
+
+    def _check_otp_quotas(self, session: Session, *, phone: str, client_ip: str) -> None:
+        now = self._now()
+        cutoff = now - timedelta(seconds=self.config.otp_rate_limit_window_seconds)
+        session.execute(
+            delete(AuthRateLimitEvent).where(AuthRateLimitEvent.created_at < cutoff)
+        )
+
+        ip_total_cnt = session.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "IP",
+                AuthRateLimitEvent.scope_key == client_ip,
+                AuthRateLimitEvent.created_at >= cutoff,
+            )
+        ) or 0
+        if ip_total_cnt >= self.config.otp_rate_limit_ip_count * 2:
             raise AuthServiceError(
                 "Too many OTP requests from this network. Please try again later.",
                 status_code=429,
             )
 
-        ph_q = self._phone_requests[phone]
-        while ph_q and now - ph_q[0] > window:
-            ph_q.popleft()
-        if len(ph_q) >= self.config.otp_rate_limit_phone_count:
+        ip_issued_cnt = session.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "IP",
+                AuthRateLimitEvent.scope_key == client_ip,
+                AuthRateLimitEvent.event_kind == "OTP_ISSUED",
+                AuthRateLimitEvent.created_at >= cutoff,
+            )
+        ) or 0
+        if ip_issued_cnt >= self.config.otp_rate_limit_ip_count:
+            raise AuthServiceError(
+                "Too many OTP requests from this network. Please try again later.",
+                status_code=429,
+            )
+
+        ph_issued_cnt = session.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "PHONE",
+                AuthRateLimitEvent.scope_key == phone,
+                AuthRateLimitEvent.event_kind == "OTP_ISSUED",
+                AuthRateLimitEvent.created_at >= cutoff,
+            )
+        ) or 0
+        if ph_issued_cnt >= self.config.otp_rate_limit_phone_count:
             raise AuthServiceError(
                 "Too many OTP requests for this mobile number. Please wait before retrying.",
                 status_code=429,
             )
 
-        ip_q.append(now)
-        ph_q.append(now)
-
-    def _enforce_resend_cooldown(self, session: Session, *, phone: str, purpose: str) -> None:
+    def _enforce_resend_cooldown(
+        self, session: Session, *, phone: str, purpose: str, client_ip: str = "127.0.0.1"
+    ) -> None:
         latest = session.scalar(
             select(OtpChallenge)
             .where(OtpChallenge.phone == phone, OtpChallenge.purpose == purpose)
@@ -117,8 +184,17 @@ class AuthService:
             .limit(1)
         )
         if latest is not None and latest.used_at is None:
-            age = (self._now() - _ensure_utc(latest.created_at)).total_seconds()
+            now = self._now()
+            age = (now - _ensure_utc(latest.created_at)).total_seconds()
             if age < self.config.otp_resend_cooldown_seconds:
+                self._record_rate_limit_event(
+                    session,
+                    phone=phone,
+                    client_ip=client_ip,
+                    event_kind="OTP_COOLDOWN_REJECTED",
+                    now=now,
+                )
+                session.commit()
                 wait_s = int(self.config.otp_resend_cooldown_seconds - age) + 1
                 raise AuthServiceError(
                     f"Please wait {wait_s} seconds before requesting a new OTP.",
@@ -245,17 +321,28 @@ class AuthService:
     def request_registration_otp(
         self, payload: RegisterRequestOtpIn, *, client_ip: str = "127.0.0.1"
     ) -> OtpRequestOut:
-        self._check_and_record_rate_limit(phone=payload.phone, client_ip=client_ip)
         session = self.session_factory()
         try:
+            self._begin_auth_write_tx(session, (f"ip:{client_ip}", f"phone:{payload.phone}"))
+            self._check_otp_quotas(session, phone=payload.phone, client_ip=client_ip)
             existing_user = session.scalar(select(User).where(User.phone == payload.phone))
             if existing_user is not None:
+                self._record_rate_limit_event(
+                    session,
+                    phone=payload.phone,
+                    client_ip=client_ip,
+                    event_kind="OTP_COOLDOWN_REJECTED",
+                    now=self._now(),
+                )
+                session.commit()
                 raise AuthServiceError(
                     "An account with this mobile number already exists. Please log in instead.",
                     status_code=409,
                 )
 
-            self._enforce_resend_cooldown(session, phone=payload.phone, purpose="REGISTER")
+            self._enforce_resend_cooldown(
+                session, phone=payload.phone, purpose="REGISTER", client_ip=client_ip
+            )
             self._invalidate_previous_challenges(session, phone=payload.phone, purpose="REGISTER")
 
             otp = generate_otp_code()
@@ -274,6 +361,13 @@ class AuthService:
                 }
             )
             now = self._now()
+            self._record_rate_limit_event(
+                session,
+                phone=payload.phone,
+                client_ip=client_ip,
+                event_kind="OTP_ISSUED",
+                now=now,
+            )
             challenge = OtpChallenge(
                 phone=payload.phone,
                 otp_digest=digest,
@@ -285,14 +379,15 @@ class AuthService:
             )
             session.add(challenge)
             session.flush()
-
-            delivery = self.otp_provider.send_otp(
-                phone=payload.phone, otp=otp, purpose="REGISTER"
-            )
+            challenge_id = challenge.id
             session.commit()
 
+            delivery = self._deliver_otp_safely(
+                phone=payload.phone, otp=otp, purpose="REGISTER"
+            )
+
             return OtpRequestOut(
-                challenge_id=challenge.id,
+                challenge_id=challenge_id,
                 masked_phone=mask_indian_mobile(payload.phone),
                 expires_in_seconds=self.config.otp_ttl_seconds,
                 resend_cooldown_seconds=self.config.otp_resend_cooldown_seconds,
@@ -471,12 +566,22 @@ class AuthService:
     def request_login_otp(
         self, payload: LoginRequestOtpIn, *, client_ip: str = "127.0.0.1"
     ) -> OtpRequestOut:
-        self._check_and_record_rate_limit(phone=payload.phone, client_ip=client_ip)
         session = self.session_factory()
         try:
+            self._begin_auth_write_tx(session, (f"ip:{client_ip}", f"phone:{payload.phone}"))
+            self._check_otp_quotas(session, phone=payload.phone, client_ip=client_ip)
+            now = self._now()
             user = session.scalar(select(User).where(User.phone == payload.phone))
             # Prevent public account enumeration: return uniform shape if user doesn't exist
             if user is None or user.status != "ACTIVE":
+                self._record_rate_limit_event(
+                    session,
+                    phone=payload.phone,
+                    client_ip=client_ip,
+                    event_kind="OTP_ISSUED",
+                    now=now,
+                )
+                session.commit()
                 return OtpRequestOut(
                     challenge_id=0,
                     masked_phone=mask_indian_mobile(payload.phone),
@@ -487,7 +592,9 @@ class AuthService:
                     dev_otp=None,
                 )
 
-            self._enforce_resend_cooldown(session, phone=payload.phone, purpose="LOGIN")
+            self._enforce_resend_cooldown(
+                session, phone=payload.phone, purpose="LOGIN", client_ip=client_ip
+            )
             self._invalidate_previous_challenges(session, phone=payload.phone, purpose="LOGIN")
 
             otp = generate_otp_code()
@@ -497,7 +604,13 @@ class AuthService:
                 purpose="LOGIN",
                 otp=otp,
             )
-            now = self._now()
+            self._record_rate_limit_event(
+                session,
+                phone=payload.phone,
+                client_ip=client_ip,
+                event_kind="OTP_ISSUED",
+                now=now,
+            )
             challenge = OtpChallenge(
                 phone=payload.phone,
                 otp_digest=digest,
@@ -508,12 +621,13 @@ class AuthService:
             )
             session.add(challenge)
             session.flush()
-
-            delivery = self.otp_provider.send_otp(phone=payload.phone, otp=otp, purpose="LOGIN")
+            challenge_id = challenge.id
             session.commit()
 
+            delivery = self._deliver_otp_safely(phone=payload.phone, otp=otp, purpose="LOGIN")
+
             return OtpRequestOut(
-                challenge_id=challenge.id,
+                challenge_id=challenge_id,
                 masked_phone=mask_indian_mobile(payload.phone),
                 expires_in_seconds=self.config.otp_ttl_seconds,
                 resend_cooldown_seconds=self.config.otp_resend_cooldown_seconds,
@@ -568,10 +682,11 @@ class AuthService:
     def request_join_otp(
         self, payload: JoinRequestOtpIn, *, client_ip: str = "127.0.0.1"
     ) -> OtpRequestOut:
-        self._check_and_record_rate_limit(phone=payload.phone, client_ip=client_ip)
         now = self._now()
         session = self.session_factory()
         try:
+            self._begin_auth_write_tx(session, (f"ip:{client_ip}", f"phone:{payload.phone}"))
+            self._check_otp_quotas(session, phone=payload.phone, client_ip=client_ip)
             pending_inv = session.scalar(
                 select(EmployeeInvitation)
                 .where(
@@ -583,12 +698,22 @@ class AuthService:
                 .limit(1)
             )
             if pending_inv is None:
+                self._record_rate_limit_event(
+                    session,
+                    phone=payload.phone,
+                    client_ip=client_ip,
+                    event_kind="OTP_COOLDOWN_REJECTED",
+                    now=now,
+                )
+                session.commit()
                 raise AuthServiceError(
                     "No active shop invitation found for this mobile number.",
                     status_code=404,
                 )
 
-            self._enforce_resend_cooldown(session, phone=payload.phone, purpose="JOIN_INVITE")
+            self._enforce_resend_cooldown(
+                session, phone=payload.phone, purpose="JOIN_INVITE", client_ip=client_ip
+            )
             self._invalidate_previous_challenges(session, phone=payload.phone, purpose="JOIN_INVITE")
 
             otp = generate_otp_code()
@@ -597,6 +722,13 @@ class AuthService:
                 phone=payload.phone,
                 purpose="JOIN_INVITE",
                 otp=otp,
+            )
+            self._record_rate_limit_event(
+                session,
+                phone=payload.phone,
+                client_ip=client_ip,
+                event_kind="OTP_ISSUED",
+                now=now,
             )
             challenge = OtpChallenge(
                 phone=payload.phone,
@@ -609,14 +741,15 @@ class AuthService:
             )
             session.add(challenge)
             session.flush()
-
-            delivery = self.otp_provider.send_otp(
-                phone=payload.phone, otp=otp, purpose="JOIN_INVITE"
-            )
+            challenge_id = challenge.id
             session.commit()
 
+            delivery = self._deliver_otp_safely(
+                phone=payload.phone, otp=otp, purpose="JOIN_INVITE"
+            )
+
             return OtpRequestOut(
-                challenge_id=challenge.id,
+                challenge_id=challenge_id,
                 masked_phone=mask_indian_mobile(payload.phone),
                 expires_in_seconds=self.config.otp_ttl_seconds,
                 resend_cooldown_seconds=self.config.otp_resend_cooldown_seconds,
@@ -706,11 +839,89 @@ class AuthService:
         finally:
             session.close()
 
+    def _deliver_otp_safely(self, *, phone: str, otp: str, purpose: str):
+        try:
+            delivery = self.otp_provider.send_otp(phone=phone, otp=otp, purpose=purpose)
+        except Exception as exc:
+            raise AuthServiceError(
+                "Unable to deliver OTP right now. Please try again shortly.",
+                status_code=503,
+            ) from exc
+        if not getattr(delivery, "delivered", False):
+            raise AuthServiceError(
+                "Unable to confirm OTP delivery right now. Please try again shortly.",
+                status_code=503,
+            )
+        return delivery
+
+    def _acquire_refresh_inflight(self, digest: str, now: datetime) -> str:
+        lease_owner = f"{self._worker_id}:{uuid.uuid4().hex[:8]}"
+        lock_sess = self.session_factory()
+        try:
+            existing_ro = lock_sess.get(AuthRefreshInflight, digest)
+            if existing_ro is not None and _ensure_utc(existing_ro.expires_at) > now:
+                raise AuthServiceError(
+                    "Concurrent session refresh rejected.",
+                    status_code=409,
+                    clear_cookie=False,
+                )
+            self._begin_auth_write_tx(lock_sess, f"refresh:{digest}")
+            lock_sess.execute(
+                delete(AuthRefreshInflight)
+                .where(AuthRefreshInflight.expires_at <= now)
+                .execution_options(synchronize_session=False)
+            )
+            lock_sess.expunge_all()
+            existing = lock_sess.get(AuthRefreshInflight, digest)
+            if existing is not None:
+                lock_sess.rollback()
+                raise AuthServiceError(
+                    "Concurrent session refresh rejected.",
+                    status_code=409,
+                    clear_cookie=False,
+                )
+            lock_sess.add(
+                AuthRefreshInflight(
+                    token_digest=digest,
+                    worker_id=lease_owner,
+                    expires_at=now + timedelta(seconds=15),
+                )
+            )
+            lock_sess.commit()
+            return lease_owner
+        except IntegrityError as exc:
+            lock_sess.rollback()
+            raise AuthServiceError(
+                "Concurrent session refresh rejected.",
+                status_code=409,
+                clear_cookie=False,
+            ) from exc
+        finally:
+            lock_sess.close()
+
+    def _release_refresh_inflight(self, digest: str, lease_owner: str) -> None:
+        lock_sess = self.session_factory()
+        try:
+            self._begin_auth_write_tx(lock_sess, f"refresh:{digest}")
+            lock_sess.execute(
+                delete(AuthRefreshInflight).where(
+                    AuthRefreshInflight.token_digest == digest,
+                    AuthRefreshInflight.worker_id == lease_owner,
+                )
+            )
+            lock_sess.commit()
+        except Exception:
+            lock_sess.rollback()
+        finally:
+            lock_sess.close()
+
     def refresh_session(self, raw_refresh_token: str) -> tuple[AuthSessionOut, str]:
         if not raw_refresh_token:
             raise AuthServiceError("Missing refresh session.", status_code=401)
 
         digest = compute_token_digest(secret=self.config.refresh_secret, token=raw_refresh_token)
+        now = self._now()
+        lease_owner = ""
         with self._refresh_lock:
             if digest in self._inflight_refreshes:
                 raise AuthServiceError(
@@ -718,13 +929,24 @@ class AuthService:
                     status_code=409,
                     clear_cookie=False,
                 )
+            lease_owner = self._acquire_refresh_inflight(digest, now)
             self._inflight_refreshes.add(digest)
-        now = self._now()
         session = self.session_factory()
         try:
-            auth_sess = session.scalar(
-                select(AuthSession).where(AuthSession.refresh_token_digest == digest)
-            )
+            dialect_name = session.get_bind().dialect.name
+            if dialect_name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            stmt = select(AuthSession).where(AuthSession.refresh_token_digest == digest)
+            if dialect_name == "postgresql":
+                stmt = stmt.with_for_update()
+            inflight = session.get(AuthRefreshInflight, digest)
+            if inflight is None or inflight.worker_id != lease_owner:
+                raise AuthServiceError(
+                    "Concurrent session refresh rejected.",
+                    status_code=409,
+                    clear_cookie=False,
+                )
+            auth_sess = session.scalar(stmt)
             if auth_sess is None:
                 raise AuthServiceError("Invalid refresh session.", status_code=401, clear_cookie=True)
 
@@ -804,6 +1026,8 @@ class AuthService:
             raise
         finally:
             session.close()
+            if lease_owner:
+                self._release_refresh_inflight(digest, lease_owner)
             with self._refresh_lock:
                 self._inflight_refreshes.discard(digest)
 

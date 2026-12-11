@@ -18,7 +18,15 @@ from difflib import SequenceMatcher
 from decimal import Decimal
 from typing import TYPE_CHECKING, Iterable, Optional
 
-from .models import TransactionType, VoiceIntent, format_inr, normalize_name, paise_to_rupees_str, rupees_to_paise
+from .models import (
+    MAX_TRANSACTION_PAISE,
+    TransactionType,
+    VoiceIntent,
+    format_inr,
+    normalize_name,
+    paise_to_rupees_str,
+    rupees_to_paise,
+)
 from .schemas import CandidateCustomer, ParsedDraft, VoiceParseResponse
 
 if TYPE_CHECKING:
@@ -409,6 +417,7 @@ _NUMBER_WORDS: dict[str, int] = {
     "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
     "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
     "hundred": 100, "thousand": 1000, "lakh": 100000, "lakhs": 100000, "lac": 100000,
+    "crore": 10000000, "crores": 10000000, "karod": 10000000, "koti": 10000000,
     # Hindi common spoken numbers
     "ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5, "panch": 5,
     "das": 10, "bees": 20, "pachas": 50, "sau": 100, "hazaar": 1000, "hazar": 1000,
@@ -574,6 +583,10 @@ _AMOUNT_MULTIPLIERS: dict[str, int] = {
     "lakh": 100000,
     "lakhs": 100000,
     "lac": 100000,
+    "crore": 10000000,
+    "crores": 10000000,
+    "karod": 10000000,
+    "koti": 10000000,
 }
 
 
@@ -587,27 +600,37 @@ def _extract_amount_paise(normalized: str) -> tuple[Optional[int], bool, str]:
     if matches:
         valid_paise: list[int] = []
         for m in matches:
-            p = rupees_to_paise(Decimal(m.group(1)))
+            try:
+                p = rupees_to_paise(m.group(1))
+            except ValueError:
+                return None, False, normalized
+            if p > MAX_TRANSACTION_PAISE:
+                return None, False, normalized
             if p > 0:
                 valid_paise.append(p)
         if len(valid_paise) > 1:
             return None, True, normalized
         match = matches[0]
-        base_dec = Decimal(match.group(1))
+        base_str = match.group(1)
         end_pos = match.end()
         tail = normalized[end_pos:].lstrip()
         first_word = tail.split(" ", 1)[0].lower() if tail else ""
-        if first_word in _AMOUNT_MULTIPLIERS:
-            mult = _AMOUNT_MULTIPLIERS[first_word]
-            paise = rupees_to_paise(base_dec * Decimal(mult))
-            # Strip both the number and the multiplier word
-            mult_offset = normalized.find(first_word, end_pos) + len(first_word)
-            cleaned = (normalized[: match.start()] + " " + normalized[mult_offset:]).strip()
-        else:
-            paise = rupees_to_paise(base_dec)
-            cleaned = (normalized[: match.start()] + " " + normalized[end_pos:]).strip()
+        try:
+            base_dec = Decimal(base_str)
+            if first_word in _AMOUNT_MULTIPLIERS:
+                mult = _AMOUNT_MULTIPLIERS[first_word]
+                paise = rupees_to_paise(base_dec * Decimal(mult))
+                mult_offset = normalized.find(first_word, end_pos) + len(first_word)
+                cleaned = (normalized[: match.start()] + " " + normalized[mult_offset:]).strip()
+            else:
+                paise = rupees_to_paise(base_dec)
+                cleaned = (normalized[: match.start()] + " " + normalized[end_pos:]).strip()
+        except ValueError:
+            return None, False, normalized
+        if paise <= 0 or paise > MAX_TRANSACTION_PAISE:
+            return None, False, normalized
         cleaned = " ".join(cleaned.split())
-        return (paise if paise > 0 else None), False, cleaned
+        return paise, False, cleaned
 
     # Fallback: spoken number words when no numeric digits are present
     tokens = normalized.lower().split()
@@ -615,14 +638,19 @@ def _extract_amount_paise(normalized: str) -> tuple[Optional[int], bool, str]:
     current = 0
     matched_indices: set[int] = set()
 
+    max_rupees = MAX_TRANSACTION_PAISE // 100
     for idx, tok in enumerate(tokens):
         if tok in _NUMBER_WORDS:
             val = _NUMBER_WORDS[tok]
             matched_indices.add(idx)
             if val >= 100:
                 current = (current or 1) * val
+                if current > max_rupees:
+                    return None, False, normalized
                 if val >= 1000:
                     total += current
+                    if total > max_rupees:
+                        return None, False, normalized
                     current = 0
             else:
                 current += val
@@ -631,8 +659,11 @@ def _extract_amount_paise(normalized: str) -> tuple[Optional[int], bool, str]:
 
     total += current
     if total > 0:
+        paise = total * 100
+        if paise > MAX_TRANSACTION_PAISE:
+            return None, False, normalized
         remaining = " ".join(t for i, t in enumerate(tokens) if i not in matched_indices)
-        return total * 100, False, remaining
+        return paise, False, remaining
 
     return None, False, normalized
 
@@ -699,6 +730,21 @@ def _classify_intent(
             VoiceIntent.UNKNOWN,
             "multiple_amounts",
         )
+
+    if any(
+        p in lower
+        for p in (
+            "what if ",
+            "suppose ",
+            "if i ",
+            "for example ",
+            "he said ",
+            "she said ",
+            "they said ",
+            "someone said ",
+        )
+    ):
+        return VoiceIntent.UNKNOWN, "hypothetical_or_quoted"
 
     if amount_paise is None and any(p in lower for p in _CREATE_CUSTOMER_PHRASES):
         return VoiceIntent.CREATE_CUSTOMER, None
@@ -1070,13 +1116,20 @@ def parse_voice_transcript(
     normalized, script_hint = _normalize_transcript(transcript)
     all_tokens = normalized.lower().split()
     detected_lang = _detect_language(all_tokens, language, script_hint)
-    response_lang = language if language in {"hi-IN", "te-IN"} else detected_lang
+    response_lang = (
+        language
+        if language in {"en-IN", "hi-IN", "te-IN", "ta-IN", "kn-IN"}
+        else detected_lang
+    )
 
     extracted_phone, text_no_phone = _extract_phone(normalized)
     amount_paise, has_multiple_amounts, text_no_amount = _extract_amount_paise(text_no_phone)
     intent, conflict_reason = _classify_intent(
         normalized, all_tokens, amount_paise, has_multiple_amounts
     )
+    if '"' in transcript and intent in {VoiceIntent.CREDIT, VoiceIntent.PAYMENT, VoiceIntent.DELETE_CUSTOMER}:
+        intent = VoiceIntent.UNKNOWN
+        conflict_reason = "hypothetical_or_quoted"
 
     note = ""
     if intent in {VoiceIntent.CREDIT, VoiceIntent.PAYMENT}:
@@ -1182,6 +1235,10 @@ def parse_voice_transcript(
     elif conflict_reason == "ambiguous_i_paid":
         warnings.append(
             "Unclear direction ('I paid ...'). Choose Credit if adding udhaar, or Payment if customer paid you."
+        )
+    elif conflict_reason == "hypothetical_or_quoted":
+        warnings.append(
+            "Hypothetical or quoted command detected. Please speak a direct transaction command."
         )
     elif intent in {VoiceIntent.CREDIT, VoiceIntent.PAYMENT}:
         if amount_paise is None:

@@ -134,6 +134,20 @@ export function R3VoiceTab({
   });
 
   const setLanguage = (next: R3Language) => {
+    langRef.current = next;
+    micEpochRef.current += 1;
+    parseEpochRef.current += 1;
+    micRef.current?.abort();
+    micRef.current = null;
+    parseAbortRef.current?.abort();
+    parseAbortRef.current = null;
+    stopSpeaking();
+    confirmLifecycleRef.current?.reset();
+    confirmLockRef.current = false;
+    setSpeaking(false);
+    setListening(false);
+    setSpokenNotice(null);
+    setConfirmSnapshot(null);
     setLanguageState(next);
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
@@ -169,6 +183,8 @@ export function R3VoiceTab({
   const micEpochRef = useRef<number>(0);
   const shopIdRef = useRef<number>(shopId);
   shopIdRef.current = shopId;
+  const langRef = useRef<R3Language>(language);
+  langRef.current = language;
   const prevShopIdRef = useRef<number>(shopId);
   const unmountedRef = useRef<boolean>(false);
   const parseAbortRef = useRef<AbortController | null>(null);
@@ -260,7 +276,7 @@ export function R3VoiceTab({
     speakText(clean, lang, {
       authToken: accessToken,
       onDiagnostic: (diag) => {
-        if (unmountedRef.current || shopIdRef.current !== startShopId) return;
+        if (unmountedRef.current || shopIdRef.current !== startShopId || langRef.current !== lang) return;
         if (diag.status === 'no_compatible_voice' || diag.status === 'unsupported') {
           setSpokenNotice(t('voice.spokenUnavailable'));
         }
@@ -269,6 +285,7 @@ export function R3VoiceTab({
         if (
           unmountedRef.current ||
           shopIdRef.current !== startShopId ||
+          langRef.current !== lang ||
           micEpochRef.current !== startEpoch
         ) {
           return;
@@ -371,7 +388,12 @@ export function R3VoiceTab({
     };
   }, []);
 
-  const runParse = async (text: string, fromVoice = false) => {
+  const runParse = async (
+    text: string,
+    fromVoice = false,
+    explicitCustomerId?: number,
+    disambiguationToken?: string,
+  ) => {
     const clean = text.trim();
     if (!clean || cancelling || invalidationRef.current.isCancelling()) return;
 
@@ -403,7 +425,8 @@ export function R3VoiceTab({
         {
           transcript: clean,
           language: interactionLang,
-          selected_customer_id: selectedCustomerContext?.id,
+          selected_customer_id: explicitCustomerId ?? selectedCustomerContext?.id,
+          disambiguation_token: disambiguationToken ?? null,
           context_token: contextToken,
         },
         controller.signal,
@@ -413,6 +436,7 @@ export function R3VoiceTab({
         controller.signal.aborted ||
         unmountedRef.current ||
         parseEpochRef.current !== startParseEpoch ||
+        langRef.current !== interactionLang ||
         res.shop_id !== shopId ||
         res.shop_context_version !== shopContextVersion
       ) {
@@ -993,8 +1017,14 @@ export function R3VoiceTab({
 
                   {!result.can_commit &&
                     Array.isArray((result.parsed as { candidate_customers?: unknown }).candidate_customers) &&
-                    ((result.parsed as { candidate_customers: Array<{ id: number; name: string }> })
-                      .candidate_customers.length > 1) && (
+                    ((result.parsed as {
+                      candidate_customers: Array<{
+                        id: number;
+                        name: string;
+                        phone?: string;
+                        balance_display?: string;
+                      }>;
+                    }).candidate_customers.length > 1) && (
                       <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4">
                         <div className="text-xs font-semibold text-sky-950">
                           {t('voice.selectCustomerPrompt')}
@@ -1002,7 +1032,12 @@ export function R3VoiceTab({
                         <div className="mt-2 flex flex-wrap gap-2">
                           {(
                             result.parsed as {
-                              candidate_customers: Array<{ id: number; name: string }>;
+                              candidate_customers: Array<{
+                                id: number;
+                                name: string;
+                                phone?: string;
+                                balance_display?: string;
+                              }>;
                             }
                           ).candidate_customers.map((cand) => (
                             <Button
@@ -1011,19 +1046,37 @@ export function R3VoiceTab({
                               size="sm"
                               variant="outline"
                               onClick={() => {
-                                const rawName = String(
-                                  (result.parsed as { customer_name?: string }).customer_name ?? '',
-                                ).trim();
-                                const updated = rawName
-                                  ? result.transcript.replace(new RegExp(rawName, 'i'), cand.name)
-                                  : `${cand.name} ${result.transcript}`;
-                                setTranscript(updated);
-                                void runParse(updated);
+                                void runParse(
+                                  result.transcript,
+                                  false,
+                                  cand.id,
+                                  result.disambiguation_token ?? undefined,
+                                );
                               }}
                             >
-                              {cand.name}
+                              <span>{cand.name}</span>
+                              {cand.phone ? (
+                                <span className="ml-1.5 text-[11px] opacity-75">{cand.phone}</span>
+                              ) : null}
+                              {cand.balance_display ? (
+                                <span className="ml-1.5 text-[11px] font-semibold">
+                                  ({cand.balance_display})
+                                </span>
+                              ) : null}
                             </Button>
                           ))}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              setResult(null);
+                              setUiState('Ready');
+                              setError(null);
+                            }}
+                          >
+                            {t('common.cancel')}
+                          </Button>
                         </div>
                       </div>
                     )}

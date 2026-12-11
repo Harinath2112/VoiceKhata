@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from sqlalchemy import and_, desc, func, or_, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from backend.auth.dependencies import ShopContext
@@ -23,6 +24,7 @@ from backend.db.models import (
     User,
     utc_now,
 )
+from backend.models import ensure_js_safe_aggregate
 from backend.modules.r3_reminders.config import get_messaging_provider_config
 from backend.modules.r3_reminders.eligibility import mask_phone_display
 
@@ -198,7 +200,7 @@ class R3ReportsService:
         if win.prev_end_utc_exclusive == win.start_utc:
             p_closing = cur_opening
         else:
-            aggs_prev = fetch_customer_aggregates(
+            aggs_prev = self._safe_fetch_aggs(
                 session,
                 shop_id=shop.id,
                 start_utc=win.prev_start_utc,
@@ -257,7 +259,7 @@ class R3ReportsService:
                 end_date=end_date,
                 granularity=granularity,
             )
-            aggs = fetch_customer_aggregates(
+            aggs = self._safe_fetch_aggs(
                 session,
                 shop_id=shop.id,
                 start_utc=win.start_utc,
@@ -293,6 +295,25 @@ class R3ReportsService:
                 cur_closing=close_b,
                 cur_opening=open_b,
             )
+            try:
+                for val, lbl in (
+                    (cur_out, "Current outstanding"),
+                    (open_b, "Opening balance"),
+                    (close_b, "Closing balance"),
+                    (gc, "Gross credit"),
+                    (gp, "Gross repayments"),
+                    (net_c, "Net credit"),
+                    (net_p, "Net repayments"),
+                    (net_m, "Net movement"),
+                ):
+                    ensure_js_safe_aggregate(val, lbl)
+                for m in comp.metrics:
+                    ensure_js_safe_aggregate(m.current_paise, f"Comparison current {m.metric}")
+                    ensure_js_safe_aggregate(m.previous_paise, f"Comparison previous {m.metric}")
+                    ensure_js_safe_aggregate(m.diff_paise, f"Comparison diff {m.metric}")
+            except ValueError as exc:
+                raise R3ReportError(str(exc), status_code=422) from exc
+
             return ReportsOverviewOut(
                 metadata=self._metadata("overview", shop, win),
                 metrics=OverviewMetricsOut(
@@ -352,7 +373,7 @@ class R3ReportsService:
                 end_date=end_date,
                 granularity=granularity,
             )
-            aggs = fetch_customer_aggregates(
+            aggs = self._safe_fetch_aggs(
                 session,
                 shop_id=shop.id,
                 start_utc=win.start_utc,
@@ -360,19 +381,61 @@ class R3ReportsService:
                 snapshot_as_of_utc=win.snapshot_as_of_utc,
             )
             opening_b = sum(a.opening_balance_paise for a in aggs)
-            raw_buckets = build_trend_buckets(
-                session, shop_id=shop.id, window=win, opening_balance_paise=opening_b
-            )
+            try:
+                ensure_js_safe_aggregate(opening_b, "Trends opening balance")
+                raw_buckets = build_trend_buckets(
+                    session, shop_id=shop.id, window=win, opening_balance_paise=opening_b
+                )
+                buckets = [TrendBucketOut(**b) for b in raw_buckets]
+                for b in buckets:
+                    for val, lbl in (
+                        (b.gross_credit_paise, "Trend gross credit"),
+                        (b.gross_repayments_paise, "Trend gross repayments"),
+                        (b.credit_reversals_paise, "Trend credit reversals"),
+                        (b.payment_reversals_paise, "Trend payment reversals"),
+                        (b.net_credit_paise, "Trend net credit"),
+                        (b.net_repayments_paise, "Trend net repayments"),
+                        (b.net_movement_paise, "Trend net movement"),
+                        (b.closing_balance_paise, "Trend closing balance"),
+                    ):
+                        ensure_js_safe_aggregate(val, lbl)
+            except ValueError as exc:
+                raise R3ReportError(str(exc), status_code=422) from exc
             return ReportsTrendsOut(
                 metadata=self._metadata("trends", shop, win),
-                buckets=[TrendBucketOut(**b) for b in raw_buckets],
+                buckets=buckets,
             )
         finally:
             session.close()
 
+    def _safe_fetch_aggs(self, session: Session, **kwargs) -> list[CustomerAggregateRow]:
+        try:
+            return fetch_customer_aggregates(session, **kwargs)
+        except OperationalError as exc:
+            if "overflow" in str(exc).lower():
+                raise R3ReportError(
+                    "Aggregate total exceeds exact database/JavaScript integer range.",
+                    status_code=422,
+                ) from exc
+            raise
+
     def _to_customer_item(
         self, a: CustomerAggregateRow, snapshot_as_of_utc: datetime
     ) -> CustomerReportItemOut:
+        try:
+            for val, lbl in (
+                (a.opening_balance_paise, "Customer opening balance"),
+                (a.gross_credit_paise, "Customer gross credit"),
+                (a.gross_repayments_paise, "Customer gross repayments"),
+                (a.credit_reversals_paise, "Customer credit reversals"),
+                (a.payment_reversals_paise, "Customer payment reversals"),
+                (a.net_movement_paise, "Customer net movement"),
+                (a.closing_balance_paise, "Customer closing balance"),
+                (a.current_outstanding_paise, "Customer current outstanding"),
+            ):
+                ensure_js_safe_aggregate(val, lbl)
+        except ValueError as exc:
+            raise R3ReportError(str(exc), status_code=422) from exc
         days_tx, bucket = classify_activity_bucket(
             last_tx_at=a.last_transaction_at,
             snapshot_as_of_utc=snapshot_as_of_utc,
@@ -436,7 +499,7 @@ class R3ReportsService:
                 end_date=end_date,
                 granularity=granularity,
             )
-            filtered = fetch_customer_aggregates(
+            filtered = self._safe_fetch_aggs(
                 session,
                 shop_id=shop.id,
                 start_utc=win.start_utc,
@@ -488,7 +551,7 @@ class R3ReportsService:
             )
             if cust is None:
                 raise R3ReportError("Customer not found in this shop.", status_code=404)
-            aggs = fetch_customer_aggregates(
+            aggs = self._safe_fetch_aggs(
                 session,
                 shop_id=shop.id,
                 start_utc=win.start_utc,
@@ -563,7 +626,7 @@ class R3ReportsService:
                 end_date=end_date,
                 granularity=granularity,
             )
-            aggs = fetch_customer_aggregates(
+            aggs = self._safe_fetch_aggs(
                 session,
                 shop_id=shop.id,
                 start_utc=win.start_utc,
@@ -580,12 +643,20 @@ class R3ReportsService:
             ]
             total_cust = len(aggs)
             total_pos_out = sum(max(0, a.current_outstanding_paise) for a in aggs)
+            try:
+                ensure_js_safe_aggregate(total_pos_out, "Total positive outstanding")
+            except ValueError as exc:
+                raise R3ReportError(str(exc), status_code=422) from exc
             bands: list[BalanceBandOut] = []
             for key, lbl, pred in band_defs:
                 matched = [a for a in aggs if pred(a.current_outstanding_paise)]
                 if key == "NEGATIVE" and not matched:
                     continue
                 band_amt = sum(a.current_outstanding_paise for a in matched)
+                try:
+                    ensure_js_safe_aggregate(band_amt, f"Balance band {key}")
+                except ValueError as exc:
+                    raise R3ReportError(str(exc), status_code=422) from exc
                 bands.append(
                     BalanceBandOut(
                         band_key=key,
@@ -771,6 +842,12 @@ class R3ReportsService:
                 limit=limit,
                 offset=offset,
             )
+            try:
+                for it in items:
+                    ensure_js_safe_aggregate(it.amount_paise, "Transaction amount")
+                    ensure_js_safe_aggregate(it.signed_effect_paise, "Transaction signed effect")
+            except ValueError as exc:
+                raise R3ReportError(str(exc), status_code=422) from exc
             return ReportsTransactionsOut(
                 metadata=self._metadata("transactions", shop, win),
                 total_count=total,
@@ -860,7 +937,7 @@ class R3ReportsService:
 
             if rt in ("balances", "customer_activity"):
                 # Bounded SQL fetch: limit=MAX_EXPORT_ROWS + 1 prevents materializing >10,000 rows
-                filtered = fetch_customer_aggregates(
+                filtered = self._safe_fetch_aggs(
                     session,
                     shop_id=shop.id,
                     start_utc=win.start_utc,
@@ -975,7 +1052,7 @@ class R3ReportsService:
                 return filename, build_csv_bytes(headers, rows, numeric_columns=num_cols)
 
             if rt == "trends":
-                aggs = fetch_customer_aggregates(
+                aggs = self._safe_fetch_aggs(
                     session,
                     shop_id=shop.id,
                     start_utc=win.start_utc,
@@ -1072,7 +1149,7 @@ class R3ReportsService:
                 return filename, build_csv_bytes(headers, rows, numeric_columns=num_cols)
 
             if rt == "overview":
-                aggs = fetch_customer_aggregates(
+                aggs = self._safe_fetch_aggs(
                     session,
                     shop_id=shop.id,
                     start_utc=win.start_utc,

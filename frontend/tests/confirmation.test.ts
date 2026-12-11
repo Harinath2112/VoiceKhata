@@ -1189,3 +1189,17 @@ test('Phase 9 live confirmation vocabulary across all 5 languages and delayed/lo
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(commits, 1);
 });
+
+test('Phase 18.6 selectCompatibleSpeechVoice matches Tamil/Kannada by localized name and never falls back to English', () => {
+  const voices: SpeechSynthesisVoiceLike[] = [
+    { name: 'Microsoft Ravi - English (India)', lang: 'en-IN', localService: true, default: true },
+    { name: 'தமிழ் குரல்', lang: 'und', localService: false },
+    { name: 'ಕನ್ನಡ ಧ್ವನಿ', lang: 'und', localService: false },
+  ];
+  const ta = selectCompatibleSpeechVoice(voices, 'ta-IN');
+  assert.equal(ta.selected?.name, 'தமிழ் குரல்');
+  const kn = selectCompatibleSpeechVoice(voices, 'kn-IN');
+  assert.equal(kn.selected?.name, 'ಕನ್ನಡ ಧ್ವನಿ');
+  const te = selectCompatibleSpeechVoice(voices, 'te-IN');
+  assert.equal(te.selected, null);
+});

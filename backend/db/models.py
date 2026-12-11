@@ -112,6 +112,39 @@ class AuthSession(Base):
     )
 
 
+class AuthRateLimitEvent(Base):
+    __tablename__ = "auth_rate_limit_events"
+
+    id: Mapped[int] = mapped_column(PKBigInt, primary_key=True, autoincrement=True)
+    scope_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    scope_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    __table_args__ = (
+        CheckConstraint("scope_type IN ('PHONE', 'IP')", name="ck_auth_rl_scope_type"),
+        CheckConstraint(
+            "event_kind IN ('OTP_ISSUED', 'OTP_COOLDOWN_REJECTED')",
+            name="ck_auth_rl_event_kind",
+        ),
+        Index(
+            "ix_auth_rate_limit_lookup",
+            "scope_type",
+            "scope_key",
+            "event_kind",
+            "created_at",
+        ),
+    )
+
+
+class AuthRefreshInflight(Base):
+    __tablename__ = "auth_refresh_inflight"
+
+    token_digest: Mapped[str] = mapped_column(String(128), primary_key=True)
+    worker_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class Shop(Base):
     __tablename__ = "shops"
 

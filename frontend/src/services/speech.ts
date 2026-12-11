@@ -144,6 +144,12 @@ export function selectCompatibleSpeechVoice<T extends SpeechSynthesisVoiceLike>(
     if (prefix === 'hi') {
       return low.includes('hindi') || low.includes('हिन्दी') || low.includes('हिंदी');
     }
+    if (prefix === 'ta') {
+      return low.includes('tamil') || low.includes('தமிழ்');
+    }
+    if (prefix === 'kn') {
+      return low.includes('kannada') || low.includes('ಕನ್ನಡ');
+    }
     return false;
   };
 

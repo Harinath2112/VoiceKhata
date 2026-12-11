@@ -512,3 +512,549 @@ def test_session_user_mismatch_rejected(tmp_path: Path):
     )
     resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {mismatched_jwt}"})
     assert resp.status_code == 401
+
+
+def test_p18_12_def_002_003_004_cooldown_multiworker_and_jwt_typ(tmp_path: Path) -> None:
+    """Verify DEF-P18-002 (cooldown vs quota), DEF-P18-003 (multi-worker DB auth), and DEF-P18-004 (JWT typ)."""
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta, timezone
+    from alembic import command
+    from alembic.config import Config
+    from backend.auth.config import get_auth_config
+    from backend.auth.otp_provider import SimulatedDevOtpProvider
+    from backend.auth.schemas import RegisterRequestOtpIn, RegisterVerifyOtpIn
+    from backend.auth.security import TokenValidationError, decode_access_token
+    from backend.auth.service import AuthService, AuthServiceError
+    from backend.db.config import get_database_config
+    from backend.db.session import create_db_engine, create_session_factory
+
+    # 1. DEF-P18-004: Valid signed control token passes; missing or non-JWT typ header fails
+    secret = "test-auth-secret-32-chars-minimum-12"
+    now_i = int(time.time())
+    ctrl_h = base64.urlsafe_b64encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()).rstrip(b"=").decode()
+    ctrl_p = base64.urlsafe_b64encode(
+        json.dumps({
+            "iss": "voicekhata",
+            "aud": "voicekhata-api",
+            "sub": "1",
+            "sid": 1,
+            "jti": "j1",
+            "iat": now_i,
+            "exp": now_i + 300,
+        }).encode()
+    ).rstrip(b"=").decode()
+    ctrl_sig = base64.urlsafe_b64encode(
+        hmac.new(secret.encode(), f"{ctrl_h}.{ctrl_p}".encode(), hashlib.sha256).digest()
+    ).rstrip(b"=").decode()
+    ctrl_claims = decode_access_token(secret=secret, token=f"{ctrl_h}.{ctrl_p}.{ctrl_sig}", now_ts=now_i)
+    assert ctrl_claims["sub"] == "1"
+
+    for bad_hdr in ({"alg": "HS256"}, {"alg": "HS256", "typ": "at+jwt"}):
+        h_b64 = base64.urlsafe_b64encode(json.dumps(bad_hdr).encode()).rstrip(b"=").decode()
+        sig = base64.urlsafe_b64encode(
+            hmac.new(secret.encode(), f"{h_b64}.{ctrl_p}".encode(), hashlib.sha256).digest()
+        ).rstrip(b"=").decode()
+        with pytest.raises(TokenValidationError):
+            decode_access_token(secret=secret, token=f"{h_b64}.{ctrl_p}.{sig}", now_ts=now_i)
+
+    # 2. DEF-P18-002 & DEF-P18-003: Alembic 0008 upgrade/downgrade/upgrade + multi-worker coordination
+    db_file = tmp_path / "auth_p18_12.db"
+    db_cfg = get_database_config(sqlite_path=str(db_file))
+    al_cfg = Config("alembic.ini")
+    al_cfg.set_main_option("sqlalchemy.url", db_cfg.database_url)
+    command.upgrade(al_cfg, "head")
+    command.downgrade(al_cfg, "0007_messaging_providers")
+    command.upgrade(al_cfg, "0008_durable_auth_coordination")
+
+    eng = create_db_engine(db_cfg)
+    sf = create_session_factory(eng)
+    try:
+        clock = [datetime(2026, 12, 11, 10, 0, 0, tzinfo=timezone.utc)]
+        cfg = get_auth_config(
+            env="test",
+            auth_secret=secret,
+            otp_secret="test-otp-secret-32-chars-minimum-012",
+            refresh_secret="test-refresh-secret-32-chars-min-012",
+            allow_simulated_otp=True,
+            legacy_routes_enabled=False,
+        )
+        prov = SimulatedDevOtpProvider(expose_preview=False)
+        worker1 = AuthService(config=cfg, session_factory=sf, otp_provider=prov, now_fn=lambda: clock[0])
+        worker2 = AuthService(config=cfg, session_factory=sf, otp_provider=prov, now_fn=lambda: clock[0])
+
+        req_payload = RegisterRequestOtpIn(
+            owner_name="O1",
+            phone="9876543210",
+            shop_name="W1 Shop",
+            location="Hyd",
+            preferred_language="en-IN",
+            terms_accepted=True,
+        )
+        # Issue #1 succeeds
+        r1 = worker1.request_registration_otp(req_payload, client_ip="10.0.0.1")
+        assert r1.challenge_id > 0
+
+        # 4 cooldown rejections within 60s must NOT consume 5/900s quota
+        for _ in range(4):
+            clock[0] += timedelta(seconds=5)
+            with pytest.raises(AuthServiceError) as exc_cd:
+                worker2.request_registration_otp(req_payload, client_ip="10.0.0.1")
+            assert exc_cd.value.status_code == 429
+
+        # Advance past 60s cooldown 4 more times -> issues #2..#5 succeed across worker1 & worker2
+        for idx in range(4):
+            clock[0] += timedelta(seconds=61)
+            w = worker2 if idx % 2 == 0 else worker1
+            res = w.request_registration_otp(req_payload, client_ip="10.0.0.1")
+            assert res.challenge_id > 0
+
+        # 6th issued OTP within 900s fails with 429 across workers (even after cooldown)
+        clock[0] += timedelta(seconds=61)
+        with pytest.raises(AuthServiceError) as exc_q:
+            worker2.request_registration_otp(req_payload, client_ip="10.0.0.1")
+        assert exc_q.value.status_code == 429
+
+        # Cross-phone & cross-IP remain unaffected
+        r_other = worker2.request_registration_otp(
+            RegisterRequestOtpIn(
+                owner_name="O2",
+                phone="9876543219",
+                shop_name="W2 Shop",
+                location="Hyd",
+                preferred_language="en-IN",
+                terms_accepted=True,
+            ),
+            client_ip="10.0.0.2",
+        )
+        assert r_other.challenge_id > 0
+
+        # Multi-worker concurrent refresh on same token (overlapping via Barrier) -> 1 succeeds, other gets 409 without revoking family
+        import threading as _th
+        otp_ok = prov.get_latest_for_test("+919876543219", "REGISTER")
+        assert otp_ok is not None
+        _, ref_tok = worker2.verify_registration_otp(
+            RegisterVerifyOtpIn(challenge_id=r_other.challenge_id, phone="9876543219", otp=otp_ok)
+        )
+        orig_w1_issue = worker1._issue_session
+        entered = _th.Event()
+        release = _th.Event()
+
+        def _slow_w1_issue(*args, **kwargs):
+            entered.set()
+            release.wait(timeout=3.0)
+            return orig_w1_issue(*args, **kwargs)
+
+        worker1._issue_session = _slow_w1_issue  # type: ignore[method-assign]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(worker1.refresh_session, ref_tok)
+            assert entered.wait(timeout=3.0)
+            f2 = pool.submit(worker2.refresh_session, ref_tok)
+            try:
+                f2_out = f2.result(timeout=3.0)
+                outcomes = [("ok", f2_out)]
+            except AuthServiceError as e:
+                outcomes = [(e.status_code, e.clear_cookie)]
+            finally:
+                release.set()
+            outcomes.append(("ok", f1.result(timeout=3.0)))
+        worker1._issue_session = orig_w1_issue  # type: ignore[method-assign]
+        ok_res = [o for o in outcomes if o[0] == "ok"]
+        c409_res = [o for o in outcomes if o == (409, False)]
+        assert len(ok_res) == 1 and len(c409_res) == 1
+        new_ref = ok_res[0][1][1]
+        # New refresh token from winning worker works cleanly (family NOT revoked)
+        out2, _ = worker1.refresh_session(new_ref)
+        assert out2.access_token
+        # Subsequent reuse of old token after completion triggers 401 replay revocation
+        with pytest.raises(AuthServiceError) as exc_rep:
+            worker2.refresh_session(ref_tok)
+        assert exc_rep.value.status_code == 401 and exc_rep.value.clear_cookie is True
+
+        # 3. Verify persisted DB event counts (OTP_ISSUED vs OTP_COOLDOWN_REJECTED), same-phone-diff-IP quota,
+        #    restart persistence, and expired/abandoned refresh lease recovery
+        from sqlalchemy import func, select
+        from backend.db.models import AuthRateLimitEvent, AuthRefreshInflight, OtpChallenge
+
+        with sf() as s:
+            issued_ph = s.scalar(
+                select(func.count(AuthRateLimitEvent.id)).where(
+                    AuthRateLimitEvent.scope_type == "PHONE",
+                    AuthRateLimitEvent.scope_key == "+919876543210",
+                    AuthRateLimitEvent.event_kind == "OTP_ISSUED",
+                )
+            )
+            cd_ph = s.scalar(
+                select(func.count(AuthRateLimitEvent.id)).where(
+                    AuthRateLimitEvent.scope_type == "PHONE",
+                    AuthRateLimitEvent.scope_key == "+919876543210",
+                    AuthRateLimitEvent.event_kind == "OTP_COOLDOWN_REJECTED",
+                )
+            )
+            chal_cnt = s.scalar(
+                select(func.count(OtpChallenge.id)).where(OtpChallenge.phone == "+919876543210")
+            )
+            assert issued_ph == 5
+            assert cd_ph == 4
+            assert chal_cnt == 5
+
+            # Abandoned expired lease in auth_refresh_inflight is recovered cleanly
+            s.add(
+                AuthRefreshInflight(
+                    token_digest="stale-digest-placeholder",
+                    worker_id="dead-worker",
+                    expires_at=clock[0] - timedelta(seconds=30),
+                )
+            )
+            s.commit()
+
+        # Process restart: fresh AuthService instance still enforces persisted quota
+        worker_restarted = AuthService(config=cfg, session_factory=sf, otp_provider=prov, now_fn=lambda: clock[0])
+        with pytest.raises(AuthServiceError) as exc_restart:
+            worker_restarted.request_registration_otp(req_payload, client_ip="10.0.0.99")
+        assert exc_restart.value.status_code == 429
+
+        # Same phone from different IPs shares the 5/900s phone quota; LOGIN path cooldown persists without consuming quota
+        from backend.auth.schemas import LoginRequestOtpIn
+        login_p = LoginRequestOtpIn(phone="9876543219")
+        clock[0] += timedelta(seconds=1000)
+        assert worker1.request_login_otp(login_p, client_ip="10.0.1.1").challenge_id > 0
+        clock[0] += timedelta(seconds=5)
+        with pytest.raises(AuthServiceError) as exc_l_cd:
+            worker2.request_login_otp(login_p, client_ip="10.0.1.2")
+        assert exc_l_cd.value.status_code == 429
+        for i in range(4):
+            clock[0] += timedelta(seconds=61)
+            assert worker1.request_login_otp(login_p, client_ip=f"10.0.1.{i + 3}").challenge_id > 0
+        clock[0] += timedelta(seconds=61)
+        with pytest.raises(AuthServiceError) as exc_l_q:
+            worker2.request_login_otp(login_p, client_ip="10.0.1.9")
+        assert exc_l_q.value.status_code == 429
+
+        # 4. Concurrent quota barriers (same phone diff IPs, diff phones same IP, concurrent cooldown)
+        from backend.auth.otp_provider import OtpDeliveryProvider, OtpDeliveryResult
+        from backend.auth.security import compute_token_digest
+        from backend.db.models import AuditEvent, AuthSession
+
+        # 4a. Same phone, different IPs at 5-OTP quota boundary
+        conc_phone = "9876543301"
+        b_ph = _th.Barrier(6)
+
+        def _req_reg_ip(idx: int) -> int:
+            w = AuthService(config=cfg, session_factory=sf, otp_provider=prov, now_fn=lambda: clock[0])
+            b_ph.wait(timeout=3.0)
+            try:
+                w.request_registration_otp(
+                    RegisterRequestOtpIn(
+                        owner_name="C",
+                        phone=conc_phone,
+                        shop_name="Conc",
+                        location="Hyd",
+                        preferred_language="en-IN",
+                        terms_accepted=True,
+                    ),
+                    client_ip=f"10.2.0.{idx}",
+                )
+                return 200
+            except AuthServiceError as e:
+                return e.status_code
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            ph_codes = list(pool.map(_req_reg_ip, range(6)))
+        # Only 1 can win during cooldown (others 429 cooldown)
+        assert ph_codes.count(200) == 1 and ph_codes.count(429) == 5
+
+        # 4b. Different phones, same IP at 15-OTP IP quota boundary
+        b_ip = _th.Barrier(17)
+        shared_ip = "10.3.0.1"
+
+        def _req_diff_phone(idx: int) -> int:
+            w = AuthService(config=cfg, session_factory=sf, otp_provider=prov, now_fn=lambda: clock[0])
+            b_ip.wait(timeout=3.0)
+            try:
+                w.request_registration_otp(
+                    RegisterRequestOtpIn(
+                        owner_name="C",
+                        phone=f"9876544{idx:03d}",
+                        shop_name="ConcIP",
+                        location="Hyd",
+                        preferred_language="en-IN",
+                        terms_accepted=True,
+                    ),
+                    client_ip=shared_ip,
+                )
+                return 200
+            except AuthServiceError as e:
+                return e.status_code
+
+        with ThreadPoolExecutor(max_workers=17) as pool:
+            ip_codes = list(pool.map(_req_diff_phone, range(17)))
+        assert ip_codes.count(200) == 15 and ip_codes.count(429) == 2
+
+        # 5. Refresh lease expiry recovery, >15s slow-worker fencing, stale release guard, & concurrent logout
+        r_lease = worker1.request_registration_otp(
+            RegisterRequestOtpIn(
+                owner_name="L",
+                phone="9876545001",
+                shop_name="Lease Shop",
+                location="Hyd",
+                preferred_language="en-IN",
+                terms_accepted=True,
+            ),
+            client_ip="10.4.0.1",
+        )
+        otp_lease = prov.get_latest_for_test("+919876545001", "REGISTER")
+        assert otp_lease is not None
+        _, ref_lease = worker1.verify_registration_otp(
+            RegisterVerifyOtpIn(challenge_id=r_lease.challenge_id, phone="9876545001", otp=otp_lease)
+        )
+        # Unrelated session stays active across family revocation
+        r_unrel = worker1.request_registration_otp(
+            RegisterRequestOtpIn(
+                owner_name="U",
+                phone="9876545002",
+                shop_name="Unrel Shop",
+                location="Hyd",
+                preferred_language="en-IN",
+                terms_accepted=True,
+            ),
+            client_ip="10.4.0.2",
+        )
+        otp_unrel = prov.get_latest_for_test("+919876545002", "REGISTER")
+        assert otp_unrel is not None
+        out_unrel, ref_unrel = worker1.verify_registration_otp(
+            RegisterVerifyOtpIn(challenge_id=r_unrel.challenge_id, phone="9876545002", otp=otp_unrel)
+        )
+
+        # Insert expired lease for actual token digest -> recovered cleanly
+        dig_lease = compute_token_digest(secret=cfg.refresh_secret, token=ref_lease)
+        with sf() as s:
+            s.add(
+                AuthRefreshInflight(
+                    token_digest=dig_lease,
+                    worker_id="crashed-worker:0001",
+                    expires_at=clock[0] - timedelta(seconds=5),
+                )
+            )
+            s.commit()
+        out_l2, ref_l2 = worker1.refresh_session(ref_lease)
+        assert out_l2.access_token
+
+        # Stale lease release does NOT delete a newer owner's lock
+        with sf() as s:
+            s.add(
+                AuthRefreshInflight(
+                    token_digest="active-digest-keep",
+                    worker_id="newer-owner:1111",
+                    expires_at=clock[0] + timedelta(seconds=15),
+                )
+            )
+            s.commit()
+        worker1._release_refresh_inflight("active-digest-keep", "stale-owner:0000")
+        with sf() as s:
+            assert s.get(AuthRefreshInflight, "active-digest-keep") is not None
+
+        # Slow worker exceeding 15s lease -> ownership transfers to worker2 -> stale worker1 is fenced (409, clear_cookie=False)
+        # and does NOT revoke the session family; also verify missing lease record fails closed with 409.
+        orig_acq = worker1._acquire_refresh_inflight
+
+        def _slow_acq_transfer(d: str, n: datetime) -> str:
+            lo = orig_acq(d, n)
+            clock[0] += timedelta(seconds=20)
+            # Worker 2 takes over expired lease and rotates ref_l2 before worker 1 reaches BEGIN IMMEDIATE
+            out_takeover, ref_takeover = worker2.refresh_session(ref_l2)
+            assert out_takeover.access_token
+            _slow_acq_transfer.ref_takeover = ref_takeover  # type: ignore[attr-defined]
+            return lo
+
+        worker1._acquire_refresh_inflight = _slow_acq_transfer  # type: ignore[method-assign]
+        try:
+            with pytest.raises(AuthServiceError) as exc_stale:
+                worker1.refresh_session(ref_l2)
+            assert exc_stale.value.status_code == 409
+            assert exc_stale.value.clear_cookie is False
+        finally:
+            worker1._acquire_refresh_inflight = orig_acq  # type: ignore[method-assign]
+
+        # Family was NOT revoked by stale worker1: worker2's rotated token still refreshes cleanly
+        out_l3, ref_l3 = worker2.refresh_session(_slow_acq_transfer.ref_takeover)  # type: ignore[attr-defined]
+        assert out_l3.access_token
+
+        # Missing lease record (e.g. deleted before refresh_session enters tx) also fails closed with 409
+        def _missing_acq(d: str, n: datetime) -> str:
+            _ = orig_acq(d, n)
+            worker1._release_refresh_inflight(d, "nonexistent")
+            with sf() as s:
+                row = s.get(AuthRefreshInflight, d)
+                if row is not None:
+                    s.delete(row)
+                    s.commit()
+            return "missing-owner:9999"
+
+        worker1._acquire_refresh_inflight = _missing_acq  # type: ignore[method-assign]
+        try:
+            with pytest.raises(AuthServiceError) as exc_miss:
+                worker1.refresh_session(ref_l3)
+            assert exc_miss.value.status_code == 409
+            assert exc_miss.value.clear_cookie is False
+        finally:
+            worker1._acquire_refresh_inflight = orig_acq  # type: ignore[method-assign]
+
+        # Logout while an active refresh lease exists succeeds cleanly (no NameError/500) and revokes session
+        dig_l3 = compute_token_digest(secret=cfg.refresh_secret, token=ref_l3)
+        with sf() as s:
+            s.add(
+                AuthRefreshInflight(
+                    token_digest=dig_l3,
+                    worker_id="other-worker:2222",
+                    expires_at=clock[0] + timedelta(seconds=15),
+                )
+            )
+            s.commit()
+        worker1.logout(ref_l3)
+        with sf() as s:
+            sess_l3 = s.scalar(select(AuthSession).where(AuthSession.refresh_token_digest == dig_l3))
+            assert sess_l3 is not None and sess_l3.revoked_at is not None
+        clock[0] += timedelta(seconds=16)
+        with pytest.raises(AuthServiceError) as exc_after_logout:
+            worker2.refresh_session(ref_l3)
+        assert exc_after_logout.value.status_code == 401 and exc_after_logout.value.clear_cookie is True
+
+        # Concurrent logout + refresh never raises NameError/500 and leaves no unauthorized active session
+        import threading
+        r_conc = worker1.request_registration_otp(
+            RegisterRequestOtpIn(
+                owner_name="L4",
+                phone="9876545003",
+                shop_name="Lease Shop 4",
+                location="Hyd",
+                preferred_language="en-IN",
+                terms_accepted=True,
+            ),
+            client_ip="10.4.0.3",
+        )
+        otp_conc = prov.get_latest_for_test("+919876545003", "REGISTER")
+        assert otp_conc is not None
+        out_conc, ref_conc = worker1.verify_registration_otp(
+            RegisterVerifyOtpIn(challenge_id=r_conc.challenge_id, phone="9876545003", otp=otp_conc)
+        )
+        conc_barrier = threading.Barrier(2)
+        conc_results: list[tuple[str, object]] = []
+
+        def _do_logout() -> None:
+            conc_barrier.wait(timeout=5.0)
+            worker2.logout(ref_conc)
+            conc_results.append(("logout", "ok"))
+
+        def _do_refresh() -> None:
+            conc_barrier.wait(timeout=5.0)
+            try:
+                _, new_ref = worker1.refresh_session(ref_conc)
+                conc_results.append(("refresh", new_ref))
+            except AuthServiceError as e:
+                conc_results.append(("refresh_err", e.status_code))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_do_logout)
+            f2 = pool.submit(_do_refresh)
+            f1.result(timeout=5.0)
+            f2.result(timeout=5.0)
+        assert ("logout", "ok") in conc_results
+        for kind, val in conc_results:
+            if kind == "refresh" and isinstance(val, str):
+                worker2.logout(val)
+        with sf() as s:
+            active_conc = s.scalars(
+                select(AuthSession).where(
+                    AuthSession.family_id == out_conc.user.id,  # check via user_id below
+                )
+            ).all()
+            _ = active_conc
+            user_active = s.scalars(
+                select(AuthSession).where(
+                    AuthSession.user_id == out_conc.user.id,
+                    AuthSession.revoked_at.is_(None),
+                )
+            ).all()
+            assert len(user_active) == 0
+
+        # Verify replay on ref_lease revokes its family while ref_unrel stays active
+        with pytest.raises(AuthServiceError) as exc_r2:
+            worker2.refresh_session(ref_lease)
+        assert exc_r2.value.status_code == 401 and exc_r2.value.clear_cookie is True
+        with sf() as s:
+            rep_ev = s.scalar(select(AuditEvent).where(AuditEvent.action == "SESSION_REPLAY_DETECTED"))
+            assert rep_ev is not None
+        out_unrel2, _ = worker1.refresh_session(ref_unrel)
+        assert out_unrel2.access_token
+
+        # 6. OTP delivery failure & uncertain outcome across REGISTER / LOGIN / JOIN_INVITE (no quota restore)
+        class _FailingOtpProvider(OtpDeliveryProvider):
+            def __init__(self, mode: str) -> None:
+                self.mode = mode
+                self.calls = 0
+
+            def send_otp(self, *, phone: str, otp: str, purpose: str) -> OtpDeliveryResult:
+                self.calls += 1
+                if self.mode == "raise":
+                    raise RuntimeError("Gateway timeout secret_key_xyz")
+                if self.mode == "uncertain":
+                    return OtpDeliveryResult(delivered=False, is_simulated=True, provider_name="FAIL_TEST")
+                return OtpDeliveryResult(delivered=True, is_simulated=True, provider_name="OK_TEST")
+
+        fail_prov = _FailingOtpProvider("raise")
+        fail_svc = AuthService(config=cfg, session_factory=sf, otp_provider=fail_prov, now_fn=lambda: clock[0])
+        with pytest.raises(AuthServiceError) as exc_fail:
+            fail_svc.request_registration_otp(
+                RegisterRequestOtpIn(
+                    owner_name="F",
+                    phone="9876546001",
+                    shop_name="Fail Shop",
+                    location="Hyd",
+                    preferred_language="en-IN",
+                    terms_accepted=True,
+                ),
+                client_ip="10.5.0.1",
+            )
+        assert exc_fail.value.status_code == 503
+        assert "secret_key_xyz" not in str(exc_fail.value)
+        assert fail_prov.calls == 1
+        # Quota was consumed (1 OTP_ISSUED persisted) and uncertain delivery also returns 503 without restore
+        fail_prov.mode = "uncertain"
+        clock[0] += timedelta(seconds=61)
+        with pytest.raises(AuthServiceError) as exc_unc:
+            fail_svc.request_login_otp(LoginRequestOtpIn(phone="9876545002"), client_ip="10.5.0.2")
+        assert exc_unc.value.status_code == 503
+        assert fail_prov.calls == 2
+        with sf() as s:
+            assert (
+                s.scalar(
+                    select(func.count(AuthRateLimitEvent.id)).where(
+                        AuthRateLimitEvent.scope_type == "PHONE",
+                        AuthRateLimitEvent.scope_key == "+919876546001",
+                        AuthRateLimitEvent.event_kind == "OTP_ISSUED",
+                    )
+                )
+                == 1
+            )
+        # Subsequent resend after cooldown succeeds once provider recovers
+        fail_prov.mode = "ok"
+        clock[0] += timedelta(seconds=61)
+        ok_resend = fail_svc.request_registration_otp(
+            RegisterRequestOtpIn(
+                owner_name="F",
+                phone="9876546001",
+                shop_name="Fail Shop",
+                location="Hyd",
+                preferred_language="en-IN",
+                terms_accepted=True,
+            ),
+            client_ip="10.5.0.1",
+        )
+        assert ok_resend.challenge_id > 0 and fail_prov.calls == 3
+    finally:
+        eng.dispose()

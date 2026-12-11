@@ -1199,3 +1199,20 @@ test('Phase 17 lazy module partitioning, role-based tab sanitization, retry reco
     'Too many requests. Please wait a moment before trying again.',
   );
 });
+
+test('Phase 18.4.1 AMT-23 exact monetary boundary formatting', () => {
+  assert.equal(formatCurrencyPaise(100_000_000_000, 'en-IN'), '₹1,00,00,00,000');
+  assert.equal(formatCurrencyPaise(1_000_000_000_000, 'en-IN'), '₹10,00,00,00,000');
+  assert.equal(formatCurrencyPaise(1, 'en-IN'), '₹0.01');
+  assert.equal(Number.isSafeInteger(9007199254740991), true);
+  assert.equal(JSON.parse('{"amt":9007199254740991}').amt, 9007199254740991);
+  assert.equal(formatCurrencyPaise(9007199254740991, 'en-IN'), '₹9,00,71,99,25,47,409.91');
+  // First unsafe odd integer demonstrates IEEE-754 precision loss in JS JSON.parse
+  assert.equal(Number.isSafeInteger(9007199254740993), false);
+  assert.notEqual(String(JSON.parse('{"amt":9007199254740993}').amt), '9007199254740993');
+  // Unsafe, fractional, and non-finite inputs never silently display ₹0 or rounded values
+  assert.equal(formatCurrencyPaise(9007199254740993, 'en-IN'), '—');
+  assert.equal(formatCurrencyPaise(10.5, 'en-IN'), '—');
+  assert.equal(formatCurrencyPaise(Number.NaN, 'en-IN'), '—');
+  assert.equal(formatCurrencyPaise(Number.POSITIVE_INFINITY, 'en-IN'), '—');
+});

@@ -424,3 +424,62 @@ def test_phase8_rejects_invalid_ambiguous_and_unknown_safely(transcript: str) ->
         assert res.parsed.matched_customer_id is None
     else:
         assert res.can_commit is False, transcript
+
+
+def test_p18_5_fractional_paise_bool_and_multiplier_precision() -> None:
+    """Reject fractional-paise and bool inputs before rounding while preserving multipliers and regional decimals."""
+    from decimal import Decimal
+    from backend.models import rupees_to_paise
+
+    for bad_val in (
+        "0.005",
+        "10.123",
+        "1.999",
+        "1.000000000000000000000000000001",
+        Decimal("1.000000000000000000000000000001"),
+        Decimal("0.005"),
+        Decimal("10.123"),
+        True,
+        False,
+        12.34,
+    ):
+        try:
+            rupees_to_paise(bad_val)  # type: ignore[arg-type]
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for {bad_val!r}")
+
+    assert rupees_to_paise("19.99") == 1999
+    assert rupees_to_paise(Decimal("1.5") * Decimal(100000)) == 15000000
+    assert rupees_to_paise(Decimal("1.234") * Decimal(1000)) == 123400
+
+    rows = [
+        {"id": 1, "name": "Ramesh", "normalized_name": "ramesh", "phone": None, "preferred_language": "en-IN", "balance_paise": 0},
+    ]
+    for bad_tx in (
+        "Add 0.005 rupees credit to Ramesh",
+        "Add 10.123 rupees credit to Ramesh",
+        "Add 1.999 rupees credit to Ramesh",
+        "Add 101 crore credit to Ramesh",
+        "Suppose I add 500 credit to Ramesh",
+        "What if I add 500 credit to Ramesh",
+        'He said "add 500 credit to Ramesh"',
+    ):
+        res = parse_voice_transcript(bad_tx, "en-IN", rows)
+        assert res.can_commit is False, bad_tx
+
+    for ok_tx, lang, expected_paise in (
+        ("Add 1.5 lakh credit to Ramesh", "en-IN", 15000000),
+        ("Add 1 crore credit to Ramesh", "en-IN", 1000000000),
+        ("Add 1.25 crore credit to Ramesh", "en-IN", 1250000000),
+        ("Add one crore credit to Ramesh", "en-IN", 1000000000),
+        ("रमेश के खाते में 150.50 रुपये जोड़ो", "hi-IN", 15050),
+        ("రమేష్ ఖాతాలో 150.50 రూపాయలు అప్పు వేయి", "te-IN", 15050),
+        ("ரமேஷ் கணக்கில் 150.50 ரூபாய் கடன் சேர்", "ta-IN", 15050),
+        ("ರಮೇಶ್ ಖಾತೆಗೆ 150.50 ರೂಪಾಯಿ ಸಾಲ ಸೇರಿಸಿ", "kn-IN", 15050),
+    ):
+        res = parse_voice_transcript(ok_tx, lang, rows)
+        assert res.intent == VoiceIntent.CREDIT, ok_tx
+        assert res.parsed.amount_paise == expected_paise, ok_tx
+        assert res.can_commit is True, ok_tx

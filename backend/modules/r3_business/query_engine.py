@@ -6,13 +6,14 @@ Strictly read-only: never mutates ledger rows or issues financial confirmation t
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from backend.models import format_inr, normalize_name, rupees_to_paise
+from backend.voice_parser import _CustomerRecord, _score_customer, _transliterate_indic_token
 
 from .conversation_context import VerifiedConversationContext
 from .schemas import (
@@ -78,6 +79,7 @@ class ParsedFinancialQuery:
     compare_period_2: Optional[str] = None
     used_context: bool = False
     resolved_customer_id: Optional[int] = None
+    matched_candidates: tuple[dict, ...] = field(default_factory=tuple)
 
 
 _QUERY_STARTERS = (
@@ -580,6 +582,8 @@ def _match_customer_in_text(
     selected_customer_id: Optional[int],
     *,
     context_customer_id: Optional[int] = None,
+    allow_selected_for_ambiguous: bool = False,
+    verified_candidate_ids: Optional[set[int]] = None,
 ) -> tuple[Optional[int], Optional[str], list[dict], bool]:
     """Match customer from transcript; return (id, name, matches, used_context)."""
     norm_text = normalize_name(transcript)
@@ -595,9 +599,72 @@ def _match_customer_in_text(
             and re.search(rf"(?:^|\s){re.escape(cname.strip().casefold())}(?=$|[\s?.!,':;])", low)
         ):
             exact_matches.append(c)
+    if len(exact_matches) == 0 and any("\u0900" <= ch <= "\u0cff" for ch in transcript):
+        translit_tokens = [
+            _transliterate_indic_token(re.sub(r"[,!?;:.\"'()\[\]{}।॥]+", "", tok))
+            for tok in transcript.split()
+        ]
+        translit_text = normalize_name(" ".join(t for t in translit_tokens if t))
+        if translit_text:
+            for c in customer_rows:
+                cname = str(c.get("name", ""))
+                cnorm = str(c.get("normalized_name") or normalize_name(cname))
+                if not cnorm:
+                    continue
+                if re.search(rf"(?<!\w){re.escape(cnorm)}(?!\w)", translit_text):
+                    exact_matches.append(c)
+        if len(exact_matches) == 0 and translit_tokens:
+            _indic_query_stops = {
+                "ka", "ki", "ke", "ko", "se", "me", "mein", "hai", "hain",
+                "baki", "baaki", "bakaya", "bakaaya", "kitna", "kitne", "entha",
+                "endi", "undi", "evvalavu", "pakki", "paakki", "eshtu", "khata",
+                "khate", "udhar", "udhaar", "rupaye", "rupees", "paisa", "paise",
+            }
+            clean_toks = [
+                normalize_name(t)
+                for t in translit_tokens
+                if len(normalize_name(t)) >= 3 and normalize_name(t) not in _indic_query_stops
+            ]
+            grams = list(clean_toks) + [
+                f"{clean_toks[i]} {clean_toks[i + 1]}" for i in range(len(clean_toks) - 1)
+            ]
+            scored_indic: list[tuple[float, dict]] = []
+            for c in customer_rows:
+                cname = str(c.get("name", ""))
+                cnorm = str(c.get("normalized_name") or normalize_name(cname))
+                if not cnorm:
+                    continue
+                rec = _CustomerRecord(
+                    id=int(c["id"]),
+                    name=cname,
+                    normalized_name=cnorm,
+                    phone=c.get("phone"),
+                    preferred_language=str(c.get("preferred_language") or "en-IN"),
+                    balance_paise=int(c.get("balance_paise", 0)),
+                )
+                best = max((_score_customer(g, rec)[0] for g in grams), default=0.0)
+                if best >= 0.76:
+                    scored_indic.append((best, c))
+            if scored_indic:
+                scored_indic.sort(key=lambda x: -x[0])
+                top_s = scored_indic[0][0]
+                exact_matches = [c for s, c in scored_indic if (top_s - s) <= 0.05]
+
     if len(exact_matches) == 1:
+        if allow_selected_for_ambiguous and selected_customer_id is not None:
+            if int(exact_matches[0]["id"]) != selected_customer_id or (
+                verified_candidate_ids is not None
+                and int(exact_matches[0]["id"]) not in verified_candidate_ids
+            ):
+                return None, None, [], False
         return int(exact_matches[0]["id"]), str(exact_matches[0]["name"]), exact_matches, False
     if len(exact_matches) > 1:
+        if allow_selected_for_ambiguous and selected_customer_id is not None:
+            sel = next((c for c in exact_matches if int(c["id"]) == selected_customer_id), None)
+            if sel is not None and (
+                verified_candidate_ids is None or int(sel["id"]) in verified_candidate_ids
+            ):
+                return int(sel["id"]), str(sel["name"]), [sel], False
         return None, None, exact_matches, False
 
     # Never fall back to context or selected customer if an explicit unknown name is present
@@ -718,6 +785,8 @@ def classify_financial_query(
     *,
     context: Optional[VerifiedConversationContext] = None,
     context_expired: bool = False,
+    allow_selected_for_ambiguous: bool = False,
+    verified_candidate_ids: Optional[set[int]] = None,
 ) -> ParsedFinancialQuery:
     """Deterministically classify a financial enquiry or guidance question with optional context."""
     lang = normalize_speech_language(language)
@@ -798,12 +867,15 @@ def classify_financial_query(
         customer_rows,
         selected_customer_id,
         context_customer_id=context.customer_id if context else None,
+        allow_selected_for_ambiguous=allow_selected_for_ambiguous,
+        verified_candidate_ids=verified_candidate_ids,
     )
     if len(cust_matches) > 1:
         return ParsedFinancialQuery(
             intent="CLARIFICATION_NEEDED",
             language=lang,
             clarification_reason="ambiguous_customer",
+            matched_candidates=tuple(cust_matches),
         )
 
     # If user used a pronoun/contextual reference and context expired or was missing -> clarify

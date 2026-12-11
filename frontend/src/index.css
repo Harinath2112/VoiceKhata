@@ -141,23 +141,33 @@
   }
   #vk-printable-receipt,
   #vk-printable-report {
-    position: fixed !important;
+    position: absolute !important;
     left: 0 !important;
     top: 0 !important;
     width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+    margin: 0 !important;
     background: #ffffff !important;
     color: #0f172a !important;
-    padding: 16px !important;
+    padding: 8px 12px !important;
     box-shadow: none !important;
     border: none !important;
     font-size: 12px !important;
   }
+  #vk-printable-report > div,
+  #vk-printable-report section,
+  #vk-printable-report .vk-print-card {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
   #vk-printable-report thead {
-    display: table-header-group;
+    display: table-header-group !important;
   }
   #vk-printable-report tr,
   #vk-printable-receipt tr {
-    break-inside: avoid;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
   }
   @page {
     size: A4 portrait;

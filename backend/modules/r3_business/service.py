@@ -52,7 +52,15 @@ from backend.db.models import (
     User,
     utc_now,
 )
-from backend.models import VoiceIntent, format_inr, normalize_name, rupees_to_paise
+from backend.models import (
+    MAX_CUSTOMER_BALANCE_PAISE,
+    MAX_TRANSACTION_PAISE,
+    VoiceIntent,
+    ensure_js_safe_aggregate,
+    format_inr,
+    normalize_name,
+    rupees_to_paise,
+)
 from backend.reminder_service import SIMULATION_NOTICE, ReminderService
 from backend.schemas import CustomerOut as LegacyCustomerOut
 from backend.schemas import DashboardSummary as LegacyDashboardSummary
@@ -63,8 +71,10 @@ from .confirmation import (
     ConfirmationTokenError,
     hash_reversal_reason,
     sign_confirmation_token,
+    sign_disambiguation_token,
     verify_confirmation_token,
     verify_confirmation_token_for_cancel,
+    verify_disambiguation_token,
 )
 from .conversation_context import (
     ConversationContextError,
@@ -463,6 +473,13 @@ class R3BusinessService:
                 for tx in all_txs[:10]
             ]
 
+            try:
+                ensure_js_safe_aggregate(total_outstanding_paise, "Total outstanding")
+                ensure_js_safe_aggregate(total_credit_today, "Total credit today")
+                ensure_js_safe_aggregate(total_payments_today, "Total payments today")
+            except ValueError as exc:
+                raise R3BusinessError(str(exc), status_code=422) from exc
+
             return R3DashboardSummaryOut(
                 shop_id=ctx.shop_id,
                 shop_name=ctx.shop_name,
@@ -666,6 +683,11 @@ class R3BusinessService:
             paged = filtered[start : start + safe_page_size]
 
             total_outstanding = active_outstanding_paise + archived_outstanding_paise
+            try:
+                ensure_js_safe_aggregate(total_outstanding, "Total outstanding")
+                ensure_js_safe_aggregate(archived_outstanding_paise, "Archived outstanding")
+            except ValueError as exc:
+                raise R3BusinessError(str(exc), status_code=422) from exc
             return R3CustomerDirectoryOut(
                 items=paged,
                 total_count=total_count,
@@ -1501,6 +1523,11 @@ class R3BusinessService:
                     )
                 projected_bal = current_bal - amt
             else:
+                if current_bal + amt > MAX_CUSTOMER_BALANCE_PAISE:
+                    raise R3BusinessError(
+                        "Reversal would exceed the maximum supported customer balance limit.",
+                        status_code=400,
+                    )
                 projected_bal = current_bal + amt
 
             client_tx_id = (payload.client_tx_id or "").strip() or f"rev-{uuid.uuid4().hex[:20]}"
@@ -1732,6 +1759,11 @@ class R3BusinessService:
                     f"Cannot reverse credit of {format_inr(amt)} because {customer.name} only owes {format_inr(current_bal)}.",
                     status_code=400,
                 )
+            if orig.tx_type == "PAYMENT" and current_bal + amt > MAX_CUSTOMER_BALANCE_PAISE:
+                raise R3BusinessError(
+                    "Reversal would exceed the maximum supported customer balance limit.",
+                    status_code=400,
+                )
 
             rev_tx = LedgerTransaction(
                 shop_id=ctx.shop_id,
@@ -1804,6 +1836,11 @@ class R3BusinessService:
             raise R3BusinessError("Amount is required.", status_code=400)
         if amount_paise <= 0:
             raise R3BusinessError("Amount must be greater than zero.", status_code=400)
+        if amount_paise > MAX_TRANSACTION_PAISE:
+            raise R3BusinessError(
+                f"Amount exceeds maximum supported transaction limit ({format_inr(MAX_TRANSACTION_PAISE)}).",
+                status_code=400,
+            )
 
         client_tx_id = (payload.client_tx_id or "").strip() or f"tx-{uuid.uuid4().hex[:16]}"
         session = self.session_factory()
@@ -1821,6 +1858,11 @@ class R3BusinessService:
             if payload.tx_type == "PAYMENT" and amount_paise > current_bal:
                 raise R3BusinessError(
                     f"Repayment {format_inr(amount_paise)} exceeds outstanding balance {format_inr(current_bal)}.",
+                    status_code=400,
+                )
+            if payload.tx_type == "CREDIT" and current_bal + amount_paise > MAX_CUSTOMER_BALANCE_PAISE:
+                raise R3BusinessError(
+                    "Transaction would exceed the maximum supported customer balance limit.",
                     status_code=400,
                 )
 
@@ -1991,9 +2033,19 @@ class R3BusinessService:
                     status_code=409,
                 )
 
+            if payload.amount_paise <= 0 or payload.amount_paise > MAX_TRANSACTION_PAISE:
+                raise R3BusinessError(
+                    f"Amount exceeds maximum supported transaction limit ({format_inr(MAX_TRANSACTION_PAISE)}).",
+                    status_code=400,
+                )
             if payload.tx_type == "PAYMENT" and payload.amount_paise > current_bal:
                 raise R3BusinessError(
                     f"Repayment {format_inr(payload.amount_paise)} exceeds outstanding balance {format_inr(current_bal)}.",
+                    status_code=400,
+                )
+            if payload.tx_type == "CREDIT" and current_bal + payload.amount_paise > MAX_CUSTOMER_BALANCE_PAISE:
+                raise R3BusinessError(
+                    "Transaction would exceed the maximum supported customer balance limit.",
                     status_code=400,
                 )
 
@@ -2167,6 +2219,9 @@ class R3BusinessService:
         selected_customer_id: Optional[int],
         context: Optional[VerifiedConversationContext] = None,
         context_expired: bool = False,
+        allow_selected_for_ambiguous: bool = False,
+        verified_candidate_ids: Optional[set[int]] = None,
+        out_candidates: Optional[list[dict]] = None,
     ) -> R3StructuredQueryResult:
         assert_shop_permission(ctx, PERM_CUSTOMER_VIEW)
         assert_shop_permission(ctx, PERM_TRANSACTION_VIEW)
@@ -2198,6 +2253,8 @@ class R3BusinessService:
             selected_customer_id=selected_customer_id,
             context=context,
             context_expired=context_expired,
+            allow_selected_for_ambiguous=allow_selected_for_ambiguous,
+            verified_candidate_ids=verified_candidate_ids,
         )
         lang = parsed_q.language
 
@@ -2220,10 +2277,19 @@ class R3BusinessService:
             return build_guidance_result(lang, parsed_q.guidance_topic or "general")
 
         if parsed_q.intent == "CLARIFICATION_NEEDED":
+            if out_candidates is not None and parsed_q.matched_candidates:
+                out_candidates.extend(parsed_q.matched_candidates)
             return build_clarification_result(lang, parsed_q.clarification_reason or "unknown_customer")
 
         if parsed_q.intent == "UNSUPPORTED_QUERY":
-            msg = "Sorry, I can answer shop balance, customer due, ranking, date-range collection, or app guidance questions."
+            unsupported_msgs = {
+                "en-IN": "Sorry, I can answer shop balance, customer due, ranking, date-range collection, or app guidance questions.",
+                "hi-IN": "माफ कीजिए, मैं दुकान के बकाया, ग्राहक के हिसाब, रैंकिंग, तारीख के कलेक्शन या ऐप उपयोग से जुड़े सवालों के जवाब दे सकता हूँ।",
+                "te-IN": "క్షమించండి, నేను దుకాణం బాకీ, కస్టమర్ బకాయి, ర్యాంకింగ్, తేదీ వసూలు లేదా యాప్ సహాయ ప్రశ్నలకు మాత్రమే సమాధానం చెప్పగలను.",
+                "ta-IN": "மன்னிக்கவும், கடை நிலுவை, வாடிக்கையாளர் பாக்கி, தரவரிசை, தேதி வசூல் அல்லது செயலி உதவி கேள்விகளுக்கு மட்டுமே பதிலளிக்க முடியும்.",
+                "kn-IN": "ಕ್ಷಮಿಸಿ, ನಾನು ಅಂಗಡಿ ಬಾಕಿ, ಗ್ರಾಹಕರ ಬಾಕಿ, ಶ್ರೇಣಿ, ದಿನಾಂಕದ ವಸೂಲಿ ಅಥವಾ ಆ್ಯಪ್ ಸಹಾಯ ಪ್ರಶ್ನೆಗಳಿಗೆ ಮಾತ್ರ ಉತ್ತರಿಸಬಲ್ಲೆ.",
+            }
+            msg = unsupported_msgs.get(lang, unsupported_msgs["en-IN"])
             return R3StructuredQueryResult(
                 query_intent=parsed_q.intent,
                 result_kind="unsupported",
@@ -2888,6 +2954,49 @@ class R3BusinessService:
         session = self.session_factory()
         try:
             if is_explicit_query(payload.transcript):
+                query_verified_cand_ids: Optional[set[int]] = None
+                query_allow_selected = False
+                if payload.disambiguation_token is not None:
+                    try:
+                        disambig_payload = verify_disambiguation_token(
+                            secret=self.auth_config.auth_secret,
+                            token=payload.disambiguation_token,
+                            expected_user_id=ctx.user_id,
+                            expected_session_id=ctx.session_id,
+                            expected_shop_id=ctx.shop_id,
+                            expected_shop_context_version=ctx.shop_context_version,
+                            expected_transcript=payload.transcript,
+                            expected_language=payload.language,
+                            expected_selected_customer_id=payload.selected_customer_id,
+                        )
+                        if (
+                            payload.selected_customer_id is None
+                            or payload.selected_customer_id not in disambig_payload.candidate_ids
+                        ):
+                            raise ConfirmationTokenError("Selected candidate is not in disambiguation scope.")
+                    except ConfirmationTokenError:
+                        clar_res = build_clarification_result(payload.language, "unknown_customer")
+                        return R3VoiceParseOut(
+                            shop_id=ctx.shop_id,
+                            shop_context_version=ctx.shop_context_version,
+                            intent="CLARIFICATION_NEEDED",
+                            confidence=0.9,
+                            language_detected=payload.language,
+                            transcript=payload.transcript,
+                            parsed={"query_intent": "CLARIFICATION_NEEDED", "matched_customer_id": None},
+                            assistant_reply=clar_res.text_reply,
+                            spoken_reply=clar_res.spoken_reply,
+                            can_commit=False,
+                            confirmation_prompt=None,
+                            confirmation_token=None,
+                            client_tx_id=None,
+                            query_result=clar_res,
+                            context_expired=context_expired,
+                            context_invalidated=context_invalidated,
+                        )
+                    query_verified_cand_ids = set(disambig_payload.candidate_ids)
+                    query_allow_selected = True
+                matched_query_cands: list[dict] = []
                 q_res = self._execute_financial_query(
                     session,
                     ctx=ctx,
@@ -2896,7 +3005,58 @@ class R3BusinessService:
                     selected_customer_id=payload.selected_customer_id,
                     context=verified_ctx,
                     context_expired=context_expired,
+                    allow_selected_for_ambiguous=query_allow_selected,
+                    verified_candidate_ids=query_verified_cand_ids,
+                    out_candidates=matched_query_cands,
                 )
+                if query_allow_selected and (
+                    q_res.query_intent == "CLARIFICATION_NEEDED"
+                    or q_res.customer_ids != [payload.selected_customer_id]
+                ):
+                    clar_res = build_clarification_result(payload.language, "unknown_customer")
+                    return R3VoiceParseOut(
+                        shop_id=ctx.shop_id,
+                        shop_context_version=ctx.shop_context_version,
+                        intent="CLARIFICATION_NEEDED",
+                        confidence=0.9,
+                        language_detected=payload.language,
+                        transcript=payload.transcript,
+                        parsed={"query_intent": "CLARIFICATION_NEEDED", "matched_customer_id": None},
+                        assistant_reply=clar_res.text_reply,
+                        spoken_reply=clar_res.spoken_reply,
+                        can_commit=False,
+                        confirmation_prompt=None,
+                        confirmation_token=None,
+                        client_tx_id=None,
+                        query_result=clar_res,
+                        context_expired=context_expired,
+                        context_invalidated=context_invalidated,
+                    )
+                try:
+                    if q_res.amount_paise is not None:
+                        ensure_js_safe_aggregate(q_res.amount_paise, "Query amount")
+                    for qc in q_res.customers:
+                        ensure_js_safe_aggregate(qc.balance_paise, "Query customer balance")
+                    for qtx in q_res.transactions:
+                        ensure_js_safe_aggregate(qtx.amount_paise, "Query transaction amount")
+                    if q_res.date_summary is not None:
+                        for fld in (
+                            "total_credit_paise",
+                            "total_repayments_paise",
+                            "net_credit_paise",
+                            "net_repayments_paise",
+                            "credit_paise",
+                            "repayments_paise",
+                        ):
+                            val = getattr(q_res.date_summary, fld, None)
+                            if val is not None:
+                                ensure_js_safe_aggregate(val, f"Query date {fld}")
+                    if q_res.comparison is not None:
+                        ensure_js_safe_aggregate(q_res.comparison.first_amount_paise, "Query comparison first")
+                        ensure_js_safe_aggregate(q_res.comparison.second_amount_paise, "Query comparison second")
+                        ensure_js_safe_aggregate(q_res.comparison.difference_paise, "Query comparison difference")
+                except ValueError as exc:
+                    raise R3BusinessError(str(exc), status_code=422) from exc
                 next_cid: Optional[int] = None
                 next_cname: Optional[str] = None
                 preserve_cust = False
@@ -2930,6 +3090,50 @@ class R3BusinessService:
                     limit=next_limit,
                     preserve_customer=preserve_cust,
                 )
+                query_parsed_cands: list[dict] = []
+                query_disambig_token: Optional[str] = None
+                if (
+                    q_res.query_intent == "CLARIFICATION_NEEDED"
+                    and q_res.applied_filters.get("reason") == "ambiguous_customer"
+                    and matched_query_cands
+                    and payload.disambiguation_token is None
+                ):
+                    for mc in matched_query_cands:
+                        cid_m = int(mc["id"])
+                        bal_m = int(mc.get("balance_paise", 0))
+                        try:
+                            ensure_js_safe_aggregate(bal_m, "Query candidate balance")
+                        except ValueError as exc:
+                            raise R3BusinessError(str(exc), status_code=422) from exc
+                        bal_disp = format_inr(bal_m)
+                        raw_phone = mc.get("phone")
+                        query_parsed_cands.append(
+                            {
+                                "id": cid_m,
+                                "name": str(mc["name"]),
+                                "phone": mask_phone_display(raw_phone) if raw_phone else "",
+                                "balance_paise": bal_m,
+                                "balance_display": bal_disp,
+                            }
+                        )
+                    query_disambig_token = sign_disambiguation_token(
+                        secret=self.auth_config.auth_secret,
+                        user_id=ctx.user_id,
+                        session_id=ctx.session_id,
+                        shop_id=ctx.shop_id,
+                        shop_context_version=ctx.shop_context_version,
+                        transcript=payload.transcript,
+                        language=payload.language,
+                        candidate_ids=[c["id"] for c in query_parsed_cands],
+                    )
+
+                parsed_query_dict: dict = {
+                    "query_intent": q_res.query_intent,
+                    "matched_customer_id": q_res.customer_ids[0] if len(q_res.customer_ids) == 1 else None,
+                }
+                if query_parsed_cands:
+                    parsed_query_dict["candidate_customers"] = query_parsed_cands
+
                 return R3VoiceParseOut(
                     shop_id=ctx.shop_id,
                     shop_context_version=ctx.shop_context_version,
@@ -2937,16 +3141,14 @@ class R3BusinessService:
                     confidence=0.95,
                     language_detected=payload.language,
                     transcript=payload.transcript,
-                    parsed={
-                        "query_intent": q_res.query_intent,
-                        "matched_customer_id": q_res.customer_ids[0] if len(q_res.customer_ids) == 1 else None,
-                    },
+                    parsed=parsed_query_dict,
                     assistant_reply=q_res.text_reply,
                     spoken_reply=q_res.spoken_reply,
                     can_commit=False,
                     confirmation_prompt=None,
                     confirmation_token=None,
                     client_tx_id=None,
+                    disambiguation_token=query_disambig_token,
                     current_balance_paise=q_res.amount_paise,
                     projected_balance_paise=None,
                     history_transactions=q_res.transactions,
@@ -3034,6 +3236,13 @@ class R3BusinessService:
                 dashboard_summary=legacy_summary,
             )
 
+            exact_cands = [c for c in resp.candidates if c.match_reason == "exact_match"]
+            if len(exact_cands) > 1:
+                resp.needs_disambiguation = True
+                resp.can_commit = False
+                resp.requires_confirmation = False
+                resp.parsed.matched_customer_id = None
+
             confirmation_token: Optional[str] = None
             client_tx_id: Optional[str] = None
             current_bal: Optional[int] = None
@@ -3068,11 +3277,70 @@ class R3BusinessService:
                 ):
                     can_commit = True
 
-            # Optional selected_customer_id context from Customer Profile -> Voice Assistant:
-            # Must belong to this active shop and never override an explicitly spoken different customer name.
+            # Explicit candidate selection via signed disambiguation_token must fail closed if
+            # token is invalid/expired, shop context changed, or selected customer is no longer
+            # an active candidate for this command (never silently fall back to another customer).
+            disambiguation_failed_closed = False
+            if payload.disambiguation_token is not None:
+                try:
+                    disambig_payload = verify_disambiguation_token(
+                        secret=self.auth_config.auth_secret,
+                        token=payload.disambiguation_token,
+                        expected_user_id=ctx.user_id,
+                        expected_session_id=ctx.session_id,
+                        expected_shop_id=ctx.shop_id,
+                        expected_shop_context_version=ctx.shop_context_version,
+                        expected_transcript=payload.transcript,
+                        expected_language=payload.language,
+                        expected_selected_customer_id=payload.selected_customer_id,
+                    )
+                except ConfirmationTokenError:
+                    disambiguation_failed_closed = True
+                else:
+                    selected_cust = next(
+                        (c for c in customers if c.id == payload.selected_customer_id),
+                        None,
+                    )
+                    cand_ids = {c.id for c in resp.candidates}
+                    if (
+                        selected_cust is None
+                        or selected_cust.id not in disambig_payload.candidate_ids
+                        or selected_cust.id not in cand_ids
+                    ):
+                        disambiguation_failed_closed = True
+                    else:
+                        matched_id = selected_cust.id
+                        matched_name = selected_cust.name
+                        resp.parsed.matched_customer_id = selected_cust.id
+                        resp.parsed.customer_name = selected_cust.name
+                        resp.needs_disambiguation = False
+                        if (
+                            resp.intent in (VoiceIntent.CREDIT, VoiceIntent.PAYMENT)
+                            and resp.parsed.amount_paise is not None
+                            and resp.parsed.amount_paise > 0
+                        ):
+                            can_commit = True
+                        elif resp.intent in (VoiceIntent.CHECK_BALANCE, VoiceIntent.CUSTOMER_HISTORY):
+                            can_commit = False
+
+                if disambiguation_failed_closed:
+                    matched_id = None
+                    resp.parsed.matched_customer_id = None
+                    resp.needs_disambiguation = False
+                    can_commit = False
+                    confirmation_prompt = None
+                    confirmation_token = None
+                    assistant_reply = build_spoken_response("unknown_customer", reply_lang, customer_name=matched_name)
+                    spoken_reply = assistant_reply
+
+            # Passive selected_customer_id (Customer Profile -> Voice Assistant):
+            # Must belong to this active shop, never override a spoken name, and never resolve ambiguity.
             if (
-                payload.selected_customer_id is not None
+                not disambiguation_failed_closed
+                and payload.disambiguation_token is None
+                and payload.selected_customer_id is not None
                 and matched_id is None
+                and not resp.needs_disambiguation
                 and not (resp.parsed.customer_name or "").strip()
             ):
                 selected_cust = next(
@@ -3109,7 +3377,14 @@ class R3BusinessService:
                 amount_paise = int(resp.parsed.amount_paise)
                 tx_kind = "CREDIT" if resp.intent == VoiceIntent.CREDIT else "PAYMENT"
                 bal = current_bal or 0
-                if tx_kind == "PAYMENT" and amount_paise > bal:
+                if amount_paise > MAX_TRANSACTION_PAISE or (
+                    tx_kind == "CREDIT" and bal + amount_paise > MAX_CUSTOMER_BALANCE_PAISE
+                ):
+                    can_commit = False
+                    confirmation_prompt = None
+                    assistant_reply = build_spoken_response("missing_amount", reply_lang)
+                    spoken_reply = assistant_reply
+                elif tx_kind == "PAYMENT" and amount_paise > bal:
                     can_commit = False
                     confirmation_prompt = None
                     assistant_reply = build_spoken_response(
@@ -3217,6 +3492,26 @@ class R3BusinessService:
                 customer_name=matched_name if matched_id is not None else None,
                 preserve_customer=True,
             )
+            parsed_payload = resp.parsed.model_dump(mode="json")
+            disambig_token_out: Optional[str] = None
+            if resp.needs_disambiguation and resp.candidates:
+                masked_cands = []
+                for cand in resp.candidates:
+                    cand_dict = cand.model_dump(mode="json")
+                    cand_dict["phone"] = mask_phone_display(cand.phone) if cand.phone else ""
+                    masked_cands.append(cand_dict)
+                parsed_payload["candidate_customers"] = masked_cands
+                disambig_token_out = sign_disambiguation_token(
+                    secret=self.auth_config.auth_secret,
+                    user_id=ctx.user_id,
+                    session_id=ctx.session_id,
+                    shop_id=ctx.shop_id,
+                    shop_context_version=ctx.shop_context_version,
+                    transcript=payload.transcript,
+                    language=payload.language,
+                    candidate_ids=[c.id for c in resp.candidates],
+                )
+
             return R3VoiceParseOut(
                 shop_id=ctx.shop_id,
                 shop_context_version=ctx.shop_context_version,
@@ -3224,12 +3519,13 @@ class R3BusinessService:
                 confidence=resp.confidence,
                 language_detected=resp.parsed.language_detected,
                 transcript=resp.raw_transcript,
-                parsed=resp.parsed.model_dump(mode="json"),
+                parsed=parsed_payload,
                 assistant_reply=assistant_reply,
                 spoken_reply=spoken_reply,
                 can_commit=can_commit,
                 confirmation_prompt=confirmation_prompt,
                 confirmation_token=confirmation_token,
+                disambiguation_token=disambig_token_out,
                 client_tx_id=client_tx_id,
                 current_balance_paise=current_bal,
                 projected_balance_paise=projected_bal,

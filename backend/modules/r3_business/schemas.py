@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 SupportedLang = Literal["en-IN", "hi-IN", "te-IN", "kn-IN", "ta-IN"]
 TxKind = Literal["CREDIT", "PAYMENT"]
@@ -182,6 +182,20 @@ class R3TransactionPreviewRequest(BaseModel):
     raw_transcript: str = Field(default="", max_length=500)
     client_tx_id: Optional[str] = Field(default=None, max_length=64)
 
+    @field_validator("amount_rupees", mode="before")
+    @classmethod
+    def reject_bool_amount(cls, v: object) -> object:
+        if isinstance(v, (bool, float)):
+            raise ValueError("Boolean and float values are not permitted for amount_rupees.")
+        return v
+
+    @field_validator("amount_paise", mode="before")
+    @classmethod
+    def reject_bool_paise(cls, v: object) -> object:
+        if isinstance(v, (bool, float)):
+            raise ValueError("Boolean and float values are not permitted for amount_paise.")
+        return v
+
 
 class R3TransactionPreviewOut(BaseModel):
     shop_id: int
@@ -208,6 +222,13 @@ class R3TransactionCommitRequest(BaseModel):
     raw_transcript: str = Field(default="", max_length=500)
     client_tx_id: str = Field(..., min_length=1, max_length=64)
     confirmation_token: str = Field(..., min_length=10)
+
+    @field_validator("amount_paise", mode="before")
+    @classmethod
+    def reject_bool_commit_paise(cls, v: object) -> object:
+        if isinstance(v, (bool, float)):
+            raise ValueError("Boolean and float values are not permitted for amount_paise.")
+        return v
 
 
 class R3TransactionCancelRequest(BaseModel):
@@ -246,6 +267,7 @@ class R3VoiceParseRequest(BaseModel):
     transcript: str = Field(..., min_length=1, max_length=500)
     language: str = Field(default="en-IN", max_length=16)
     selected_customer_id: Optional[int] = Field(default=None, ge=1)
+    disambiguation_token: Optional[str] = Field(default=None, max_length=4096)
     context_token: Optional[str] = Field(default=None, max_length=4096)
     clear_context: bool = False
 
@@ -358,6 +380,7 @@ class R3VoiceParseOut(BaseModel):
     can_commit: bool
     confirmation_prompt: Optional[str] = None
     confirmation_token: Optional[str] = None
+    disambiguation_token: Optional[str] = None
     client_tx_id: Optional[str] = None
     current_balance_paise: Optional[int] = None
     projected_balance_paise: Optional[int] = None

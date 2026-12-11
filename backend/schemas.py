@@ -117,8 +117,15 @@ class TransactionCreate(BaseModel):
     @field_validator("amount_rupees", mode="before")
     @classmethod
     def reject_float_rupees(cls, v: object) -> object:
-        if isinstance(v, float):
-            raise ValueError("Pass amount_rupees as string/Decimal or use integer amount_paise.")
+        if isinstance(v, (bool, float)):
+            raise ValueError("Pass amount_rupees as string/Decimal/int without bool/float.")
+        return v
+
+    @field_validator("amount_paise", mode="before")
+    @classmethod
+    def reject_bool_or_float_paise(cls, v: object) -> object:
+        if isinstance(v, (bool, float)):
+            raise ValueError("amount_paise must be an integer without bool/float coercion.")
         return v
 
     @model_validator(mode="after")

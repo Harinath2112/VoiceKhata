@@ -154,7 +154,7 @@ def decode_access_token(
 
     if header.get("alg") != "HS256":
         raise TokenValidationError("Unsupported token algorithm.")
-    if "typ" in header and header.get("typ") != "JWT":
+    if header.get("typ") != "JWT":
         raise TokenValidationError("Unsupported token type.")
 
     signing_input = f"{h_b64}.{p_b64}".encode("ascii")

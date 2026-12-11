@@ -826,3 +826,111 @@ def test_p16_single_customer_jan_feb_reversal_order_and_csv_dictreader(tmp_path:
         rep_row = next(r for r in reader if r["Customer ID"] == str(rep_c["id"]))
         assert rep_row["Customer Name"] == "'=SUM(1,1) RepCust"
         assert rep_row["Closing Balance (INR)"] == "400.00"
+
+
+def test_p18_10_negative_and_sqlite_overflow_report_boundaries(tmp_path: Path) -> None:
+    """Verify negative safe-int boundaries (-MAX_SAFE_JS_INTEGER - 1) and SQLite SUM overflow across all report paths & CSV."""
+    from sqlalchemy import select
+    from backend.db.models import Customer, LedgerTransaction
+    from backend.db.session import create_db_engine, create_session_factory
+    from backend.models import MAX_SAFE_JS_INTEGER
+
+    app, provider, db_file = _make_app(tmp_path, "r3_p18_10_neg_overflow.db")
+    with TestClient(app) as client:
+        headers, shop_id, _ = _register_owner(client, provider, "9876539001", "Neg Overflow Shop")
+        cust = client.post("/api/r3/customers", headers=headers, json={"name": "Neg Cust"}).json()
+        cid = cust["id"]
+        pv = client.post("/api/r3/transactions/preview", headers=headers, json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": "100", "note": "Seed"}).json()
+        client.post("/api/r3/transactions", headers=headers, json={"customer_id": cid, "tx_type": "CREDIT", "amount_paise": pv["amount_paise"], "note": "Seed", "source": "MANUAL", "client_tx_id": pv["client_tx_id"], "confirmation_token": pv["confirmation_token"]})
+
+        eng = create_db_engine(get_database_config(sqlite_path=str(db_file)))
+        sf = create_session_factory(eng)
+        try:
+            with sf() as s:
+                s.add_all([
+                    LedgerTransaction(
+                        shop_id=shop_id,
+                        customer_id=cid,
+                        client_tx_id="neg-safe-1",
+                        tx_type="PAYMENT",
+                        amount_paise=MAX_SAFE_JS_INTEGER,
+                        source="manual",
+                        note="Neg boundary 1",
+                        created_at=datetime.now(timezone.utc),
+                    ),
+                    LedgerTransaction(
+                        shop_id=shop_id,
+                        customer_id=cid,
+                        client_tx_id="neg-safe-2",
+                        tx_type="PAYMENT",
+                        amount_paise=10001,
+                        source="manual",
+                        note="Neg boundary 2",
+                        created_at=datetime.now(timezone.utc),
+                    ),
+                ])
+                s.commit()
+        finally:
+            eng.dispose()
+
+        # Negative aggregate beyond -MAX_SAFE_JS_INTEGER -> controlled 422 on JSON endpoints, exact in CSV
+        for path in (
+            "/api/r3/reports/overview?preset=today",
+            "/api/r3/reports/trends?preset=today",
+            "/api/r3/reports/customers?preset=today",
+            f"/api/r3/reports/customers/{cid}?preset=today",
+            "/api/r3/reports/balance-distribution?preset=today",
+        ):
+            assert client.get(path, headers=headers).status_code == 422, path
+
+        csv_neg = client.get("/api/r3/reports/export?report_type=balances&preset=today", headers=headers)
+        assert csv_neg.status_code == 200
+        assert "-90071992547409.92" in csv_neg.text
+
+        # Extreme SQLite signed 64-bit SUM() overflow -> controlled 422 on every report endpoint & CSV export
+        eng2 = create_db_engine(get_database_config(sqlite_path=str(db_file)))
+        sf2 = create_session_factory(eng2)
+        try:
+            with sf2() as s2:
+                s2.add_all([
+                    LedgerTransaction(
+                        shop_id=shop_id,
+                        customer_id=cid,
+                        client_tx_id="ovf-1",
+                        tx_type="CREDIT",
+                        amount_paise=5_000_000_000_000_000_000,
+                        source="manual",
+                        note="Overflow 1",
+                        created_at=datetime.now(timezone.utc),
+                    ),
+                    LedgerTransaction(
+                        shop_id=shop_id,
+                        customer_id=cid,
+                        client_tx_id="ovf-2",
+                        tx_type="CREDIT",
+                        amount_paise=5_000_000_000_000_000_000,
+                        source="manual",
+                        note="Overflow 2",
+                        created_at=datetime.now(timezone.utc),
+                    ),
+                ])
+                s2.commit()
+        finally:
+            eng2.dispose()
+
+        for ovf_path in (
+            "/api/r3/reports/overview?preset=today",
+            "/api/r3/reports/trends?preset=today",
+            "/api/r3/reports/customers?preset=today",
+            f"/api/r3/reports/customers/{cid}?preset=today",
+            "/api/r3/reports/balance-distribution?preset=today",
+            "/api/r3/reports/export?report_type=balances&preset=today",
+            "/api/r3/reports/export?report_type=customer_activity&preset=today",
+            "/api/r3/reports/export?report_type=overview&preset=today",
+            "/api/r3/reports/export?report_type=trends&preset=today",
+        ):
+            assert client.get(ovf_path, headers=headers).status_code == 422, ovf_path
+
+        tx_csv = client.get("/api/r3/reports/export?report_type=transactions&preset=today", headers=headers)
+        assert tx_csv.status_code == 200
+        assert "50000000000000000.00" in tx_csv.text

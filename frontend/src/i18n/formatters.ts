@@ -23,19 +23,25 @@ export function normalizeLocale(input: string | null | undefined): SupportedLoca
 }
 
 export function formatCurrencyPaise(paise: number, locale: SupportedLocale = 'en-IN'): string {
-  const safePaise = Number.isFinite(paise) ? Math.trunc(paise) : 0;
-  const rupees = safePaise / 100;
-  const hasFraction = safePaise % 100 !== 0;
+  if (!Number.isFinite(paise) || !Number.isInteger(paise) || !Number.isSafeInteger(paise)) {
+    return '—';
+  }
+  const safePaise = paise;
+  const sign = safePaise < 0 ? '-' : '';
+  const absPaise = Math.abs(safePaise);
+  const wholeRupees = Math.floor(absPaise / 100);
+  const remPaise = absPaise % 100;
+  const fracSuffix = remPaise !== 0 ? `.${String(remPaise).padStart(2, '0')}` : '';
   try {
-    return new Intl.NumberFormat(locale, {
+    const formattedWhole = new Intl.NumberFormat(locale, {
       style: 'currency',
       currency: 'INR',
-      minimumFractionDigits: hasFraction ? 2 : 0,
-      maximumFractionDigits: hasFraction ? 2 : 0,
-    }).format(rupees);
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 0,
+    }).format(wholeRupees);
+    return `${sign}${formattedWhole}${fracSuffix}`;
   } catch {
-    const sign = safePaise < 0 ? '-' : '';
-    return `${sign}₹${Math.abs(rupees).toLocaleString('en-IN')}`;
+    return `${sign}₹${wholeRupees.toLocaleString('en-IN')}${fracSuffix}`;
   }
 }
 

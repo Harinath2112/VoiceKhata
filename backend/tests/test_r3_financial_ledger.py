@@ -437,3 +437,516 @@ def test_p11_concurrent_reversals_and_employee_rbac(tmp_path: Path) -> None:
         assert race_codes[1] == 400 or race_codes in ([201, 400], [201, 409])
         final_bal = client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"]
         assert final_bal >= 0
+
+
+def test_p18_4_1_monetary_range_boundaries_and_overflow_guards(tmp_path: Path) -> None:
+    """DEF-P18-006: Enforce technical transaction and customer-balance bounds on preview, voice, commit, and reversal."""
+    from backend.auth.config import get_auth_config
+    from backend.auth.security import decode_access_token
+    from backend.models import MAX_CUSTOMER_BALANCE_PAISE, MAX_TRANSACTION_PAISE, paise_to_rupees_str
+    from backend.modules.r3_business.confirmation import sign_confirmation_token
+
+    app, provider = _make_app(tmp_path, "r3_amt_bounds.db")
+    with TestClient(app) as client:
+        owner_headers, shop_id = _register_owner(client, provider, "9876599900", "Bounds Shop")
+        cid = client.post(
+            "/api/r3/customers",
+            headers=owner_headers,
+            json={"name": "Bounds Cust"},
+        ).json()["id"]
+
+        # AMT-05, AMT-06, AMT-07: Exact upper boundary and +1 paise rejection
+        max_rupees = paise_to_rupees_str(MAX_TRANSACTION_PAISE)
+        below_rupees = paise_to_rupees_str(MAX_TRANSACTION_PAISE - 1)
+        above_rupees = paise_to_rupees_str(MAX_TRANSACTION_PAISE + 1)
+
+        assert (
+            client.post(
+                "/api/r3/transactions/preview",
+                headers=owner_headers,
+                json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": below_rupees},
+            ).status_code
+            == 200
+        )
+        pv_max = client.post(
+            "/api/r3/transactions/preview",
+            headers=owner_headers,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": max_rupees},
+        )
+        assert pv_max.status_code == 200
+        assert pv_max.json()["amount_paise"] == MAX_TRANSACTION_PAISE
+
+        assert (
+            client.post(
+                "/api/r3/transactions/preview",
+                headers=owner_headers,
+                json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": above_rupees},
+            ).status_code
+            == 400
+        )
+
+        # AMT-08..AMT-14: Extreme numbers, NaN/Infinity, scientific notation, >2 decimals, malformed
+        for bad_amt in (
+            "999999999999999999999999",
+            "-999999999999999999999999",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e5000",
+            "1e5",
+            "10.123",
+            "0",
+            "-10",
+            "abc",
+        ):
+            r_bad = client.post(
+                "/api/r3/transactions/preview",
+                headers=owner_headers,
+                json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": bad_amt},
+            )
+            assert r_bad.status_code in (400, 422), (bad_amt, r_bad.status_code, r_bad.text)
+
+        # AMT-15: Oversized voice transaction rejected safely without 500 or executable token
+        r_voice_big = client.post(
+            "/api/r3/voice/parse",
+            headers=owner_headers,
+            json={"transcript": "Add 999999999999999999999999 rupees credit to Bounds Cust", "language": "en-IN"},
+        )
+        assert r_voice_big.status_code == 200
+        assert r_voice_big.json()["can_commit"] is False
+        assert r_voice_big.json()["confirmation_token"] is None
+
+        # AMT-17: Commit-path boundary enforcement even with a signed token above MAX_TRANSACTION_PAISE
+        auth_cfg = get_auth_config(
+            env="test",
+            auth_secret="test-auth-secret-32-chars-minimum-11",
+            otp_secret="test-otp-secret-32-chars-minimum-011",
+            refresh_secret="test-refresh-secret-32-chars-min-011",
+            allow_simulated_otp=True,
+            legacy_routes_enabled=False,
+        )
+        tok = owner_headers["Authorization"].split(" ", 1)[1]
+        claims = decode_access_token(token=tok, secret=auth_cfg.auth_secret)
+        oversized_tok = sign_confirmation_token(
+            secret=auth_cfg.auth_secret,
+            user_id=int(claims["sub"]),
+            session_id=int(claims["sid"]),
+            shop_id=shop_id,
+            shop_context_version=int(owner_headers["X-Shop-Context-Version"]),
+            customer_id=cid,
+            tx_type="CREDIT",
+            amount_paise=MAX_TRANSACTION_PAISE + 1,
+            client_tx_id="tx-oversized-commit",
+            expected_balance_paise=0,
+        )
+        r_cm_over = client.post(
+            "/api/r3/transactions",
+            headers=owner_headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": MAX_TRANSACTION_PAISE + 1,
+                "client_tx_id": "tx-oversized-commit",
+                "confirmation_token": oversized_tok,
+            },
+        )
+        assert r_cm_over.status_code == 400
+
+        # AMT-18, AMT-21: Commit at MAX_TRANSACTION_PAISE, replay idempotently, and enforce MAX_CUSTOMER_BALANCE_PAISE
+        pv_data = pv_max.json()
+        cm1 = client.post(
+            "/api/r3/transactions",
+            headers=owner_headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": MAX_TRANSACTION_PAISE,
+                "client_tx_id": pv_data["client_tx_id"],
+                "confirmation_token": pv_data["confirmation_token"],
+            },
+        )
+        assert cm1.status_code == 201
+        cm1_rep = client.post(
+            "/api/r3/transactions",
+            headers=owner_headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": MAX_TRANSACTION_PAISE,
+                "client_tx_id": pv_data["client_tx_id"],
+                "confirmation_token": pv_data["confirmation_token"],
+            },
+        )
+        assert cm1_rep.status_code == 200 and cm1_rep.json()["duplicate_prevented"] is True
+
+        # Bring balance up to MAX_CUSTOMER_BALANCE_PAISE via 9 more MAX_TRANSACTION_PAISE credits, then reject +1 paise
+        for _ in range(9):
+            _commit_tx(client, owner_headers, cid, "CREDIT", max_rupees, "approach cap")
+        bal_at_cap = client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"]
+        assert bal_at_cap == MAX_CUSTOMER_BALANCE_PAISE
+
+        r_over_bal = client.post(
+            "/api/r3/transactions/preview",
+            headers=owner_headers,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": "0.01"},
+        )
+        assert r_over_bal.status_code == 400
+        assert client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"] == MAX_CUSTOMER_BALANCE_PAISE
+
+        # Bool coercion & fractional-paise rejection on preview/commit/legacy schemas (AMT-15 / P18.5)
+        for bad_payload in (
+            {"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": True},
+            {"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": False},
+            {"customer_id": cid, "tx_type": "CREDIT", "amount_paise": True},
+            {"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": "0.005"},
+            {"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": "10.123"},
+            {"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": "1.999"},
+        ):
+            assert (
+                client.post(
+                    "/api/r3/transactions/preview",
+                    headers=owner_headers,
+                    json=bad_payload,
+                ).status_code
+                in (400, 422)
+            ), bad_payload
+        r_spoken_big = client.post(
+            "/api/r3/voice/parse",
+            headers=owner_headers,
+            json={"transcript": "Add crore crore crore rupees credit to Bounds Cust", "language": "en-IN"},
+        ).json()
+        assert r_spoken_big["can_commit"] is False and r_spoken_big["confirmation_token"] is None
+
+        # AMT-06 (separate customer for MAX_TRANSACTION_PAISE - 1 commit) & AMT-19 (concurrent credits at MAX_CUSTOMER_BALANCE_PAISE - MAX_TRANSACTION_PAISE)
+        cid_below = client.post("/api/r3/customers", headers=owner_headers, json={"name": "Below Max Cust"}).json()["id"]
+        _commit_tx(client, owner_headers, cid_below, "CREDIT", below_rupees, "amt-06")
+        assert client.get(f"/api/r3/customers/{cid_below}", headers=owner_headers).json()["customer"]["balance_paise"] == MAX_TRANSACTION_PAISE - 1
+
+        cid2 = client.post("/api/r3/customers", headers=owner_headers, json={"name": "Bounds Cust 2"}).json()["id"]
+        for i_step in range(9):
+            _commit_tx(client, owner_headers, cid2, "CREDIT", max_rupees, f"amt-19 prep {i_step}")
+        det2_before = client.get(f"/api/r3/customers/{cid2}", headers=owner_headers).json()
+        assert det2_before["customer"]["balance_paise"] == MAX_CUSTOMER_BALANCE_PAISE - MAX_TRANSACTION_PAISE
+        tx_cnt_before = det2_before["total_transactions"]
+
+        pv_c1 = client.post(
+            "/api/r3/transactions/preview",
+            headers=owner_headers,
+            json={"customer_id": cid2, "tx_type": "CREDIT", "amount_rupees": max_rupees},
+        ).json()
+        pv_c2 = client.post(
+            "/api/r3/transactions/preview",
+            headers=owner_headers,
+            json={"customer_id": cid2, "tx_type": "CREDIT", "amount_rupees": max_rupees},
+        ).json()
+        with ThreadPoolExecutor(max_workers=2) as pool_b:
+            codes_b = sorted(
+                pool_b.map(
+                    lambda pv: TestClient(app).post(
+                        "/api/r3/transactions",
+                        headers=owner_headers,
+                        json={
+                            "customer_id": cid2,
+                            "tx_type": "CREDIT",
+                            "amount_paise": pv["amount_paise"],
+                            "client_tx_id": pv["client_tx_id"],
+                            "confirmation_token": pv["confirmation_token"],
+                        },
+                    ).status_code,
+                    [pv_c1, pv_c2],
+                )
+            )
+        assert codes_b in ([201, 409], [201, 400])
+        det2_after = client.get(f"/api/r3/customers/{cid2}", headers=owner_headers).json()
+        bal2 = det2_after["customer"]["balance_paise"]
+        assert bal2 == MAX_CUSTOMER_BALANCE_PAISE
+        assert det2_after["total_transactions"] == tx_cnt_before + 1
+
+        # AMT-24: Shop aggregate exact integer serialization across dashboard & reports
+        dash = client.get("/api/r3/dashboard", headers=owner_headers).json()
+        assert dash["total_outstanding_paise"] == MAX_CUSTOMER_BALANCE_PAISE + (MAX_TRANSACTION_PAISE - 1) + bal2
+        rep_ov = client.get("/api/r3/reports/overview?preset=today", headers=owner_headers).json()
+        assert rep_ov["metrics"]["current_outstanding_paise"] == MAX_CUSTOMER_BALANCE_PAISE + (MAX_TRANSACTION_PAISE - 1) + bal2
+
+        # AMT-04: Legitimate large amount 9999999.99 preview & commit
+        cid_legit = client.post("/api/r3/customers", headers=owner_headers, json={"name": "Legit Large"}).json()["id"]
+        _commit_tx(client, owner_headers, cid_legit, "CREDIT", "9999999.99", "amt-04")
+        assert client.get(f"/api/r3/customers/{cid_legit}", headers=owner_headers).json()["customer"]["balance_paise"] == 999999999
+
+        # AMT-20: Reversal at MAX_CUSTOMER_BALANCE_PAISE boundary (allowed up to cap, rejected above cap)
+        pay_at_cap = _commit_tx(client, owner_headers, cid, "PAYMENT", "100", "amt-20 pay")
+        assert client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"] == MAX_CUSTOMER_BALANCE_PAISE - 10000
+        rpv_ok = client.post(
+            f"/api/r3/transactions/{pay_at_cap['id']}/reverse/preview",
+            headers=owner_headers,
+            json={"reason": "Reverse at cap"},
+        )
+        assert rpv_ok.status_code == 200
+        rpv_ok_d = rpv_ok.json()
+        assert (
+            client.post(
+                f"/api/r3/transactions/{pay_at_cap['id']}/reverse",
+                headers=owner_headers,
+                json={"reason": "Reverse at cap", "client_tx_id": rpv_ok_d["client_tx_id"], "confirmation_token": rpv_ok_d["confirmation_token"]},
+            ).status_code
+            == 201
+        )
+        assert client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"] == MAX_CUSTOMER_BALANCE_PAISE
+
+        # Reversal exceeding MAX_CUSTOMER_BALANCE_PAISE is rejected (pay 50000 while at cap, add 50000 credit to restore cap, then try reversing pay -> 400)
+        pay_over = _commit_tx(client, owner_headers, cid, "PAYMENT", "500", "amt-20 pay2")
+        _commit_tx(client, owner_headers, cid, "CREDIT", "500", "amt-20 refill")
+        assert (
+            client.post(
+                f"/api/r3/transactions/{pay_over['id']}/reverse/preview",
+                headers=owner_headers,
+                json={"reason": "Would exceed cap"},
+            ).status_code
+            == 400
+        )
+        assert client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"] == MAX_CUSTOMER_BALANCE_PAISE
+
+        # AMT-24: Aggregate safety at 9007199254740991 vs 9007199254740992 (fail closed in JSON endpoints, exact in CSV)
+        from backend.models import MAX_SAFE_JS_INTEGER, ensure_js_safe_aggregate
+
+        assert ensure_js_safe_aggregate(MAX_SAFE_JS_INTEGER) == MAX_SAFE_JS_INTEGER
+        try:
+            ensure_js_safe_aggregate(MAX_SAFE_JS_INTEGER + 1)
+            raise AssertionError("Expected ValueError above MAX_SAFE_JS_INTEGER")
+        except ValueError:
+            pass
+
+        # Seed direct LedgerTransaction rows on a dedicated shop to reach exact 9007199254740991 then +1
+        from backend.db.config import get_database_config
+        from backend.db.models import LedgerTransaction
+        from backend.db.session import create_db_engine, create_session_factory
+
+        h_agg, _s_agg = _register_owner(client, provider, "9876577700", "Agg Boundary Shop")
+        cid_agg = client.post("/api/r3/customers", headers=h_agg, json={"name": "Agg Cust"}).json()["id"]
+        eng = create_db_engine(get_database_config(sqlite_path=str(tmp_path / "r3_amt_bounds.db")))
+        sf = create_session_factory(eng)
+        with sf() as s:
+            s.add(
+                LedgerTransaction(
+                    shop_id=_s_agg,
+                    customer_id=cid_agg,
+                    client_tx_id="agg-exact-js-max",
+                    tx_type="CREDIT",
+                    amount_paise=MAX_SAFE_JS_INTEGER,
+                    note="Exact JS max",
+                    source="manual",
+                )
+            )
+            s.commit()
+        assert client.get("/api/r3/dashboard", headers=h_agg).json()["total_outstanding_paise"] == MAX_SAFE_JS_INTEGER
+        assert client.get("/api/r3/reports/overview?preset=today", headers=h_agg).json()["metrics"]["current_outstanding_paise"] == MAX_SAFE_JS_INTEGER
+
+        with sf() as s:
+            s.add(
+                LedgerTransaction(
+                    shop_id=_s_agg,
+                    customer_id=cid_agg,
+                    client_tx_id="agg-over-js-max",
+                    tx_type="CREDIT",
+                    amount_paise=1,
+                    note="Push over JS safe int",
+                    source="manual",
+                )
+            )
+            s.commit()
+        assert client.get("/api/r3/dashboard", headers=h_agg).status_code == 422
+        assert client.get("/api/r3/customers/directory", headers=h_agg).status_code == 422
+        assert client.get("/api/r3/reports/overview?preset=today", headers=h_agg).status_code == 422
+        assert client.get("/api/r3/reports/trends?preset=today", headers=h_agg).status_code == 422
+        assert client.get("/api/r3/reports/customers?preset=today", headers=h_agg).status_code == 422
+        assert client.get(f"/api/r3/reports/customers/{cid_agg}?preset=today", headers=h_agg).status_code == 422
+        assert client.get("/api/r3/reports/balance-distribution?preset=today", headers=h_agg).status_code == 422
+        assert client.get("/api/r3/reports/transactions?preset=today", headers=h_agg).status_code == 200
+        assert (
+            client.post(
+                "/api/r3/voice/parse",
+                headers=h_agg,
+                json={"transcript": "What is the total pending balance", "language": "en-IN"},
+            ).status_code
+            == 422
+        )
+        csv_big = client.get("/api/r3/reports/export?report_type=balances&preset=today", headers=h_agg)
+        assert csv_big.status_code == 200 and "90071992547409.92" in csv_big.text
+
+        # Valid bounded commit on another customer in the same shop still succeeds (201) even when shop aggregate > MAX_SAFE_JS_INTEGER
+        cid_ok = client.post("/api/r3/customers", headers=h_agg, json={"name": "Normal Cust"}).json()["id"]
+        _commit_tx(client, h_agg, cid_ok, "CREDIT", "50", "commit unaffected by agg error")
+        assert client.get(f"/api/r3/customers/{cid_ok}", headers=h_agg).json()["customer"]["balance_paise"] == 5000
+
+        # SQLite signed 64-bit SUM() integer overflow (> 2^63 - 1) returns controlled 422 instead of unhandled 500
+        h_ov, _s_ov = _register_owner(client, provider, "9876566600", "SQLite Overflow Shop")
+        cid_ov = client.post("/api/r3/customers", headers=h_ov, json={"name": "Overflow Cust"}).json()["id"]
+        with sf() as s:
+            s.add_all(
+                [
+                    LedgerTransaction(
+                        shop_id=_s_ov,
+                        customer_id=cid_ov,
+                        client_tx_id="ov-1",
+                        tx_type="CREDIT",
+                        amount_paise=5_000_000_000_000_000_000,
+                        note="Synthetic overflow 1",
+                        source="manual",
+                    ),
+                    LedgerTransaction(
+                        shop_id=_s_ov,
+                        customer_id=cid_ov,
+                        client_tx_id="ov-2",
+                        tx_type="CREDIT",
+                        amount_paise=5_000_000_000_000_000_000,
+                        note="Synthetic overflow 2",
+                        source="manual",
+                    ),
+                ]
+            )
+            s.commit()
+        assert client.get("/api/r3/reports/overview?preset=today", headers=h_ov).status_code == 422
+
+
+def test_p18_4_1_fault_injection_uncertain_outcomes(tmp_path: Path) -> None:
+    """CONF-16..18: Service-level fault injection for post-commit response drop and pre-commit/cancel failures."""
+    from backend.modules.r3_business.service import R3BusinessService
+
+    app, provider = _make_app(tmp_path, "r3_faults.db")
+    with TestClient(app) as client:
+        owner_headers, _shop_id = _register_owner(client, provider, "9876588800", "Fault Shop")
+        cid = client.post("/api/r3/customers", headers=owner_headers, json={"name": "Fault Cust"}).json()["id"]
+
+        # CONF-16: Commit succeeds in DB, response delivery fails -> client retries with same client_tx_id -> 200 duplicate_prevented
+        pv1 = client.post(
+            "/api/r3/transactions/preview",
+            headers=owner_headers,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": "250"},
+        ).json()
+        orig_commit = R3BusinessService.commit_transaction
+
+        def _drop_after_commit(self_svc, ctx, payload):
+            orig_commit(self_svc, ctx, payload)
+            raise RuntimeError("Simulated post-commit response drop")
+
+        R3BusinessService.commit_transaction = _drop_after_commit  # type: ignore[method-assign]
+        try:
+            try:
+                client.post(
+                    "/api/r3/transactions",
+                    headers=owner_headers,
+                    json={
+                        "customer_id": cid,
+                        "tx_type": "CREDIT",
+                        "amount_paise": 25000,
+                        "client_tx_id": pv1["client_tx_id"],
+                        "confirmation_token": pv1["confirmation_token"],
+                    },
+                )
+            except RuntimeError:
+                pass
+        finally:
+            R3BusinessService.commit_transaction = orig_commit  # type: ignore[method-assign]
+
+        assert client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"] == 25000
+        retry = client.post(
+            "/api/r3/transactions",
+            headers=owner_headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 25000,
+                "client_tx_id": pv1["client_tx_id"],
+                "confirmation_token": pv1["confirmation_token"],
+            },
+        )
+        assert retry.status_code == 200 and retry.json()["duplicate_prevented"] is True
+        assert client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"] == 25000
+
+        # CONF-17: Interruption before commit -> 0 ledger mutation, retry commits once
+        pv2 = client.post(
+            "/api/r3/transactions/preview",
+            headers=owner_headers,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": "100"},
+        ).json()
+
+        def _fail_before_commit(self_svc, ctx, payload):
+            raise RuntimeError("Simulated pre-commit interruption")
+
+        R3BusinessService.commit_transaction = _fail_before_commit  # type: ignore[method-assign]
+        try:
+            try:
+                client.post(
+                    "/api/r3/transactions",
+                    headers=owner_headers,
+                    json={
+                        "customer_id": cid,
+                        "tx_type": "CREDIT",
+                        "amount_paise": 10000,
+                        "client_tx_id": pv2["client_tx_id"],
+                        "confirmation_token": pv2["confirmation_token"],
+                    },
+                )
+            except RuntimeError:
+                pass
+        finally:
+            R3BusinessService.commit_transaction = orig_commit  # type: ignore[method-assign]
+
+        assert client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"] == 25000
+        ok2 = client.post(
+            "/api/r3/transactions",
+            headers=owner_headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 10000,
+                "client_tx_id": pv2["client_tx_id"],
+                "confirmation_token": pv2["confirmation_token"],
+            },
+        )
+        assert ok2.status_code == 201
+        assert client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"] == 35000
+
+        # CONF-18: Interruption during cancel -> retry cancel succeeds and blocks execution (409)
+        pv3 = client.post(
+            "/api/r3/transactions/preview",
+            headers=owner_headers,
+            json={"customer_id": cid, "tx_type": "CREDIT", "amount_rupees": "50"},
+        ).json()
+        orig_cancel = R3BusinessService.cancel_transaction
+
+        def _fail_cancel(self_svc, ctx, payload):
+            raise RuntimeError("Simulated cancel interruption")
+
+        R3BusinessService.cancel_transaction = _fail_cancel  # type: ignore[method-assign]
+        try:
+            try:
+                client.post(
+                    "/api/r3/transactions/cancel",
+                    headers=owner_headers,
+                    json={"client_tx_id": pv3["client_tx_id"], "confirmation_token": pv3["confirmation_token"]},
+                )
+            except RuntimeError:
+                pass
+        finally:
+            R3BusinessService.cancel_transaction = orig_cancel  # type: ignore[method-assign]
+
+        can_ok = client.post(
+            "/api/r3/transactions/cancel",
+            headers=owner_headers,
+            json={"client_tx_id": pv3["client_tx_id"], "confirmation_token": pv3["confirmation_token"]},
+        )
+        assert can_ok.status_code == 200 and can_ok.json()["cancelled"] is True
+        exec_blocked = client.post(
+            "/api/r3/transactions",
+            headers=owner_headers,
+            json={
+                "customer_id": cid,
+                "tx_type": "CREDIT",
+                "amount_paise": 5000,
+                "client_tx_id": pv3["client_tx_id"],
+                "confirmation_token": pv3["confirmation_token"],
+            },
+        )
+        assert exec_blocked.status_code == 409
+        assert client.get(f"/api/r3/customers/{cid}", headers=owner_headers).json()["customer"]["balance_paise"] == 35000

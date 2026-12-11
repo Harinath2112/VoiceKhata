@@ -232,6 +232,151 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
     assert summary.imported_customers == 5
     assert summary.imported_transactions == 8
 
+    # Durable 0008 auth coordination on PostgreSQL: cooldown persistence, independent phone/IP quota, & multi-worker refresh
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import func
+    from backend.auth.schemas import LoginRequestOtpIn
+    from backend.auth.service import AuthService, AuthServiceError
+    from backend.db.models import AuthRateLimitEvent, AuthRefreshInflight
+
+    pg_clock = [datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)]
+    pg_w1 = AuthService(config=auth_cfg, session_factory=factory, otp_provider=provider, now_fn=lambda: pg_clock[0])
+    pg_w2 = AuthService(config=auth_cfg, session_factory=factory, otp_provider=provider, now_fn=lambda: pg_clock[0])
+    login_req_pg = LoginRequestOtpIn(phone="9849012345")
+    assert pg_w1.request_login_otp(login_req_pg, client_ip="10.10.0.1").challenge_id > 0
+    pg_clock[0] += timedelta(seconds=5)
+    with pytest.raises(AuthServiceError) as pg_cd_exc:
+        pg_w2.request_login_otp(login_req_pg, client_ip="10.10.0.2")
+    assert pg_cd_exc.value.status_code == 429
+    with session_scope(factory) as s:
+        cd_cnt = s.scalar(
+            select(func.count(AuthRateLimitEvent.id)).where(
+                AuthRateLimitEvent.scope_type == "PHONE",
+                AuthRateLimitEvent.scope_key == "+919849012345",
+                AuthRateLimitEvent.event_kind == "OTP_COOLDOWN_REJECTED",
+            )
+        )
+        assert cd_cnt >= 1
+        s.add(
+            AuthRefreshInflight(
+                token_digest="pg-stale-digest",
+                worker_id="dead-pg-worker",
+                expires_at=pg_clock[0] - timedelta(seconds=60),
+            )
+        )
+        s.commit()
+
+    # Concurrent multi-worker OTP quota on PostgreSQL across different IPs for same phone + shared IP across diff phones
+    pg_barrier_cd = threading.Barrier(4)
+
+    def _pg_conc_cd(idx: int) -> int:
+        w = AuthService(config=auth_cfg, session_factory=factory, otp_provider=provider, now_fn=lambda: pg_clock[0])
+        pg_barrier_cd.wait(timeout=5.0)
+        try:
+            w.request_login_otp(login_req_pg, client_ip=f"10.10.2.{idx}")
+            return 200
+        except AuthServiceError as e:
+            return e.status_code
+
+    pg_clock[0] += timedelta(seconds=61)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        cd_codes = list(pool.map(_pg_conc_cd, range(4)))
+    assert cd_codes.count(200) == 1 and cd_codes.count(429) == 3
+
+    for step_i in range(3):
+        pg_clock[0] += timedelta(seconds=61)
+        assert pg_w1.request_login_otp(login_req_pg, client_ip=f"10.10.1.{step_i}").challenge_id > 0
+    pg_clock[0] += timedelta(seconds=61)
+    with pytest.raises(AuthServiceError) as pg_q_exc:
+        pg_w2.request_login_otp(login_req_pg, client_ip="10.10.1.99")
+    assert pg_q_exc.value.status_code == 429
+
+    # Shared IP across different phones at 15-OTP IP boundary on PostgreSQL
+    from backend.auth.schemas import RegisterRequestOtpIn
+    pg_ip_barrier = threading.Barrier(17)
+
+    def _pg_ip_conc(idx: int) -> int:
+        w = AuthService(config=auth_cfg, session_factory=factory, otp_provider=provider, now_fn=lambda: pg_clock[0])
+        pg_ip_barrier.wait(timeout=5.0)
+        try:
+            w.request_registration_otp(
+                RegisterRequestOtpIn(
+                    owner_name="PGC",
+                    phone=f"9849099{idx:03d}",
+                    shop_name="PG Conc",
+                    location="Hyd",
+                    preferred_language="en-IN",
+                    terms_accepted=True,
+                ),
+                client_ip="10.20.0.1",
+            )
+            return 200
+        except AuthServiceError as e:
+            return e.status_code
+
+    with ThreadPoolExecutor(max_workers=17) as pool:
+        pg_ip_codes = list(pool.map(_pg_ip_conc, range(17)))
+    assert pg_ip_codes.count(200) == 15 and pg_ip_codes.count(429) == 2
+
+    # PostgreSQL slow-worker refresh lease fencing & concurrent logout/refresh safety
+    from backend.auth.schemas import RegisterVerifyOtpIn as PgRegVerifyOtpIn
+    pg_lease_req = pg_w1.request_registration_otp(
+        RegisterRequestOtpIn(
+            owner_name="PG Lease",
+            phone="9849088001",
+            shop_name="PG Lease Shop",
+            location="Hyd",
+            preferred_language="en-IN",
+            terms_accepted=True,
+        ),
+        client_ip="10.20.0.2",
+    )
+    pg_lease_otp = _read_latest_inbox_otp(inbox_path, "9849088001")
+    pg_lease_out, pg_lease_ref = pg_w1.verify_registration_otp(
+        PgRegVerifyOtpIn(challenge_id=pg_lease_req.challenge_id, phone="9849088001", otp=pg_lease_otp)
+    )
+    orig_pg_acq = pg_w1._acquire_refresh_inflight
+
+    def _pg_slow_acq(d: str, n: datetime) -> str:
+        lo = orig_pg_acq(d, n)
+        pg_clock[0] += timedelta(seconds=20)
+        out_t, ref_t = pg_w2.refresh_session(pg_lease_ref)
+        assert out_t.access_token
+        _pg_slow_acq.ref_t = ref_t  # type: ignore[attr-defined]
+        return lo
+
+    pg_w1._acquire_refresh_inflight = _pg_slow_acq  # type: ignore[method-assign]
+    try:
+        with pytest.raises(AuthServiceError) as pg_stale_exc:
+            pg_w1.refresh_session(pg_lease_ref)
+        assert pg_stale_exc.value.status_code == 409
+        assert pg_stale_exc.value.clear_cookie is False
+    finally:
+        pg_w1._acquire_refresh_inflight = orig_pg_acq  # type: ignore[method-assign]
+
+    # Family remains active; logout while inflight lease exists succeeds without NameError/500
+    pg_out2, pg_ref2 = pg_w2.refresh_session(_pg_slow_acq.ref_t)  # type: ignore[attr-defined]
+    assert pg_out2.access_token
+    pg_dig2 = compute_token_digest(secret=auth_cfg.refresh_secret, token=pg_ref2)
+    with factory() as s:
+        s.add(
+            AuthRefreshInflight(
+                token_digest=pg_dig2,
+                worker_id="pg-other:3333",
+                expires_at=pg_clock[0] + timedelta(seconds=15),
+            )
+        )
+        s.commit()
+    pg_w1.logout(pg_ref2)
+    with factory() as s:
+        rem = s.scalars(
+            select(AuthSession).where(
+                AuthSession.user_id == pg_lease_out.user.id,
+                AuthSession.revoked_at.is_(None),
+            )
+        ).all()
+        assert len(rem) == 0
+
 
 @pytest.mark.postgres
 def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> None:
@@ -1210,6 +1355,223 @@ def test_postgres_r3_multi_shop_isolation_and_concurrency(tmp_path: Path) -> Non
         assert rep_row["Customer Name"] == "'=SUM(1,1) RepCust"
         assert rep_row["Closing Balance (INR)"] == "400.00"
         assert len(rep_row["Period"]) > 0 and len(rep_row["Report As Of (UTC)"]) > 0
+
+        # Monetary boundary check & BIGINT persistence on PostgreSQL (MAX_TRANSACTION_PAISE + 1 rejected, MAX persisted)
+        from backend.models import MAX_TRANSACTION_PAISE, paise_to_rupees_str
+
+        bal_before_pg = client_a.get(f"/api/r3/customers/{pg_rep_c['id']}", headers=headers_a).json()["customer"]["balance_paise"]
+        assert (
+            client_a.post(
+                "/api/r3/transactions/preview",
+                headers=headers_a,
+                json={
+                    "customer_id": pg_rep_c["id"],
+                    "tx_type": "CREDIT",
+                    "amount_rupees": paise_to_rupees_str(MAX_TRANSACTION_PAISE + 1),
+                },
+            ).status_code
+            == 400
+        )
+        assert (
+            client_a.post(
+                "/api/r3/transactions/preview",
+                headers=headers_a,
+                json={"customer_id": pg_rep_c["id"], "tx_type": "CREDIT", "amount_rupees": "999999999999999999999999"},
+            ).status_code
+            == 400
+        )
+        pv_pg_max = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={
+                "customer_id": pg_rep_c["id"],
+                "tx_type": "CREDIT",
+                "amount_rupees": paise_to_rupees_str(MAX_TRANSACTION_PAISE),
+            },
+        )
+        assert pv_pg_max.status_code == 200
+        pg_max_d = pv_pg_max.json()
+        cm_pg_max = client_a.post(
+            "/api/r3/transactions",
+            headers=headers_a,
+            json={
+                "customer_id": pg_rep_c["id"],
+                "tx_type": "CREDIT",
+                "amount_paise": MAX_TRANSACTION_PAISE,
+                "client_tx_id": pg_max_d["client_tx_id"],
+                "confirmation_token": pg_max_d["confirmation_token"],
+            },
+        )
+        assert cm_pg_max.status_code == 201
+        bal_after_pg = client_a.get(f"/api/r3/customers/{pg_rep_c['id']}", headers=headers_a).json()["customer"]["balance_paise"]
+        assert bal_after_pg == bal_before_pg + MAX_TRANSACTION_PAISE
+
+        # Duplicate customer disambiguation & fail-closed stale selection on PostgreSQL
+        pg_d1 = client_a.post("/api/r3/customers", headers=headers_a, json={"name": "PgVijay"}).json()
+        pg_d2 = client_a.post("/api/r3/customers", headers=headers_a, json={"name": "  pgvijay  "}).json()
+        pg_amb = client_a.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={"transcript": "Add 100 rupees credit to PgVijay", "language": "en-IN"},
+        ).json()
+        assert pg_amb["can_commit"] is False and pg_amb["disambiguation_token"] is not None
+        assert client_a.post(f"/api/r3/customers/{pg_d2['id']}/archive", headers=headers_a).status_code == 200
+        pg_stale = client_a.post(
+            "/api/r3/voice/parse",
+            headers=headers_a,
+            json={
+                "transcript": "Add 100 rupees credit to PgVijay",
+                "language": "en-IN",
+                "selected_customer_id": pg_d2["id"],
+                "disambiguation_token": pg_amb["disambiguation_token"],
+            },
+        ).json()
+        assert pg_stale["can_commit"] is False and pg_stale["confirmation_token"] is None and pg_stale["parsed"]["matched_customer_id"] is None
+        assert pg_d1["id"] is not None
+
+        # Concurrent boundary credits & reversal boundary on PostgreSQL
+        from backend.models import MAX_CUSTOMER_BALANCE_PAISE, MAX_SAFE_JS_INTEGER, ensure_js_safe_aggregate
+
+        assert ensure_js_safe_aggregate(MAX_SAFE_JS_INTEGER) == MAX_SAFE_JS_INTEGER
+        pg_bc = client_a.post("/api/r3/customers", headers=headers_a, json={"name": "PgBounds"}).json()
+        for idx in range(9):
+            pv_step = client_a.post(
+                "/api/r3/transactions/preview",
+                headers=headers_a,
+                json={"customer_id": pg_bc["id"], "tx_type": "CREDIT", "amount_rupees": paise_to_rupees_str(MAX_TRANSACTION_PAISE)},
+            ).json()
+            assert (
+                client_a.post(
+                    "/api/r3/transactions",
+                    headers=headers_a,
+                    json={
+                        "customer_id": pg_bc["id"],
+                        "tx_type": "CREDIT",
+                        "amount_paise": MAX_TRANSACTION_PAISE,
+                        "client_tx_id": pv_step["client_tx_id"],
+                        "confirmation_token": pv_step["confirmation_token"],
+                    },
+                ).status_code
+                == 201
+            )
+        pv_b1 = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": pg_bc["id"], "tx_type": "CREDIT", "amount_rupees": paise_to_rupees_str(MAX_TRANSACTION_PAISE)},
+        ).json()
+        pv_b2 = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": pg_bc["id"], "tx_type": "CREDIT", "amount_rupees": paise_to_rupees_str(MAX_TRANSACTION_PAISE)},
+        ).json()
+        with ThreadPoolExecutor(max_workers=2) as pg_bpool:
+            b_codes = sorted(
+                pg_bpool.map(
+                    lambda pv: client_a.post(
+                        "/api/r3/transactions",
+                        headers=headers_a,
+                        json={
+                            "customer_id": pg_bc["id"],
+                            "tx_type": "CREDIT",
+                            "amount_paise": pv["amount_paise"],
+                            "client_tx_id": pv["client_tx_id"],
+                            "confirmation_token": pv["confirmation_token"],
+                        },
+                    ).status_code,
+                    [pv_b1, pv_b2],
+                )
+            )
+        assert b_codes in ([201, 409], [201, 400])
+        assert client_a.get(f"/api/r3/customers/{pg_bc['id']}", headers=headers_a).json()["customer"]["balance_paise"] == MAX_CUSTOMER_BALANCE_PAISE
+        # +0.01 rejected & leaves balance unchanged
+        assert (
+            client_a.post(
+                "/api/r3/transactions/preview",
+                headers=headers_a,
+                json={"customer_id": pg_bc["id"], "tx_type": "CREDIT", "amount_rupees": "0.01"},
+            ).status_code
+            == 400
+        )
+        assert client_a.get(f"/api/r3/customers/{pg_bc['id']}", headers=headers_a).json()["customer"]["balance_paise"] == MAX_CUSTOMER_BALANCE_PAISE
+
+        # Actual PostgreSQL AMT-20 reversal boundary assertions
+        pg_pay_pv = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": pg_bc["id"], "tx_type": "PAYMENT", "amount_rupees": "100"},
+        ).json()
+        pg_pay_tx = client_a.post(
+            "/api/r3/transactions",
+            headers=headers_a,
+            json={
+                "customer_id": pg_bc["id"],
+                "tx_type": "PAYMENT",
+                "amount_paise": 10000,
+                "client_tx_id": pg_pay_pv["client_tx_id"],
+                "confirmation_token": pg_pay_pv["confirmation_token"],
+            },
+        ).json()
+        pg_rev_ok_pv = client_a.post(
+            f"/api/r3/transactions/{pg_pay_tx['id']}/reverse/preview",
+            headers=headers_a,
+            json={"reason": "PG cap reversal"},
+        )
+        assert pg_rev_ok_pv.status_code == 200
+        pg_rev_ok_d = pg_rev_ok_pv.json()
+        assert (
+            client_a.post(
+                f"/api/r3/transactions/{pg_pay_tx['id']}/reverse",
+                headers=headers_a,
+                json={"reason": "PG cap reversal", "client_tx_id": pg_rev_ok_d["client_tx_id"], "confirmation_token": pg_rev_ok_d["confirmation_token"]},
+            ).status_code
+            == 201
+        )
+        assert client_a.get(f"/api/r3/customers/{pg_bc['id']}", headers=headers_a).json()["customer"]["balance_paise"] == MAX_CUSTOMER_BALANCE_PAISE
+
+        pg_pay2_pv = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": pg_bc["id"], "tx_type": "PAYMENT", "amount_rupees": "500"},
+        ).json()
+        pg_pay2_tx = client_a.post(
+            "/api/r3/transactions",
+            headers=headers_a,
+            json={
+                "customer_id": pg_bc["id"],
+                "tx_type": "PAYMENT",
+                "amount_paise": 50000,
+                "client_tx_id": pg_pay2_pv["client_tx_id"],
+                "confirmation_token": pg_pay2_pv["confirmation_token"],
+            },
+        ).json()
+        pg_refill_pv = client_a.post(
+            "/api/r3/transactions/preview",
+            headers=headers_a,
+            json={"customer_id": pg_bc["id"], "tx_type": "CREDIT", "amount_rupees": "500"},
+        ).json()
+        assert (
+            client_a.post(
+                "/api/r3/transactions",
+                headers=headers_a,
+                json={
+                    "customer_id": pg_bc["id"],
+                    "tx_type": "CREDIT",
+                    "amount_paise": 50000,
+                    "client_tx_id": pg_refill_pv["client_tx_id"],
+                    "confirmation_token": pg_refill_pv["confirmation_token"],
+                },
+            ).status_code
+            == 201
+        )
+        assert (
+            client_a.post(
+                f"/api/r3/transactions/{pg_pay2_tx['id']}/reverse/preview",
+                headers=headers_a,
+                json={"reason": "Exceeds cap"},
+            ).status_code
+            == 400
+        )
+        assert client_a.get(f"/api/r3/customers/{pg_bc['id']}", headers=headers_a).json()["customer"]["balance_paise"] == MAX_CUSTOMER_BALANCE_PAISE
 
 
 @pytest.mark.postgres

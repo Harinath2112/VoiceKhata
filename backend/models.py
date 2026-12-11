@@ -7,7 +7,7 @@ to avoid floating-point rounding bugs in financial calculations.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, localcontext
 from enum import Enum
 from typing import Optional
 
@@ -34,23 +34,57 @@ class VoiceIntent(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
+MAX_TRANSACTION_PAISE = 100_000_000_000  # ₹100,00,00,000.00 (10^11 paise)
+MAX_CUSTOMER_BALANCE_PAISE = 1_000_000_000_000  # ₹1,000,00,00,000.00 (10^12 paise)
+MAX_SAFE_JS_INTEGER = 9_007_199_254_740_991  # 2^53 - 1 exact JSON/IEEE-754 integer bound
+_MAX_RUPEES_INPUT = Decimal(MAX_CUSTOMER_BALANCE_PAISE // 100)
+
+
+def ensure_js_safe_aggregate(value: int, label: str = "Aggregate total") -> int:
+    """Fail closed if an aggregate integer paise value cannot be represented exactly in JS JSON."""
+    iv = int(value)
+    if abs(iv) > MAX_SAFE_JS_INTEGER:
+        raise ValueError(f"{label} exceeds exact JavaScript safe integer range ({MAX_SAFE_JS_INTEGER} paise).")
+    return iv
+
+
 def rupees_to_paise(value: Decimal | str | int) -> int:
     """Convert a rupee value (Decimal, str, or int) to integer paise safely.
 
-    Rejects floats explicitly to prevent accidental binary floating-point drift.
+    Rejects floats, non-finite values, scientific notation strings, and oversized
+    inputs before decimal quantization to prevent overflow or precision loss.
     """
-    if isinstance(value, float):
-        raise ValueError("Float amounts are not permitted; pass Decimal, str, or int.")
-    try:
-        dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
-    except (InvalidOperation, ValueError) as exc:
-        raise ValueError(f"Invalid monetary amount: {value!r}") from exc
+    if isinstance(value, (bool, float)):
+        raise ValueError("Boolean and float amounts are not permitted; pass Decimal, str, or int.")
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw or len(raw) > 64 or "e" in raw.lower():
+            raise ValueError("Invalid or unsupported monetary amount format.")
+        try:
+            dec = Decimal(raw)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid monetary amount: {value!r}") from exc
+    else:
+        try:
+            dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(f"Invalid monetary amount: {value!r}") from exc
 
     if not dec.is_finite():
         raise ValueError("Monetary amount must be finite.")
+    if abs(dec) > _MAX_RUPEES_INPUT:
+        raise ValueError("Monetary amount exceeds supported limit.")
 
-    quantized = dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    return int(quantized * 100)
+    sign, digits, exp = dec.as_tuple()
+    if not isinstance(exp, int):
+        raise ValueError("Monetary amount must be finite.")
+    if exp < -2:
+        extra_frac = digits[exp + 2 :] if len(digits) > (-exp - 2) else digits
+        if any(d != 0 for d in extra_frac):
+            raise ValueError("Monetary amount cannot have fractional paise (more than 2 decimal places).")
+    with localcontext() as dec_ctx:
+        dec_ctx.prec = max(64, len(digits) + 8)
+        return int(dec.scaleb(2))
 
 
 def paise_to_rupees_str(paise: int) -> str:
