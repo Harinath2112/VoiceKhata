@@ -73,10 +73,12 @@ jobs:
         run: npm --prefix frontend ci
       - name: Run frontend unit & i18n tests
         run: npm --prefix frontend test
-      - name: Run TypeScript check and production build
-        run: |
-          npm --prefix frontend exec tsc -- --noEmit
-          npm --prefix frontend run build
+      - name: TypeScript verification
+        working-directory: frontend
+        run: npm exec -- tsc --noEmit
+      - name: Production frontend build
+        working-directory: frontend
+        run: npm run build
 
   postgres-integration-and-backup:
     name: PostgreSQL 16 Integration & Nonempty Backup/Restore
@@ -226,31 +228,43 @@ jobs:
 
           def get(path):
               with urllib.request.urlopen("http://127.0.0.1:18080" + path, timeout=5) as r:
-                  return r.status, dict(r.headers), r.read().decode()
+                  return (
+                      r.status,
+                      {k.lower(): v for k, v in r.headers.items()},
+                      r.read().decode(),
+                  )
 
           st, hdrs, body = get("/api/health")
-          assert st == 200 and json.loads(body)["status"] == "ok" and json.loads(body)["customers_count"] == 0, body
-          assert hdrs.get("X-Content-Type-Options") == "nosniff"
-          assert hdrs.get("X-Frame-Options") == "DENY"
+          health = json.loads(body)
+          assert st == 200 and health.get("status") == "ok", f"Unexpected /api/health: {st} {body}"
+          assert health.get("customers_count") == 0, f"Demo data must be disabled: {body}"
+          assert hdrs.get("x-content-type-options") == "nosniff", f"Missing nosniff header: {hdrs}"
+          assert hdrs.get("x-frame-options") == "DENY", f"Missing X-Frame-Options DENY: {hdrs}"
 
           st, _, body = get("/api/ready")
-          assert st == 200 and json.loads(body) == {"status": "ready", "database": "ok", "schema_ready": True}, body
+          assert st == 200 and json.loads(body) == {"status": "ready", "database": "ok", "schema_ready": True}, f"Unexpected /api/ready: {st} {body}"
 
           st, _, body = get("/api/auth/capabilities")
           cap = json.loads(body)
-          assert st == 200 and cap["auth_mode"] == "password" and cap["password_enabled"] is True, cap
-          assert cap["otp_enabled"] is False and cap["restricted_registration"] is True, cap
+          assert st == 200, f"Unexpected /api/auth/capabilities status: {st} {body}"
+          assert cap.get("auth_mode") == "password", f"Expected password mode: {cap}"
+          assert cap.get("password_enabled") is True, f"Expected password_enabled=True: {cap}"
+          assert cap.get("otp_enabled") is False, f"Expected otp_enabled=False: {cap}"
+          assert cap.get("restricted_registration") is True, f"Expected restricted_registration=True: {cap}"
 
           st, hdrs, html = get("/")
-          assert st == 200 and "text/html" in hdrs.get("Content-Type", "") and 'id="root"' in html
+          assert st == 200 and "text/html" in hdrs.get("content-type", ""), f"Unexpected / response: {st} {hdrs}"
+          assert 'id="root"' in html, "SPA root missing on /"
           st, hdrs, html2 = get("/customers")
-          assert st == 200 and "text/html" in hdrs.get("Content-Type", "") and 'id="root"' in html2
+          assert st == 200 and "text/html" in hdrs.get("content-type", ""), f"Unexpected /customers response: {st} {hdrs}"
+          assert 'id="root"' in html2, "SPA root missing on /customers"
 
           try:
               get("/api/nonexistent-endpoint")
               raise AssertionError("Expected 404 JSON for unknown API route")
           except urllib.error.HTTPError as e:
-              assert e.code == 404
-              assert "application/json" in e.headers.get("Content-Type", "")
+              assert e.code == 404, f"Expected 404 for unknown API route, got {e.code}"
+              ct = (e.headers.get("Content-Type") or "").lower()
+              assert "application/json" in ct, f"Expected JSON 404, got Content-Type={ct!r}"
           print("DOCKER_SMOKE_OK")
           EOF

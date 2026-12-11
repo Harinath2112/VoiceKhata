@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import io
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -559,7 +560,11 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
         assert pg_grant_row is not None and pg_grant_row.consumed_at is not None
         assert pg_grant_row.consumed_by_user_id == pg_pw_out.user.id
 
-    pg_claims = decode_access_token(token=pg_pw_out.access_token, secret=auth_cfg.auth_secret)
+    pg_claims = decode_access_token(
+        token=pg_pw_out.access_token,
+        secret=auth_cfg.auth_secret,
+        now_ts=int(pg_clock[0].timestamp()),
+    )
     pg_auth_ctx = AuthContext(
         user_id=pg_pw_out.user.id,
         session_id=int(pg_claims["sid"]),
@@ -634,7 +639,11 @@ def test_postgres_auth_concurrency_replay_and_legacy_migration(tmp_path: Path):
     from backend.modules.r3_team.service import R3TeamService
 
     pg_team_svc = R3TeamService(session_factory=factory, invite_secret_key=auth_cfg.auth_secret, env="test")
-    pg_owner_claims = decode_access_token(token=pg_new_out.access_token, secret=auth_cfg.auth_secret)
+    pg_owner_claims = decode_access_token(
+        token=pg_new_out.access_token,
+        secret=auth_cfg.auth_secret,
+        now_ts=int(pg_clock[0].timestamp()),
+    )
     from backend.auth.dependencies import ShopContext
 
     pg_shop_ctx = ShopContext(
@@ -2077,7 +2086,7 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
         assert emp_c.get("/api/r3/dashboard", headers=emp_hdr).status_code == 403
 
         # DEF-P19-014: Exercise voice CREATE_CUSTOMER + concurrent replay + two-preview dup race on PostgreSQL
-        pg_vc_pv = own_c.post(
+        pg_vc_pv = owner_c.post(
             "/api/r3/voice/parse",
             headers=own_hdr,
             json={"transcript": "Add a new customer named PG Voice Cust.", "language": "en-IN"},
@@ -2105,12 +2114,12 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
             rv1, rv2 = v1.result(), v2.result()
         assert sorted([rv1.status_code, rv2.status_code]) == [200, 201]
 
-        pg_d1 = own_c.post(
+        pg_d1 = owner_c.post(
             "/api/r3/voice/parse",
             headers=own_hdr,
             json={"transcript": "Add a new customer named PG Dup Name.", "language": "en-IN"},
         ).json()
-        pg_d2 = own_c.post(
+        pg_d2 = owner_c.post(
             "/api/r3/voice/parse",
             headers=own_hdr,
             json={"transcript": "Add a new customer named PG Dup Name.", "language": "en-IN"},
@@ -2138,19 +2147,19 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
         assert sorted([dr1.status_code, dr2.status_code]) == [201, 409]
 
         # Batch 1 Manual SMS Reminder workflow & concurrent catch-up on PostgreSQL
-        pg_sms_cust = own_c.post(
+        pg_sms_cust = owner_c.post(
             "/api/r3/customers",
             headers=own_hdr,
             json={"name": "PG Manual SMS", "phone": "9876543888", "preferred_language": "te-IN", "sms_opted_in": True},
         )
         assert pg_sms_cust.status_code == 201
         pg_sms_cid = pg_sms_cust.json()["id"]
-        pg_sms_cr = own_c.post(
+        pg_sms_cr = owner_c.post(
             "/api/r3/transactions/preview",
             headers=own_hdr,
             json={"customer_id": pg_sms_cid, "tx_type": "CREDIT", "amount_rupees": "300"},
         ).json()
-        assert own_c.post(
+        assert owner_c.post(
             "/api/r3/transactions",
             headers=own_hdr,
             json={
@@ -2161,7 +2170,7 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
                 "confirmation_token": pg_sms_cr["confirmation_token"],
             },
         ).status_code == 201
-        assert own_c.patch(
+        assert owner_c.patch(
             "/api/r3/reminders/settings",
             headers=own_hdr,
             json={"auto_reminders_enabled": True, "reminder_sms_enabled": True, "reminder_mode": "MANUAL_SMS"},
@@ -2179,27 +2188,27 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
             cf2 = pool.submit(_pg_cu)
             cr1, cr2 = cf1.result(), cf2.result()
         assert cr1.status_code == 200 and cr2.status_code == 200
-        prep_pg = own_c.post(f"/api/r3/reminders/manual/customers/{pg_sms_cid}/prepare", headers=own_hdr, json={})
+        prep_pg = owner_c.post(f"/api/r3/reminders/manual/customers/{pg_sms_cid}/prepare", headers=own_hdr, json={})
         assert prep_pg.status_code == 200
         pg_log_id = prep_pg.json()["log_id"]
-        assert own_c.post(f"/api/r3/reminders/manual/{pg_log_id}/handoff", headers=own_hdr, json={"expected_balance_paise": 30000}).status_code == 200
-        sent_pg = own_c.post(f"/api/r3/reminders/manual/{pg_log_id}/mark-sent", headers=own_hdr)
+        assert owner_c.post(f"/api/r3/reminders/manual/{pg_log_id}/handoff", headers=own_hdr, json={"expected_balance_paise": 30000}).status_code == 200
+        sent_pg = owner_c.post(f"/api/r3/reminders/manual/{pg_log_id}/mark-sent", headers=own_hdr)
         assert sent_pg.status_code == 200 and sent_pg.json()["status"] == "USER_REPORTED_SENT"
 
         # DEF-B2-001 / DEF-B2-004 / DEF-B2-006: PostgreSQL copy authorization & FOR UPDATE lock-wait revalidation
-        pg_lock_cust = own_c.post(
+        pg_lock_cust = owner_c.post(
             "/api/r3/customers",
             headers=own_hdr,
             json={"name": "PG Lock SMS", "phone": "9876543889", "preferred_language": "en-IN", "sms_opted_in": True},
         )
         assert pg_lock_cust.status_code == 201
         pg_lock_cid = pg_lock_cust.json()["id"]
-        pg_lock_cr = own_c.post(
+        pg_lock_cr = owner_c.post(
             "/api/r3/transactions/preview",
             headers=own_hdr,
             json={"customer_id": pg_lock_cid, "tx_type": "CREDIT", "amount_rupees": "250"},
         ).json()
-        assert own_c.post(
+        assert owner_c.post(
             "/api/r3/transactions",
             headers=own_hdr,
             json={
@@ -2210,10 +2219,10 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
                 "confirmation_token": pg_lock_cr["confirmation_token"],
             },
         ).status_code == 201
-        prep_lock = own_c.post(f"/api/r3/reminders/manual/customers/{pg_lock_cid}/prepare", headers=own_hdr, json={})
+        prep_lock = owner_c.post(f"/api/r3/reminders/manual/customers/{pg_lock_cid}/prepare", headers=own_hdr, json={})
         assert prep_lock.status_code == 200
         pg_lock_log_id = prep_lock.json()["log_id"]
-        cp_pg = own_c.post(
+        cp_pg = owner_c.post(
             f"/api/r3/reminders/manual/{pg_lock_log_id}/copy",
             headers=own_hdr,
             json={"expected_balance_paise": 25000, "expected_message_text": prep_lock.json()["message_text"]},
@@ -2241,13 +2250,13 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
                             "(shop_id, customer_id, client_tx_id, tx_type, amount_paise, note, source, created_at) "
                             "VALUES (:sid, :cid, :ctx, 'CREDIT', 5000, 'lock wait add', 'manual', NOW())"
                         ),
-                        {"sid": shop_a_id, "cid": pg_lock_cid, "ctx": "pg-lock-wait-5000"},
+                        {"sid": shop_id, "cid": pg_lock_cid, "ctx": "pg-lock-wait-5000"},
                     )
                     ls.commit()
 
             fut_holder = pool.submit(_locked_holder)
             assert lock_acquired.wait(timeout=5.0)
-            cp_wait = own_c.post(
+            cp_wait = owner_c.post(
                 f"/api/r3/reminders/manual/{pg_lock_log_id}/copy",
                 headers=own_hdr,
                 json={"expected_balance_paise": 25000},
