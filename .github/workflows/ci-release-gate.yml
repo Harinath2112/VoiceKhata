@@ -106,8 +106,19 @@ jobs:
       - name: Install PostgreSQL 16 client & backend dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends postgresql-client
-          pg_dump --version
+          if ! sudo apt-get install -y --no-install-recommends postgresql-client-16; then
+            sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+            echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+            curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client-16
+          fi
+          PG16_BIN=/usr/lib/postgresql/16/bin
+          for tool in pg_dump pg_restore createdb psql; do
+            ver="$("$PG16_BIN/$tool" --version)"
+            echo "$tool -> $ver"
+            echo "$ver" | grep -qE '(^|[[:space:]])16(\.[0-9]+)?([[:space:]]|$)'
+          done
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt pytest
       - name: Run Alembic migrations and live PostgreSQL integration tests
@@ -126,23 +137,70 @@ jobs:
         env:
           PGPASSWORD: vk_test_password
         run: |
-          pg_dump -h 127.0.0.1 -U vk_test -d voicekhata_ci --format=custom --no-owner --no-privileges --file=/tmp/vk_ci.dump
-          createdb -h 127.0.0.1 -U vk_test voicekhata_ci_restore
-          pg_restore -h 127.0.0.1 -U vk_test -d voicekhata_ci_restore --no-owner --no-privileges /tmp/vk_ci.dump
+          PG16_BIN=/usr/lib/postgresql/16/bin
+          for tool in pg_dump pg_restore createdb psql; do
+            ver="$("$PG16_BIN/$tool" --version)"
+            echo "$tool -> $ver"
+            echo "$ver" | grep -qE '(^|[[:space:]])16(\.[0-9]+)?([[:space:]]|$)'
+          done
+
+          srv_ver="$("$PG16_BIN/psql" -h 127.0.0.1 -U vk_test -d voicekhata_ci -tAc "SHOW server_version;")"
+          echo "PostgreSQL server_version -> $srv_ver"
+          echo "$srv_ver" | grep -qE '^16\.'
+
+          rm -f /tmp/vk_ci.dump
+          "$PG16_BIN/pg_dump" \
+            -h 127.0.0.1 \
+            -U vk_test \
+            -d voicekhata_ci \
+            --format=custom \
+            --no-owner \
+            --no-privileges \
+            --file=/tmp/vk_ci.dump
+          test -s /tmp/vk_ci.dump
+
+          "$PG16_BIN/createdb" \
+            -h 127.0.0.1 \
+            -U vk_test \
+            voicekhata_ci_restore
+
+          "$PG16_BIN/pg_restore" \
+            -h 127.0.0.1 \
+            -U vk_test \
+            -d voicekhata_ci_restore \
+            --no-owner \
+            --no-privileges \
+            --exit-on-error \
+            /tmp/vk_ci.dump
+
           python - <<'EOF'
           import psycopg
           def snap(db):
               with psycopg.connect(f"postgresql://vk_test:vk_test_password@127.0.0.1:5432/{db}") as conn:
                   rev = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-                  counts = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("shops", "users", "customers", "transactions", "reminder_delivery_logs")}
-                  bal = conn.execute("SELECT COALESCE(SUM(CASE WHEN tx_type='CREDIT' THEN amount_paise ELSE -amount_paise END), 0) FROM transactions").fetchone()[0]
-                  return rev, counts, int(bal)
+                  counts = {
+                      t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                      for t in ("shops", "users", "customers", "transactions", "reminder_delivery_logs")
+                  }
+                  tx_breakdown = {
+                      row[0]: (int(row[1]), int(row[2]))
+                      for row in conn.execute(
+                          "SELECT tx_type, COUNT(*), COALESCE(SUM(amount_paise), 0) "
+                          "FROM transactions GROUP BY tx_type ORDER BY tx_type"
+                      ).fetchall()
+                  }
+                  bal = conn.execute(
+                      "SELECT COALESCE(SUM(CASE WHEN tx_type='CREDIT' THEN amount_paise ELSE -amount_paise END), 0) FROM transactions"
+                  ).fetchone()[0]
+                  return rev, counts, tx_breakdown, int(bal)
           orig = snap("voicekhata_ci")
           rest = snap("voicekhata_ci_restore")
           print("ORIG:", orig)
           print("REST:", rest)
           assert orig[1]["customers"] > 0 and orig[1]["transactions"] > 0, "Expected nonempty synthetic PG data"
+          assert orig[1]["reminder_delivery_logs"] > 0, "Expected nonempty reminder history"
           assert orig == rest, f"Backup/restore mismatch: {orig} != {rest}"
+          print("PG_BACKUP_RESTORE_PARITY_OK")
           EOF
       - uses: actions/upload-artifact@v4
         if: always()
