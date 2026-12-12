@@ -2202,7 +2202,8 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
         sent_pg = owner_c.post(f"/api/r3/reminders/manual/{pg_log_id}/mark-sent", headers=own_hdr)
         assert sent_pg.status_code == 200 and sent_pg.json()["status"] == "USER_REPORTED_SENT"
 
-        # DEF-B2-001 / DEF-B2-004 / DEF-B2-006: PostgreSQL copy authorization & FOR UPDATE lock-wait revalidation
+        # DEF-B2-001 / DEF-B2-004 / DEF-B2-006 / DEF-CI-007:
+        # PostgreSQL copy authorization & real FOR UPDATE lock-wait revalidation (proven via pg_blocking_pids)
         pg_lock_cust = owner_c.post(
             "/api/r3/customers",
             headers=own_hdr,
@@ -2228,48 +2229,98 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
         ).status_code == 201
         prep_lock = owner_c.post(f"/api/r3/reminders/manual/customers/{pg_lock_cid}/prepare", headers=own_hdr, json={})
         assert prep_lock.status_code == 200
+        assert prep_lock.json()["planned_amount_paise"] == 25000
         pg_lock_log_id = prep_lock.json()["log_id"]
+        prep_msg_250 = prep_lock.json()["message_text"]
         cp_pg = owner_c.post(
             f"/api/r3/reminders/manual/{pg_lock_log_id}/copy",
             headers=own_hdr,
-            json={"expected_balance_paise": 25000, "expected_message_text": prep_lock.json()["message_text"]},
+            json={"expected_balance_paise": 25000, "expected_message_text": prep_msg_250},
         )
         assert cp_pg.status_code == 200 and cp_pg.json()["status"] == "PREPARED"
 
-        # Hold FOR UPDATE on Customer row in one PG session, update balance inside that lock,
-        # while a concurrent copy request waits on the lock and then rejects stale state (409).
+        # Hold FOR UPDATE on Customer row in one PG session, wait until pg_blocking_pids proves
+        # the concurrent /copy request is blocked on this lock, then commit +5000 paise CREDIT.
         import time as _time
         pg_engine = create_db_engine(_pg_config())
         pg_sf = create_session_factory(pg_engine)
         lock_acquired = threading.Event()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            def _locked_holder() -> None:
-                with pg_sf() as ls:
-                    ls.execute(
-                        text("SELECT id FROM customers WHERE id = :cid FOR UPDATE"),
-                        {"cid": pg_lock_cid},
-                    )
-                    lock_acquired.set()
-                    _time.sleep(0.35)
-                    ls.execute(
-                        text(
-                            "INSERT INTO transactions "
-                            "(shop_id, customer_id, client_tx_id, tx_type, amount_paise, note, source, created_at) "
-                            "VALUES (:sid, :cid, :ctx, 'CREDIT', 5000, 'lock wait add', 'manual', NOW())"
-                        ),
-                        {"sid": shop_id, "cid": pg_lock_cid, "ctx": "pg-lock-wait-5000"},
-                    )
-                    ls.commit()
+        release_lock = threading.Event()
+        holder_pid_box: list[int] = []
+        blocked_observed = False
 
-            fut_holder = pool.submit(_locked_holder)
-            assert lock_acquired.wait(timeout=5.0)
-            cp_wait = owner_c.post(
-                f"/api/r3/reminders/manual/{pg_lock_log_id}/copy",
-                headers=own_hdr,
-                json={"expected_balance_paise": 25000},
-            )
-            fut_holder.result()
-        pg_engine.dispose()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                def _locked_holder() -> None:
+                    with pg_sf() as ls:
+                        pid = int(ls.execute(text("SELECT pg_backend_pid()")).scalar_one())
+                        holder_pid_box.append(pid)
+                        ls.execute(
+                            text("SELECT id FROM customers WHERE id = :cid FOR UPDATE"),
+                            {"cid": pg_lock_cid},
+                        )
+                        lock_acquired.set()
+                        assert release_lock.wait(timeout=10.0), "Timed out waiting for blocked /copy observer"
+                        ls.execute(
+                            text(
+                                "INSERT INTO transactions "
+                                "(shop_id, customer_id, client_tx_id, tx_type, amount_paise, note, source, created_at) "
+                                "VALUES (:sid, :cid, :ctx, 'CREDIT', 5000, 'lock wait add', 'manual', NOW())"
+                            ),
+                            {"sid": shop_id, "cid": pg_lock_cid, "ctx": "pg-lock-wait-5000"},
+                        )
+                        ls.commit()
+
+                def _concurrent_copy():
+                    with TestClient(app) as c:
+                        return c.post(
+                            f"/api/r3/reminders/manual/{pg_lock_log_id}/copy",
+                            headers=own_hdr,
+                            json={"expected_balance_paise": 25000, "expected_message_text": prep_msg_250},
+                        )
+
+                fut_holder = pool.submit(_locked_holder)
+                assert lock_acquired.wait(timeout=5.0)
+                holder_pid = holder_pid_box[0]
+                fut_copy = pool.submit(_concurrent_copy)
+
+                deadline = _time.monotonic() + 5.0
+                while _time.monotonic() < deadline:
+                    with pg_sf() as obs:
+                        waiters = obs.execute(
+                            text(
+                                "SELECT pid FROM pg_stat_activity "
+                                "WHERE state = 'active' AND :hpid = ANY(pg_blocking_pids(pid))"
+                            ),
+                            {"hpid": holder_pid},
+                        ).fetchall()
+                        if waiters:
+                            blocked_observed = True
+                            break
+                    _time.sleep(0.02)
+
+                release_lock.set()
+                fut_holder.result(timeout=10.0)
+                cp_wait = fut_copy.result(timeout=10.0)
+        finally:
+            release_lock.set()
+            pg_engine.dispose()
+
+        assert blocked_observed is True, "Expected /copy request to block on Customer FOR UPDATE lock"
         assert cp_wait.status_code == 409, cp_wait.text
         cp_detail = (cp_wait.json().get("detail") or "").lower()
         assert "changed" in cp_detail or "stale" in cp_detail, cp_wait.text
+
+        # Verify balance is now 30000 paise, reminder was not marked sent, and fresh 30000 prepare+copy succeeds
+        cust_300 = owner_c.get(f"/api/r3/customers/{pg_lock_cid}", headers=own_hdr)
+        assert cust_300.status_code == 200 and cust_300.json()["balance_paise"] == 30000
+        prep_300 = owner_c.post(f"/api/r3/reminders/manual/customers/{pg_lock_cid}/prepare", headers=own_hdr, json={})
+        assert prep_300.status_code == 200
+        assert prep_300.json()["status"] == "PREPARED"
+        assert prep_300.json()["planned_amount_paise"] == 30000
+        cp_300 = owner_c.post(
+            f"/api/r3/reminders/manual/{pg_lock_log_id}/copy",
+            headers=own_hdr,
+            json={"expected_balance_paise": 30000, "expected_message_text": prep_300.json()["message_text"]},
+        )
+        assert cp_300.status_code == 200 and cp_300.json()["status"] == "PREPARED"

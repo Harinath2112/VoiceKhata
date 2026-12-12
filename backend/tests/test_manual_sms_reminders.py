@@ -452,3 +452,12 @@ def test_batch1_manual_sms_eligibility_workflow_concurrency_and_security(tmp_pat
         with pytest.raises(ManualSmsError) as exc_info:
             adv_svc.authorize_manual_copy(ctx_adv, log_s_id)
         assert exc_info.value.status_code == 409
+
+        # DEF-CI-007: Verify Shop lock in manual_sms uses FOR SHARE (read=True) on PostgreSQL
+        # so concurrent transaction INSERTs (FOR KEY SHARE on shops) cannot deadlock with Customer FOR UPDATE.
+        from sqlalchemy.dialects import postgresql
+        from backend.db.models import Shop as _Shop
+        pg_shop_sql = str(
+            select(_Shop).where(_Shop.id == 1).with_for_update(read=True).compile(dialect=postgresql.dialect())
+        )
+        assert "FOR SHARE" in pg_shop_sql

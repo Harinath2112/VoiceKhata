@@ -158,7 +158,9 @@ def _lock_and_authorize_mutation(
 
     shop_stmt = select(Shop).where(Shop.id == ctx.shop_id)
     if dialect_name == "postgresql":
-        shop_stmt = shop_stmt.with_for_update()
+        # Use FOR SHARE so concurrent transaction INSERTs (which take FOR KEY SHARE on shops)
+        # cannot form a Shop<->Customer circular deadlock with _lock_customer().
+        shop_stmt = shop_stmt.with_for_update(read=True)
     shop = session.scalar(shop_stmt)
     user = session.get(User, ctx.user_id)
 
