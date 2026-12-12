@@ -2311,13 +2311,18 @@ def test_postgres_r3_team_invitations_rbac_and_revocation(tmp_path: Path) -> Non
         cp_detail = (cp_wait.json().get("detail") or "").lower()
         assert "changed" in cp_detail or "stale" in cp_detail, cp_wait.text
 
-        # Verify balance is now 30000 paise, reminder was not marked sent, and fresh 30000 prepare+copy succeeds
+        # Verify balance is now 30000 paise, exactly 2 transactions exist, reminder was not marked sent,
+        # and fresh 30000 prepare+copy succeeds
         cust_300 = owner_c.get(f"/api/r3/customers/{pg_lock_cid}", headers=own_hdr)
-        assert cust_300.status_code == 200 and cust_300.json()["balance_paise"] == 30000
+        assert cust_300.status_code == 200, cust_300.text
+        cust_300_body = cust_300.json()
+        assert cust_300_body["customer"]["balance_paise"] == 30000, cust_300_body
+        assert cust_300_body["total_transactions"] == 2, cust_300_body
         prep_300 = owner_c.post(f"/api/r3/reminders/manual/customers/{pg_lock_cid}/prepare", headers=own_hdr, json={})
-        assert prep_300.status_code == 200
+        assert prep_300.status_code == 200, prep_300.text
         assert prep_300.json()["status"] == "PREPARED"
         assert prep_300.json()["planned_amount_paise"] == 30000
+        assert "300" in prep_300.json()["message_text"]
         cp_300 = owner_c.post(
             f"/api/r3/reminders/manual/{pg_lock_log_id}/copy",
             headers=own_hdr,
